@@ -414,6 +414,28 @@ Phase P replaces per-core triangle lists with NoC multicast, the feature that ma
 
 **STOP.**
 
+## Owner requirements 2026-11-19: new hardware, GPU comparison, 1 and 4 chips
+
+The Galaxy working tree was deleted on 2026-11-12 and restored from `changh95/tt-raster` (nothing was uncommitted). Development moves to
+**host A**, a desktop with an **RTX 5090** and one **p150a** (PCIe Gen5 x16), and **host B**, a **QuietBox2** (planned as 4 Blackhole chips; confirm the
+count and topology at bring-up). The tray rules above (Galaxy tray, `run.sh` node numbers, device pool, `cts_farm.py`, `serverd.sh`) become per-host
+settings before any device is opened.
+
+**R1. Speed comparison against the GPU (host A).** Same scenes, same resolution, same image checks, timed on the RTX 5090 and on the p150a:
+- core test scenes and the 1080p table above: an equivalent CUDA or OpenGL path on the RTX 5090;
+- OpenGL / Vulkan: the same programs on NVIDIA's driver, on llvmpipe / lavapipe, and through the Tensix offload;
+- Track I: Newton's Warp ray tracer on CUDA vs libttraster, at 1,024 environments of 96 x 96 (the README table), plus Isaac Lab's own renderer if installed;
+- Track S: the reference CUDA rasterizer of 3DGS (or gsplat) vs `plugins/gaussian`, on a trained `.ply` scene.
+Report in `docs/PERF.md` as a table with the frame-time split (host / upload / device / read-back) for both sides. The non-goal stays: this is an
+honest comparison, not a promise to beat the GPU. Note where x16 changes the earlier x1/x8 conclusions (Phase P decision).
+
+**R2. Everything runs on 1 chip and on 4 chips.** Every path (core renderer, `ttr_device`, `ttr_multichip`, GL softpipe path, llvmpipe / lavapipe
+offload, Isaac Lab scene renderer, Gaussian plugin, device pool, CTS farm) takes the chip count at run time and is tested with 1 chip (host A) and
+4 chips (host B). DoD: `scripts/test_device.sh` and the GL / Vulkan / Gaussian tests pass on both; 4-chip images are bit-identical to 1-chip
+images (as for 1/2/4/8 on the Galaxy); scaling numbers for 1 and 4 chips in `docs/PERF.md`.
+
+Order: host bring-up (A, then B) -> R2 on host A (1 chip) -> R1 -> R2 on host B (4 chips).
+
 ## Risks and fallbacks
 
 The biggest risk is per-triangle scalar delivery to the SFPU; every risk below has an early signal and a fallback, so none should stall the project silently.
