@@ -1,0 +1,4 @@
+- [Owner preferences](owner-preferences.md) — Korean questions/reports, English code/docs; never ask to proceed; public-repo rules; stage explicit paths only
+- [Project state](project-state.md) — Phases 0-2, Tracks G / I / S done, GL 4.6 / Vulkan 1.4 with offload, CTS farm, Phase P decided; what is not built
+- [Hard-won lessons](lessons.md) — SFPU / sfpi pitfalls, one device per process, shell pitfalls, CTS details
+- [Hosts](hosts.md) — Galaxy era over; per-host settings; environment to rebuild

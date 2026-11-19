@@ -1,0 +1,8 @@
+# Owner preferences (tt-raster)
+
+- **Language:** questions, status and STOP-gate summaries to the owner in Korean; code, comments, commit messages and `docs/` in English.
+- **Autonomy (owner, 2026-11-10):** never end a turn with "다음 단계 진행할까요?", "계속할까요?", "이렇게 해도 될까요?". When a phase's DoD is met, write the report and start the next phase; where the plan says "the user picks", choose the plan's recommendation or the simplest in-scope option and state it. Real blockers are reported as facts with what was done instead.
+- **Owner's direction (2026-11-11):** GL / Vulkan first, plugins separate, evaluate feasibility then implement; do all phases in order without asking. 2026-11-19 requirements are in `docs/PLAN.md` (GPU speed comparison; every path on 1 and 4 chips).
+- **This repository is PUBLIC.** Never commit host names, board / ASIC ids, PCIe bus ids, IP addresses, home-directory paths or details of other machines; chip counts, clocks, firmware versions and measurements are fine. **Stage explicit paths only — never `git add -A` / `git add .`**: tt-metal writes `generated/` output (host and device ids) into the working directory. `scripts/check_public.sh` is the pre-commit hook: `ln -sf ../../scripts/check_public.sh .git/hooks/pre-commit` in every fresh clone. Run device programs from a scratch directory when practical. If something private is pushed, tell the owner immediately with the exact files.
+- **Git:** commit author = the identity of the existing commits (`git log -1`), never a company e-mail; Co-Authored-By trailer; pushing progress to the repo needs no confirmation.
+- Approved: system package installs and >1 GB downloads for builds. README should show rendered images for finished work.
