@@ -12,6 +12,8 @@
 # summary.txt. Needs the CTS and the Mesa build of scripts/run_cts.sh and a host build (scripts/build.sh). Only nodes 0-7 are ever used.
 set -uo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=host_env.sh
+source "$root/scripts/host_env.sh"
 results_root="${TT_RASTER_CTS_RESULTS:-$HOME/.cache/tt-raster/cts}"
 keep=14
 use_chip=1
@@ -38,13 +40,13 @@ python3 "$root/scripts/cts_farm.py" --backend off --workers 8 --out "$out/lavapi
 [[ ${PIPESTATUS[0]} -eq 0 ]] || rc=1
 
 if [[ $use_chip -eq 1 ]]; then
-    # a chip another process has open (another session on the tray) is left alone
+    # a chip another process has open is left alone
     nodes=()
-    for n in 0 1 2 3 4 5 6 7; do
+    for n in "${TT_RASTER_ALLOWED_ARRAY[@]}"; do
         if [[ -e /dev/tenstorrent/$n ]] && ! lsof "/dev/tenstorrent/$n" >/dev/null 2>&1; then nodes+=("$n"); fi
     done
     if [[ ${#nodes[@]} -eq 0 ]]; then
-        echo "== offload: no free chip in nodes 0-7, skipped" | tee -a "$summary"
+        echo "== offload: no free chip among allowed nodes (${TT_RASTER_DETECTED_NODES:-none}), skipped" | tee -a "$summary"
     else
         node_list="$(IFS=,; echo "${nodes[*]}")"
         echo "== offload on chips $node_list" | tee -a "$summary"

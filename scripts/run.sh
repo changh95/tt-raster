@@ -16,25 +16,22 @@ set -euo pipefail
 
 : "${TT_METAL_HOME:?set TT_METAL_HOME to a built tt-metal checkout}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=host_env.sh
+source "$root/scripts/host_env.sh"
 
 nodes="${1:?usage: run.sh <node-list> <binary> [args...]}"
 bin="${2:?usage: run.sh <node-list> <binary> [args...]}"
 shift 2
 
-# "pool:4,5" (or "pool:0-7"): do not pick the device here; the renderer takes the first free one of the pool (TTR_DEVICE_POOL), so
-# several processes started this way each get a chip of the tray.
+# "pool:0,1" (or "pool:0-3"): do not pick the device here; the renderer takes the first free one of the pool (TTR_DEVICE_POOL), so
+# several processes started this way each get a chip of the host.
 pool=""
 if [[ "$nodes" == pool:* ]]; then
     pool="${nodes#pool:}"
-    nodes="$(sed -E 's/([0-9])-([0-9])/\1,\2/g' <<<"$pool")"   # only for the check below (0-7 stands for its end points)
+    ttr_check_nodes "$pool" || exit 2
+else
+    ttr_check_nodes "$nodes" || exit 2
 fi
-IFS=',' read -ra ids <<<"$nodes"
-for n in "${ids[@]}"; do
-    if ! [[ "$n" =~ ^[0-7]$ ]]; then
-        echo "run.sh: node '$n' is outside the assigned tray (nodes 0-7)" >&2
-        exit 2
-    fi
-done
 
 [[ "$bin" = /* ]] || bin="$root/$bin"
 scratch="${TT_RASTER_RUN_DIR:-${TMPDIR:-/tmp}/tt-raster-run}"

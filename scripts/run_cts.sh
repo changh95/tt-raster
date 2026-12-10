@@ -13,9 +13,11 @@
 # stderr of the CTS process (it is not logged). The exit status is 1 if any case failed.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=host_env.sh
+source "$root/scripts/host_env.sh"
 cts="${TT_RASTER_CTS_DIR:-$HOME/experiments/refs/vk-gl-cts}/build/external/vulkancts/modules/vulkan"
 backend="off"
-node="${TT_RASTER_NODE:-5}"
+node="${TT_RASTER_NODE:-$TT_RASTER_DEFAULT_NODE}"
 log=""
 while [[ $# -gt 0 ]]; do
     case "$1" in

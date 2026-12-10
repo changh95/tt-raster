@@ -15,12 +15,14 @@
 # LP_NUM_THREADS (--threads) sets the number of rasterizer threads of llvmpipe/lavapipe (default: all cores).
 set -euo pipefail
 
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=host_env.sh
+source "$root/scripts/host_env.sh"
 prefix="${TT_RASTER_MESA_LLVM_PREFIX:-$HOME/experiments/mesa-install-llvm}"
 size="1920x1080"
 use_x=1
 backend="off"
-node="${TT_RASTER_NODE:-5}"
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+node="${TT_RASTER_NODE:-$TT_RASTER_DEFAULT_NODE}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --threads) export LP_NUM_THREADS="$2"; shift 2 ;;

@@ -88,6 +88,7 @@ class FakeSim:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", default="reference")
+    ap.add_argument("--chips", type=int, default=1)
     args = ap.parse_args()
     W, N, FAR = 4, 96, 20.0
 
@@ -101,7 +102,7 @@ def main():
     body_q = TB.pose_bodies(model, W, np.random.default_rng(7))
     sim = FakeSim(model)
     sim.backend.published = wp.array(body_q, dtype=wp.transformf, device="cpu")
-    cfg = TtRasterRendererCfg(backend=args.backend, depth_clipping_behavior="max")
+    cfg = TtRasterRendererCfg(backend=args.backend, num_chips=args.chips, depth_clipping_behavior="max")
     r = TtRasterRenderer(cfg, sim=sim)
     check(sim.requires_newton_model and not sim.requires_usd_stage, "renderer asks for the Newton model, not the USD stage")
     r.initialize()

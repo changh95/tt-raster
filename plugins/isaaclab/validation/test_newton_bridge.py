@@ -105,6 +105,7 @@ def psnr(a, b):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", default="reference")
+    ap.add_argument("--chips", type=int, default=1)
     ap.add_argument("--size", type=int, default=96)
     args = ap.parse_args()
     W, N, FAR = 4, args.size, 20.0
@@ -130,7 +131,7 @@ def main():
     cam_pose = NB.camera_poses_opengl(cam_pos[None], cam_q_world[None])[0]
     ref_img = newton_render(model, body_q, cam_pos, cam_pose[3:], N, FAR)
 
-    scene = NB.NewtonScene(model, backend=args.backend)
+    scene = NB.NewtonScene(model, backend=args.backend, n_chips=args.chips)
     check(scene.skipped == [], "every shape type of the test model is mirrored")
     check(scene.num_instances == W * 7 + W * 0 + W, "instance count = per-world shapes + the global ground in every world "
           f"({scene.num_instances})")

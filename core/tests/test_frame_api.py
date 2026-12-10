@@ -51,6 +51,7 @@ def vert(x, y, z=0.5, w=1.0, c=(1, 1, 1, 1)):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", default="reference")
+    ap.add_argument("--chips", type=int, default=1)
     args = ap.parse_args()
     lib = ttraster._l()
     lib.ttr_context_create.restype = C.c_void_p
@@ -62,8 +63,8 @@ def main():
     LESS, LEQUAL, ALWAYS = 0, 1, 2
     LINEAR, FLAT, PERSP = 0, 1, 2
     W, H = 64, 48
-    ctx = lib.ttr_context_create(args.backend.encode(), 1)
-    check(bool(ctx), f"context created ({args.backend})")
+    ctx = lib.ttr_context_create(args.backend.encode(), args.chips)
+    check(bool(ctx), f"context created ({args.backend}, {args.chips} chip(s))")
 
     def frame(tris, shading=LINEAR, cull=0, depth_func=LESS, clear=(0, 0, 0, 1), clear_depth=1.0, flip=0, want_depth=True, state=None):
         """tris: list of 3-tuples of Vertex. Returns (rgba [H, W, 4] uint8, depth [H, W] float32 or None)."""

@@ -32,6 +32,7 @@ def psnr(a, b):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", default="reference")
+    ap.add_argument("--chips", type=int, default=1)
     args = ap.parse_args()
 
     scene = gs.Scene.synthetic(20000, seed=3, sh_degree=3)
@@ -60,10 +61,10 @@ def main():
         except ValueError as e:
             check("cannot open" in str(e), "a missing PLY is an error")
 
-    be = gs.Renderer(args.backend)
+    be = gs.Renderer(args.backend, chips=args.chips)
     d = be.render(scene, cam, (0.05, 0.05, 0.08))
     p = psnr(a, d)
-    check(p > 40, f"the {args.backend} backend against the float reference: PSNR {p:.2f} dB")
+    check(p > 40, f"the {args.backend} backend ({args.chips} chip(s)) against the float reference: PSNR {p:.2f} dB")
 
     try:
         gs.Scene(xyz, scale * 0, rot, opacity, sh)

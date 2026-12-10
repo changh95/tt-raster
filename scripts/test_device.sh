@@ -13,11 +13,15 @@ set -euo pipefail
 : "${TT_METAL_HOME:?set TT_METAL_HOME to a built tt-metal checkout}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
+# shellcheck source=host_env.sh
+source "$root/scripts/host_env.sh"
 export TT_RASTER_TIMEOUT="${TT_RASTER_TIMEOUT:-900}"
 bin="${TT_RASTER_BUILD_DIR:-$root/build}/core/tools"
-node="${TT_RASTER_NODE:-0}"
-mc_nodes="${TT_RASTER_MC_NODES:-0,1,2,3,4,5,6,7}"
-mc_chips="${TT_RASTER_MC_CHIPS:-1,2,4,8}"
+node="${TT_RASTER_NODE:-$TT_RASTER_DEFAULT_NODE}"
+mc_nodes="${TT_RASTER_MC_NODES:-$TT_RASTER_DETECTED_NODES}"
+mc_chips="${TT_RASTER_MC_CHIPS:-$TT_RASTER_DEFAULT_MC_CHIPS}"
+max_chips="$(tr ',' '\n' <<<"$mc_chips" | sort -n | tail -n 1)"
+
 scripts/run.sh "$node" "$bin/ttr_device" all --mode crops
 scripts/run.sh "$node" "$bin/ttr_device" all --mode grid --golden
 scripts/run.sh "$node" "$bin/ttr_device" coplanar_lequal --mode grid --strict
@@ -26,7 +30,10 @@ scripts/run.sh "$node" "$bin/ttr_shader_fuzz" --iters 60 --seed 1
 scripts/run.sh "$node" "$bin/ttr_shader_fuzz" --iters 30 --seed 1000 --blend
 scripts/run.sh "$node" "$bin/ttr_shader_fuzz" --mode smooth --iters 30 --seed 2000 --blend
 scripts/run.sh "$node" "$bin/ttr_shader_fuzz" --iters 4 --seed 3000 --size 1920 1088 --tris 1500
-scripts/run.sh "$mc_nodes" "$bin/ttr_shader_fuzz" --chips 8 --iters 20 --seed 4000 --blend
+if (( max_chips > 1 )); then
+    scripts/run.sh "$mc_nodes" "$bin/ttr_device" all --mode balanced --chips "$max_chips" --golden
+    scripts/run.sh "$mc_nodes" "$bin/ttr_shader_fuzz" --chips "$max_chips" --iters 20 --seed 4000 --blend
+fi
 # The same programs compiled to straight SFPI (core/src/tensix/shader_codegen.cpp) must stay bit-identical to the CPU reference; each frame
 # builds a kernel for its program set (about ten seconds each), so fewer iterations. Includes frames whose code does not fit and falls back.
 TTR_SHADER_COMPILE=1 scripts/run.sh "$node" "$bin/ttr_shader_fuzz" --iters 12 --seed 1

@@ -7,10 +7,15 @@
 #   TT_METAL_HOME=... scripts/test_pool.sh [pool, default 4,5]
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=host_env.sh
+source "$root/scripts/host_env.sh"
 : "${TT_METAL_HOME:?set TT_METAL_HOME}"
-pool="${1:-4,5}"
-py="${TT_RASTER_PYTHON:-$HOME/experiments/venv-newton/bin/python}"
-lib="${TTRASTER_LIB:-$root/build/core/libttraster.so}"
+pool="${1:-${TT_RASTER_POOL:-$TT_RASTER_DEFAULT_POOL}}"
+ttr_check_nodes "$pool" || exit 2
+read -ra pool_nodes <<<"$(ttr_expand_nodes "$pool")"
+n_pool="${#pool_nodes[@]}"
+py="$TT_RASTER_PYTHON"
+lib="${TTRASTER_LIB:-${TT_RASTER_BUILD_DIR:-$root/build}/core/libttraster.so}"
 work="$(mktemp -d)"
 trap '[[ -n "${KEEP:-}" ]] || rm -rf "$work"' EXIT
 
@@ -44,16 +49,24 @@ PY
 launch() {  # launch <n> <hold seconds>
     ( TTRASTER_LIB="$lib" "$root/scripts/run.sh" "pool:$pool" "$py" "$work/client.py" "$lib" "$2" >"$work/c$1.log" 2>&1 ) &
 }
-launch 1 90
-sleep 20
-launch 2 70
-sleep 20
-launch 3 1
+# Launch n_pool clients that each claim and hold a chip, then one extra client that must be refused.
+for ((i = 1; i <= n_pool; i++)); do
+    hold=$(( 30 + (n_pool - i + 1) * 20 ))
+    launch "$i" "$hold"
+    sleep 20
+done
+extra=$((n_pool + 1))
+launch "$extra" 1
 wait
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
-check "process 1 rendered on a chip" 'grep -q "^RENDERED" "$work/c1.log"'
-check "process 2 rendered on a chip" 'grep -q "^RENDERED" "$work/c2.log"'
-check "they used different chips" '[[ "$(grep -h "^RENDERED" "$work/c1.log" "$work/c2.log" | awk "{print \$3}" | sort -u | wc -l)" == 2 ]]'
-check "process 3 was refused with a message" 'grep -q "^REFUSED all Tensix devices of the pool" "$work/c3.log"'
-[[ $fail == 0 ]] && echo "device pool OK" || { echo "device pool FAILED"; for f in "$work"/c*.log; do echo "--- $f"; tail -n 5 "$f"; done; exit 1; }
+for ((i = 1; i <= n_pool; i++)); do
+    check "process $i rendered on a chip" "grep -q '^RENDERED' \"$work/c$i.log\""
+done
+if (( n_pool > 1 )); then
+    logs=()
+    for ((i = 1; i <= n_pool; i++)); do logs+=("$work/c$i.log"); done
+    check "all $n_pool processes used distinct chips" "[[ \"\$(grep -h '^RENDERED' ${logs[*]} | awk '{print \$3}' | sort -u | wc -l)\" == \"$n_pool\" ]]"
+fi
+check "process $extra was refused with a message" "grep -q '^REFUSED all Tensix devices of the pool' \"$work/c$extra.log\""
+[[ $fail == 0 ]] && echo "device pool OK ($n_pool chip(s) in pool $pool)" || { echo "device pool FAILED"; for f in "$work"/c*.log; do echo "--- $f"; tail -n 5 "$f"; done; exit 1; }

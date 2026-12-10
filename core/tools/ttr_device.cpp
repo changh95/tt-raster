@@ -32,6 +32,7 @@
 #include <string>
 #include <vector>
 
+#include "tensix/multichip.h"
 #include "tensix/tensix_renderer.h"
 #include "ttraster/image.h"
 #include "ttraster/oracle.h"
@@ -109,7 +110,7 @@ Compare compare_colour(const Frame& frame, const Framebuffer& ref, const DeviceF
 
 int main(int argc, char** argv) {
     std::string which = "all", mode = "crops", png_dir;
-    uint32_t w = 1920, h = 1088, n_cores = 0;
+    uint32_t w = 1920, h = 1088, n_cores = 0, chips = 1;
     int tile_x = -1, tile_y = -1, bench = 0;
     bool colour_only = false, strict = false, golden = false, plan_stats = false;
     std::map<std::string, std::string> defines;
@@ -123,6 +124,13 @@ int main(int argc, char** argv) {
             if (std::sscanf(argv[++i], "%d,%d", &tile_x, &tile_y) != 2) return 2;
         } else if (a == "--cores" && i + 1 < argc) {
             n_cores = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if (a == "--chips" && i + 1 < argc) {
+            const int c = std::atoi(argv[++i]);
+            if (c <= 0) {
+                std::fprintf(stderr, "ttr_device: --chips must be at least 1\n");
+                return 2;
+            }
+            chips = static_cast<uint32_t>(c);
         } else if (a == "--png" && i + 1 < argc) {
             png_dir = argv[++i];
         } else if (a == "--bench" && i + 1 < argc) {
@@ -142,7 +150,7 @@ int main(int argc, char** argv) {
         } else if (a[0] != '-') {
             which = a;
         } else {
-            std::fprintf(stderr, "usage: ttr_device [scene|all] [--size WxH] [--mode crops|grid] [--tile tx,ty] [--cores N] [--png DIR]\n");
+            std::fprintf(stderr, "usage: ttr_device [scene|all] [--size WxH] [--mode crops|grid|balanced] [--tile tx,ty] [--cores N] [--chips N] [--png DIR]\n");
             return 2;
         }
     }
@@ -153,6 +161,111 @@ int main(int argc, char** argv) {
     if (names.empty()) {
         std::fprintf(stderr, "unknown scene '%s'\n", which.c_str());
         return 2;
+    }
+
+    if (chips > 1) {
+        if (mode == "crops" || tile_x >= 0) {
+            std::fprintf(stderr, "ttr_device: --chips > 1 renders whole frames (use --mode grid or --mode balanced)\n");
+            return 2;
+        }
+        MultiChipRenderer mc(chips);
+        bool all_ok = true;
+        for (const std::string& name : names) {
+            Frame frame;
+            make_scene(name, w, h, frame);
+            const SetupResult setup = setup_frame(frame);
+            const TileBins bins = bin_triangles(setup, frame.tiles_x(), frame.tiles_y());
+            const Framebuffer ref = render_reference(frame, setup, bins);
+            DeviceOptions opt;
+            opt.defines = defines;
+            opt.debug_planes = !colour_only;
+            const MultiChipFrame mf = mc.render(frame, setup, bins, opt);
+            DeviceFrame dev;
+            dev.fb = *mf.fb;
+            dev.tile_rendered.assign(static_cast<size_t>(frame.tiles_x()) * frame.tiles_y(), 1);
+            const Compare c = colour_only ? compare_colour(frame, ref, dev) : compare(frame, ref, dev, DeviceFrame{}, strict);
+            const bool ok = c.id_bad == 0 && c.depth_bad == 0 && c.color_bad == 0 && c.pixels > 0;
+            all_ok &= ok;
+            double b = 0, u = 0, d = 0, rb = 0;
+            uint64_t recs = 0, blks = 0;
+            for (size_t i = 0; i < chips; i++) {
+                b = std::max(b, mf.times.chip[i].build_ms);
+                u = std::max(u, mf.times.chip[i].upload_ms);
+                d = std::max(d, mf.times.chip[i].device_ms);
+                rb = std::max(rb, mf.times.chip[i].readback_ms);
+                recs += mf.times.chip_records[i];
+                blks += mf.times.chip_tiles[i];
+            }
+            std::printf(
+                "%-17s %s  %u chip(s)  tiles %llu  pixels %llu  id %llu  depth %llu (max %.2e)  "
+                "colour exact %llu / 1 LSB %llu / worse %llu  skipped(ambiguous) %llu\n",
+                name.c_str(), ok ? "OK    " : "FAILED", chips, static_cast<unsigned long long>(blks),
+                static_cast<unsigned long long>(c.pixels), static_cast<unsigned long long>(c.id_bad),
+                static_cast<unsigned long long>(c.depth_bad), c.max_depth_err, static_cast<unsigned long long>(c.color_exact),
+                static_cast<unsigned long long>(c.color_1lsb), static_cast<unsigned long long>(c.color_bad),
+                static_cast<unsigned long long>(c.skipped));
+            std::printf(
+                "    records %llu  wall %.2f ms (slowest chip: build %.1f  upload %.1f  device %.2f  readback %.1f ms)\n",
+                static_cast<unsigned long long>(recs), mf.times.wall_ms, b, u, d, rb);
+            if (golden) {
+                Image g;
+                const std::string path = std::string(TT_RASTER_GOLDEN_DIR) + name + "_" + std::to_string(w) + "x" + std::to_string(h) + ".png";
+                if (!read_png(path, g) || g.width != w || g.height != h) {
+                    std::printf("    golden: cannot read %s\n", path.c_str());
+                    all_ok = false;
+                } else {
+                    const Image img = image_from_framebuffer(dev.fb, w, h);
+                    bool perspective = false;
+                    for (const Triangle& t : frame.triangles) perspective |= (t.perspective && !t.flat) || t.blend != BlendMode::None || t.shader != 0;
+                    uint64_t bad = 0, off_by_one = 0;
+                    for (uint32_t y = 0; y < h; y++)
+                        for (uint32_t x = 0; x < w; x++) {
+                            if (ref.ambiguous[ref.index(x, y)]) continue;
+                            const uint8_t* a = img.pixel(x, y);
+                            const uint8_t* bpx = g.pixel(x, y);
+                            if (std::memcmp(a, bpx, 4) == 0) continue;
+                            int worst = 0;
+                            for (int ch = 0; ch < 4; ch++) worst = std::max(worst, std::abs(static_cast<int>(a[ch]) - static_cast<int>(bpx[ch])));
+                            if (perspective && worst <= 1) off_by_one++; else bad++;
+                        }
+                    std::printf("    golden image: %llu mismatching pixels", static_cast<unsigned long long>(bad));
+                    if (perspective) std::printf(" (+ %llu within one level, allowed for perspective colours and blending)", static_cast<unsigned long long>(off_by_one));
+                    std::printf("\n");
+                    all_ok &= bad == 0;
+                }
+            }
+            if (bench > 0) {
+                std::vector<double> t_all, t_dev;
+                MultiChipTimes last;
+                for (int r = 0; r < bench; r++) {
+                    const MultiChipFrame bm = mc.render(frame, setup, bins, opt);
+                    t_all.push_back(bm.times.wall_ms);
+                    double dm = 0;
+                    for (size_t i = 0; i < chips; i++) dm = std::max(dm, bm.times.chip[i].device_ms);
+                    t_dev.push_back(dm);
+                    last = bm.times;
+                }
+                std::sort(t_all.begin(), t_all.end());
+                std::sort(t_dev.begin(), t_dev.end());
+                double wb = 0, wu = 0, wd = 0, wrb = 0;
+                for (size_t i = 0; i < chips; i++) {
+                    wb = std::max(wb, last.chip[i].build_ms);
+                    wu = std::max(wu, last.chip[i].upload_ms);
+                    wd = std::max(wd, last.chip[i].device_ms);
+                    wrb = std::max(wrb, last.chip[i].readback_ms);
+                }
+                std::printf("    bench x%d (%u chips): device min %.3f / median %.3f ms, whole render() median %.2f ms\n",
+                            bench, chips, t_dev.front(), t_dev[t_dev.size() / 2], t_all[t_all.size() / 2]);
+                std::printf("    warm frame (slowest chip): build %.2f ms  upload %.2f ms  device %.2f ms  readback %.2f ms\n",
+                            wb, wu, wd, wrb);
+            }
+            if (!png_dir.empty()) {
+                write_png(png_dir + "/" + name + "_device.png", image_from_framebuffer(dev.fb, w, h));
+                write_png(png_dir + "/" + name + "_reference.png", image_from_framebuffer(ref, w, h));
+            }
+        }
+        std::printf("%s\n", all_ok ? "OK" : "FAILED");
+        return all_ok ? 0 : 1;
     }
 
     auto mesh = tt::tt_metal::distributed::MeshDevice::create_unit_mesh(0);

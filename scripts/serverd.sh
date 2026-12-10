@@ -13,9 +13,15 @@
 # Exit status 0: the server was stopped on purpose (SIGINT or SIGTERM).
 set -uo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-node="${1:?usage: serverd.sh <node 0-7> [ttr_serverd arguments]}"
+# shellcheck source=host_env.sh
+source "$root/scripts/host_env.sh"
+node="${1:?usage: serverd.sh <node> [ttr_serverd arguments]}"
 shift
-[[ "$node" =~ ^[0-7]$ ]] || { echo "serverd.sh: node '$node' is outside the assigned tray (nodes 0-7)" >&2; exit 2; }
+if [[ "${TT_RASTER_SERVERD_BACKEND:-tensix}" == tensix ]]; then
+    ttr_check_nodes "$node" || exit 2
+else
+    [[ "$node" =~ ^[0-9]+$ ]] || { echo "serverd.sh: invalid node '$node'" >&2; exit 2; }
+fi
 build="${TT_RASTER_BUILD_DIR:-$root/build}"
 server="${TT_RASTER_SERVERD:-$build/core/tools/ttr_serverd}"
 backend_args=()
@@ -54,7 +60,7 @@ while true; do
             echo "serverd.sh: another process holds /dev/tenstorrent/$node; not resetting it" >&2
             sleep 10
         else
-            tt-smi -r "$node" || echo "serverd.sh: tt-smi -r $node failed" >&2
+            "$TT_RASTER_TTSMI" -r "$node" || echo "serverd.sh: $TT_RASTER_TTSMI -r $node failed" >&2
             sleep 5
         fi
     else

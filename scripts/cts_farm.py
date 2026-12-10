@@ -192,10 +192,33 @@ class Farm:
         return left
 
 
+def detect_allowed_nodes() -> list[int]:
+    spec = os.environ.get("TT_RASTER_ALLOWED_NODES", "").strip()
+    if spec:
+        out = []
+        for tok in spec.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if "-" in tok:
+                lo, hi = tok.split("-", 1)
+                out.extend(range(int(lo), int(hi) + 1))
+            else:
+                out.append(int(tok))
+        return sorted(set(out))
+    dev = pathlib.Path("/dev/tenstorrent")
+    if dev.is_dir():
+        found = sorted(int(p.name) for p in dev.iterdir() if p.name.isdigit())
+        if found:
+            return found
+    return [0]
+
+
 def main() -> int:
+    allowed = detect_allowed_nodes()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["off", "reference", "tensix"], default="tensix")
-    ap.add_argument("--nodes", default="0,1,2,3,4,5,6,7", help="tensix: device nodes of the assigned tray, one worker each")
+    ap.add_argument("--nodes", default=",".join(str(n) for n in allowed), help="tensix: device nodes on this host, one worker each")
     ap.add_argument("--workers", type=int, default=8, help="off/reference: number of parallel jobs")
     ap.add_argument("--threads", type=int, default=0, help="LP_NUM_THREADS per job (default: the CPU count divided by the workers, at least 4)")
     ap.add_argument("--groups", action="append", help="case pattern (repeatable); default: scripts/cts_groups.txt")
@@ -214,8 +237,8 @@ def main() -> int:
         except ValueError:
             print("cts_farm: --nodes takes a comma-separated list of node numbers", file=sys.stderr)
             return 2
-        if not args.nodes or any(n not in range(8) for n in args.nodes):
-            print("cts_farm: nodes must be in 0-7 (the assigned tray)", file=sys.stderr)
+        if not args.nodes or any(n not in allowed for n in args.nodes):
+            print(f"cts_farm: nodes must be in {allowed} (set TT_RASTER_ALLOWED_NODES to override)", file=sys.stderr)
             return 2
         n_workers = len(args.nodes)
     else:

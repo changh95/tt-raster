@@ -11,10 +11,12 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=host_env.sh
+source "$root/scripts/host_env.sh"
 prefix="${TT_RASTER_MESA_PREFIX:-$HOME/experiments/mesa-install}"
 build="${TT_RASTER_BUILD_DIR:-$root/build}"
-py="${TT_RASTER_PYTHON:-$HOME/experiments/venv-newton/bin/python}"
-node="${TT_RASTER_NODE:-5}"
+py="$TT_RASTER_PYTHON"
+node="${TT_RASTER_NODE:-$TT_RASTER_DEFAULT_NODE}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 

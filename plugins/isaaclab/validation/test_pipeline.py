@@ -40,11 +40,12 @@ def poses_for(sc, W, rep):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", default="reference")
+    ap.add_argument("--chips", type=int, default=1)
     ap.add_argument("--worlds", type=int, default=16)
     ap.add_argument("--size", type=int, default=64)
     args = ap.parse_args()
     W, N = args.worlds, args.size
-    sc = build_scene(W, args.backend, 1, 4, 16)
+    sc = build_scene(W, args.backend, args.chips, 4, 16)
     cam = ttraster.Camera(width=N, height=N, focal_length=S.CAMERA["focal_length"],
                           horizontal_aperture=S.CAMERA["horizontal_aperture"], vertical_aperture=S.CAMERA["horizontal_aperture"],
                           near_clip=S.CAMERA["near"], far_clip=S.CAMERA["far"])

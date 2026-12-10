@@ -8,7 +8,9 @@
 #   TT_METAL_HOME=... TT_RASTER_NODE=3 scripts/test_python.sh    also the Tensix backend on that node
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-py="${TT_RASTER_PYTHON:-$HOME/experiments/venv-newton/bin/python}"
+# shellcheck source=host_env.sh
+source "$root/scripts/host_env.sh"
+py="$TT_RASTER_PYTHON"
 testpath() {  # where a test lives
     if [[ "$1" == test_frame_api ]]; then echo "$root/core/tests/$1.py"; else echo "$root/plugins/isaaclab/validation/$1.py"; fi
 }
@@ -28,7 +30,10 @@ echo "== test_server (device server, CPU reference backend)"
 [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "test_server failed"; exit 1; }
 
 if [[ -n "${TT_METAL_HOME:-}" ]]; then
-    node="${TT_RASTER_NODE:-3}"
+    node="${TT_RASTER_NODE:-$TT_RASTER_DEFAULT_NODE}"
+    mc_nodes="${TT_RASTER_MC_NODES:-$TT_RASTER_DETECTED_NODES}"
+    mc_chips="${TT_RASTER_MC_CHIPS:-$TT_RASTER_DEFAULT_MC_CHIPS}"
+    max_chips="$(tr ',' '\n' <<<"$mc_chips" | sort -n | tail -n 1)"
     for t in test_newton_bridge test_isaaclab_shim test_pipeline test_frame_api; do
         echo "== $t (tensix backend, node $node)"
         "$root/scripts/run.sh" "$node" "$py" "$(testpath "$t")" --backend tensix 2>&1 | grep -E "^(ok|FAIL|skip|PASS)|failed|Error|Traceback"
@@ -37,5 +42,15 @@ if [[ -n "${TT_METAL_HOME:-}" ]]; then
     echo "== test_gaussian (tensix backend, node $node)"
     TTRASTER_GS_LIB="${TT_RASTER_BUILD_DIR:-$root/build}/plugins/gaussian/libttraster_gaussian.so" "$root/scripts/run.sh" "$node" "$py" "$root/plugins/gaussian/tests/test_gaussian.py" --backend tensix 2>&1 | grep -E "^(ok|FAIL|PASS)|Error|Traceback"
     [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "test_gaussian (tensix) failed"; exit 1; }
+    if (( max_chips > 1 )); then
+        for t in test_newton_bridge test_isaaclab_shim test_pipeline test_frame_api; do
+            echo "== $t (tensix backend, $max_chips chips: $mc_nodes)"
+            "$root/scripts/run.sh" "$mc_nodes" "$py" "$(testpath "$t")" --backend tensix --chips "$max_chips" 2>&1 | grep -E "^(ok|FAIL|skip|PASS)|failed|Error|Traceback"
+            [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "$t ($max_chips chips) failed"; exit 1; }
+        done
+        echo "== test_gaussian (tensix backend, $max_chips chips: $mc_nodes)"
+        TTRASTER_GS_LIB="${TT_RASTER_BUILD_DIR:-$root/build}/plugins/gaussian/libttraster_gaussian.so" "$root/scripts/run.sh" "$mc_nodes" "$py" "$root/plugins/gaussian/tests/test_gaussian.py" --backend tensix --chips "$max_chips" 2>&1 | grep -E "^(ok|FAIL|PASS)|Error|Traceback"
+        [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "test_gaussian (tensix, $max_chips chips) failed"; exit 1; }
+    fi
 fi
 echo "python tests OK"

@@ -7,7 +7,9 @@
 # CPU reference (colour identical, depth within the rasterizer's own ambiguity of 1e-6).
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-py="${TT_RASTER_PYTHON:-$HOME/experiments/venv-newton/bin/python}"
+# shellcheck source=host_env.sh
+source "$root/scripts/host_env.sh"
+py="$TT_RASTER_PYTHON"
 build="${TT_RASTER_BUILD_DIR:-$root/build}"
 dir="$(mktemp -d /tmp/ttr-sd-XXXXXX)"   # short: a Unix socket path holds at most 107 characters
 sock="$dir/s.sock"
@@ -58,7 +60,7 @@ PY
 
 echo "== supervisor: a hung frame, a (stand-in) reset, a new server"
 TT_RASTER_SERVERD_BACKEND=reference TT_RASTER_RESET_CMD="echo reset-called" TTR_SERVERD_TEST_HANG_AFTER=1 \
-    "$root/scripts/serverd.sh" 5 --socket "$sock" --frame-timeout 1 >"$dir/sup.log" 2>&1 &
+    "$root/scripts/serverd.sh" "$TT_RASTER_DEFAULT_NODE" --socket "$sock" --frame-timeout 1 >"$dir/sup.log" 2>&1 &
 sup=$!
 for _ in $(seq 1 100); do [[ -S "$sock" ]] && break; sleep 0.1; done
 CLIENT_MODE=restart "$py" "$dir/client.py"
@@ -67,7 +69,7 @@ kill -TERM "$sup"; wait "$sup" 2>/dev/null || true; sup=""
 echo "ok   the supervisor stops on SIGTERM"
 
 if [[ -n "${TT_METAL_HOME:-}" ]]; then
-    node="${TT_RASTER_NODE:-5}"
+    node="${TT_RASTER_NODE:-$TT_RASTER_DEFAULT_NODE}"
     echo "== a chip (node $node) behind the server, three client processes"
     "$root/scripts/serverd.sh" "$node" --socket "$sock" --frame-timeout 60 >"$dir/chip.log" 2>&1 &
     sup=$!
