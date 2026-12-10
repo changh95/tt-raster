@@ -33,7 +33,15 @@ else
     ttr_check_nodes "$nodes" || exit 2
 fi
 
-[[ "$bin" = /* ]] || bin="$root/$bin"
+if [[ "$bin" != /* ]]; then
+    if [[ -e "$root/$bin" ]]; then
+        bin="$root/$bin"
+    elif command -v "$bin" >/dev/null 2>&1; then
+        bin="$(command -v "$bin")"
+    else
+        bin="$root/$bin"
+    fi
+fi
 scratch="${TT_RASTER_RUN_DIR:-${TMPDIR:-/tmp}/tt-raster-run}"
 mkdir -p "$scratch"
 cd "$scratch"

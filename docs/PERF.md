@@ -340,3 +340,76 @@ Phase P of `docs/PLAN.md` replaces the per-core DRAM record lists with multicast
 
 In the geometry-bound cases the device is the smallest part of the frame (a floor of about 6 ms from encoding and the launch), and multicast changes only how records reach the cores inside the device column; it would not touch the host encoding, the upload or the read-back. In the shader-bound cases the device column is the arithmetic, which distribution does not change either. The one place where it could help is the host encoding and the upload for scenes whose triangles cover many tiles (Gaussians: 1.67 million records for 379,000 triangles, so a triangle-level stream would be about 4 times smaller, at the price of every core doing the bounding-box walk on its RISC-V core). Spike D showed that the mechanism works (one sender delivers about 1.3 to 1.5 TB/s to a 12 x 10 grid) but nothing measured here is limited by record distribution, so Phase P was not started; the next measurement that would change this is a scene whose host encoding exceeds its device time by a factor of several and whose triangles are large, and the Gaussian frames above are the closest (encoding 61 ms against a device time of 200 ms).
 
+## Host A: RTX 5090 vs Blackhole p150a (R1, 2026-12-11)
+
+Desktop host: 16-core / 32-thread x86_64 CPU, NVIDIA GeForce RTX 5090 (170 SMs, SM 12.0, CUDA 13.0, Vulkan 1.4.312), one Blackhole p150a (11 × 10 = 110 worker cores, firmware `19.15.0`, PCIe Gen5 x8 — x16-capable card in a bifurcated x8/x8 slot). Spike E (256 MiB host ↔ p150a DRAM): **9.33 GB/s write, 8.58 GB/s read**.
+
+### Core 1080p test scenes (1920 × 1088, colour plane, median of warm frames)
+
+Both sides run the exact same scenes, setup, binning and tile-relative FP32 rasterizer contract and pass pixel-for-pixel checks against the CPU reference and golden PNGs (`ttr_cuda_bench` on RTX 5090 with pinned host buffers vs `ttr_multichip --chips 1` on p150a; ms).
+
+| Scene | RTX 5090: setup+bin / encode / upload / device / readback | RTX 5090 frame (total) | p150a: encode / upload / device / readback | p150a frame (excl. setup+bin) | Ratio (total / device) |
+| --- | --- | --- | --- | --- | --- |
+| `one_triangle` | 0.02 / 0.04 / 0.02 / 0.013 / 0.42 | 0.51 (0.52) ms | 0.04 / 0.51 / 0.46 / 0.37 | 1.45 ms | 2.8× / 35× |
+| `fan` | 0.09 / 0.05 / 0.03 / 0.038 / 0.30 | 0.43 (0.52) ms | 0.13 / 1.24 / 0.49 / 1.03 | 3.26 ms | 6.4× / 13× |
+| `grid` | 0.66 / 0.11 / 0.09 / 0.042 / 0.30 | 0.58 (1.25) ms | 0.38 / 1.07 / 0.81 / 2.20 | 4.62 ms | 4.2× / 19× |
+| `interpenetrating` | 0.04 / 0.04 / 0.02 / 0.021 / 0.30 | 0.39 (0.43) ms | 0.07 / 0.80 / 0.49 / 1.05 | 2.83 ms | 6.7× / 23× |
+| `fullscreen` | 0.03 / 0.05 / 0.02 / 0.027 / 0.30 | 0.43 (0.46) ms | 0.07 / 0.95 / 0.58 / 1.16 | 3.29 ms | 7.2× / 21× |
+| `coplanar_lequal` | 0.02 / 0.03 / 0.01 / 0.014 / 0.30 | 0.37 (0.39) ms | 0.07 / 0.47 / 0.51 / 0.68 | 1.46 ms | 3.8× / 36× |
+| `perspective` | 0.08 / 0.08 / 0.04 / 0.027 / 0.57 | 0.74 (0.84) ms | 0.08 / 0.47 / 0.79 / 1.34 | 2.93 ms | 3.6× / 29× |
+| `state` | 0.08 / 0.05 / 0.04 / 0.047 / 0.30 | 0.45 (0.54) ms | 0.14 / 0.64 / 0.88 / 1.60 | 3.39 ms | 6.4× / 19× |
+| `shader` | 0.20 / 0.08 / 0.07 / 0.331 / 0.30 | 0.80 (1.00) ms | 0.14 / 0.98 / 2.72 / 2.14 | 5.12 ms | 5.3× / 8.2× |
+| `tiny_10k` | 0.55 / 0.10 / 0.05 / 0.026 / 0.30 | 0.50 (1.06) ms | 0.32 / 1.64 / 0.64 / 1.25 | 4.68 ms | 4.9× / 25× |
+| `random_10k` | 0.85 / 0.36 / 0.40 / 0.124 / 0.30 | 1.19 (2.19) ms | 1.54 / 1.81 / 2.69 / 1.71 | 8.48 ms | 4.3× / 22× |
+
+Notice the dramatic improvement of p150a on Host A compared to the earlier Galaxy 1-chip (x1) table (`1.45–8.48 ms` vs `12.2–16.5 ms`): faster host single-thread IPC cuts encoding (`0.04–1.54 ms` vs `4.3–4.9 ms`), and Gen5 x8 halves transfer times (`0.37–2.20 ms` vs `3.5–4.9 ms`). On RTX 5090, pinned 8.36 MB readback takes `0.30 ms` (~27.9 GB/s over Gen5 x8), making PCIe readback the largest single component of light CUDA frames.
+
+### Vulkan (`api/vulkan/tests/vk_offscreen`, 1920 × 1080, including D2H readback to host)
+
+Same geometry grids and 64-step `fract` ALU shader (`alu.frag`, ~131–134 instructions). `vk_offscreen` runs on NVIDIA's Vulkan driver (RTX 5090) and on system lavapipe (32 threads, LLVM 15.0.7); the identical geometry and ALU shader run on p150a through `libttraster` with `TTR_SHADER_COMPILE=1` (`api/vulkan/tests/bench_vk_ttr.py`; ALU images are bit-identical to lavapipe (`max 0`) and within 1 LSB of RTX 5090).
+
+| Workload (1920 × 1080) | RTX 5090 (NVIDIA Vulkan) | lavapipe (32T CPU) | p150a (1 chip, compiled): frame (setup+bin / enc+up / device / rb+copy) | p150a vs 32T lavapipe |
+| --- | --- | --- | --- | --- |
+| 1,058 triangles | 0.36 ms | 2.48 ms | 5.34 ms (0.3 / 1.2 / 0.7 / 2.1) | 0.46× |
+| 20,000 triangles | 0.58 ms | 6.65 ms | 7.98 ms (1.0 / 1.5 / 1.1 / 1.7) | 0.83× |
+| 100,352 triangles | 0.99 ms | 19.10 ms | 18.33 ms (5.6 / 4.2 / 2.1 / 2.9) | 1.04× |
+| 301,088 triangles | 1.79 ms | 46.02 ms | 43.66 ms (16.8 / 11.9 / 4.1 / 3.2) | 1.05× |
+| 4 layers, 131-instr ALU | 0.42 ms | 10.51 ms | 8.12 ms (0.1 / 1.4 / 4.5 / 1.8) | 1.29× |
+| 8 layers, 131-instr ALU | 0.50 ms | 16.62 ms | 13.79 ms (0.2 / 1.7 / 8.6 / 3.1) | 1.21× |
+| 16 layers, 131-instr ALU | 0.79 ms | 31.43 ms | 22.11 ms (0.4 / 2.7 / 16.4 / 4.1) | 1.42× |
+| 32 layers, 131-instr ALU | 0.86 ms | 61.89 ms | 39.64 ms (0.8 / 3.6 / 32.3 / 2.6) | 1.56× |
+
+On this 32-thread desktop CPU, one p150a with compiled shaders beats lavapipe starting at **4 ALU layers** (vs ~8 layers against the 64-thread Galaxy host) and reaches **1.56× faster** at 32 layers; NVIDIA's hardware Vulkan pipeline on RTX 5090 remains 14–46× faster across all cases.
+
+### Track I: batched cameras (1,024 environments of 96 × 96, cartpole scene)
+
+Newton's Warp ray tracer on RTX 5090 CUDA (`plugins/isaaclab/validation/bench_newton_cuda.py`, Warp 1.19.0, Newton 1.8.0) vs `libttraster` on p150a (`plugins/isaaclab/validation/bench_scene.py`, 323,584 triangles, 94,690 records). For RTX 5090, both GPU-resident (policy on CUDA) and pinned D2H readback to host are shown.
+
+| Outputs | RTX 5090 (Newton Warp CUDA): upload / refit+rt / pinned rb | RTX 5090 GPU-resident (with pinned rb) | p150a (`libttraster`): host / upload / device / readback+asm | p150a sync (pipelined) |
+| --- | --- | --- | --- | --- |
+| `depth` (37.7 MB) | 0.14 / 0.56 / 1.36 ms | 0.70 ms (2.06 ms) | 12.6 / 2.9 / 1.5 / 12.6 ms | 34.6 ms (37.3 ms) |
+| `rgb + depth` (75.5 MB) | 0.14 / 0.60 / 3.22 ms | 0.74 ms (3.96 ms) | 12.0 / 5.4 / 2.0 / 19.5 ms | 44.7 ms (46.9 ms) |
+| `depth, shape, rgb, normal` (226 MB) | 0.15 / 0.94 / 8.48 ms | 1.10 ms (9.57 ms) | 22.1 / 3.5 / 2.1 / 39.4 ms (2 passes) | 104.3 ms |
+
+(Note: on 32 CPU threads, pipelining two `libttraster` frames in flight does not improve steady-state frame time because the host stages saturate the worker pool concurrently; on 64 threads it reduced depth from 27 to 19 ms. Pinned readback on RTX 5090 runs at ~27 GB/s; naive pageable `.numpy()` readback took 21.4 / 41.9 / 127.9 ms.)
+
+### Track S: 3D Gaussian Splatting (1280 × 720, real trained `.ply` and demo scenes)
+
+Full GPU forward pass (`plugins/gaussian/tools/ttr_gsplat_cuda.cu`, EWA + SH + 16 × 16 tile radix sort + shared-memory front-to-back blend + pinned D2H readback) vs `plugins/gaussian` float CPU reference (32 threads) and p150a (1 chip, compiled shader). The trained `.ply` scene is a real-world roadway tile with 228,089 Gaussians (SH degree 0, 227,796 visible splats).
+
+| Scene (1280 × 720) | RTX 5090 CUDA: proj / sort / raster / rb → total | CPU float ref (32T): proj + bin + raster | p150a (compiled): proj + host / upload / device / rb → total | PSNR vs CPU ref (CUDA / p150a) |
+| --- | --- | --- | --- | --- |
+| Trained roadway `.ply` (228k, SH0) | 0.03 / 0.21 / 0.31 / 0.14 → **0.70 ms** (1,425 FPS) | 10.9 + 21.1 + 188.1 = **220.1 ms** | 10.0 + 111.0 / 24.4 / 52.7 / 0.7 → **214.2 ms** (204.2 excl. proj) | 88.5 dB / 56.4 dB |
+| Demo 200k (SH1) | 0.03 / 0.29 / 0.43 / 0.13 → **0.89 ms** (1,127 FPS) | 8.0 + 42.8 + 105.7 = **156.5 ms** | 9.5 + 151.8 / 23.3 / 159.2 / 0.9 → **349.8 ms** (340.3 excl. proj) | 98.1 dB / 51.1 dB |
+| Demo 800k (SH1) | 0.08 / 0.86 / 1.59 / 0.17 → **2.74 ms** (366 FPS) | 35.3 + 273.1 + 475.4 = **783.8 ms** | 40.7 + 750.1 / 107.4 / 631.2 / 0.9 → **1,554.5 ms** (1,513.8 excl. proj) | 95.2 dB / 41.4 dB |
+
+On the 32-thread desktop host, p150a edges out the 32-thread CPU float reference on the real trained `.ply` scene (204.2 ms vs 209.2 ms excl. projection, 56.40 dB PSNR, max 5 levels), while RTX 5090 CUDA is ~300–550× faster (0.70–2.74 ms, 88–98 dB PSNR).
+
+### Phase P (NoC multicast) re-evaluation on Host A
+
+With Gen5 x8 (9.3 GB/s write, 8.6 GB/s read) and a fast desktop host, the earlier x1 PCIe bottleneck disappeared on 1080p frames (`random_10k` dropped from 16.5 ms to 8.48 ms). Even so, the Phase P decision is unchanged:
+- **Core 1080p (`random_10k`)**: encode 1.54 ms, upload 1.81 ms, device 2.69 ms, readback 1.71 ms — roughly balanced across all four stages; multicast only alters intra-device distribution.
+- **Track I (`1024 × 96 × 96` depth)**: device is only 1.5 ms out of 34.6 ms (host vertex/setup/encode/assemble and readback dominate).
+- **Vulkan ALU (32 layers)**: device is 32.3 ms out of 39.6 ms, entirely SFPU arithmetic bound.
+- **Track S (3DGS)**: dominated by host record construction + SFPU per-splat arithmetic; float Dest accumulation and device-side projection would help far more than multicast.
+

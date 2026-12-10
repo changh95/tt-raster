@@ -64,6 +64,7 @@ def main():
     be = gs.Renderer(args.backend, chips=args.chips)
     d = be.render(scene, cam, (0.05, 0.05, 0.08))
     p = psnr(a, d)
+    check(d[..., 3].min() == 255, f"the {args.backend} backend image is opaque")
     check(p > 40, f"the {args.backend} backend ({args.chips} chip(s)) against the float reference: PSNR {p:.2f} dB")
 
     try:

@@ -339,3 +339,32 @@ Programs that produce a NaN, an infinity or a subnormal on sampled inputs are di
 **Measured.** 12 fragment shaders in `api/gl/tests/gl_scene.c` (`--fs`): Lambert and Phong per pixel, stripes from `gl_FragCoord`, `discard`, nested conditionals, a loop of `sin`, uniforms changing every frame, `smoothstep/mix/mod/floor`, write masks, fog from `gl_FragCoord.z`, an alpha computed by the shader (plus the old pass-through and `--glsl-alu`): every one is translated and drawn on the fast path, in the CPU backend and on a chip, against stock softpipe within 0.3 to 1.6 % of the pixels one level off (3.8 to 5.8 % for the shader with `floor` and `mod`, whose steps move on a rounding) and 0.01 to 0.1 % by more; chip against CPU backend within one level on 0.0015 % of the pixels. A shader with a loop of run-time bounds draws the stock result exactly (refused). `scripts/test_gl.sh` runs all of them. Interpreter cost and the GL frame times are in `docs/PERF.md`.
 
 **What is not done in G.6.** Texturing (no texture units; sampling would be a gather from DRAM per pixel), derivatives, loops with run-time bounds (a real branch on the SFPU would need the whole vector to agree), integer arithmetic, more than one colour output, depth writes from the shader, and speed of the interpreter itself (about 40 ns per instruction and vector, 50 cycles: decode-bound).
+
+## Host A bring-up and audit (2026-12-11)
+
+### Hardware and runtime (Host A: desktop with RTX 5090 + one p150a)
+
+| Fact | Value | Source |
+| --- | --- | --- |
+| Host CPU | 16-core / 32-thread x86_64 desktop CPU | `lscpu` |
+| GPU | NVIDIA GeForce RTX 5090 (170 SMs, SM 12.0, 31 GiB, CUDA 13.0, Vulkan 1.4.312) | `nvidia-smi`, `nvcc`, `vk_offscreen` |
+| Tenstorrent card | 1 × Blackhole p150a, firmware `19.15.0`, KMD `2.12.0`, 8 × 4080 MiB DRAM, 1536 KiB L1/core | `probe_device`, `tt-smi` |
+| Worker grid (`compute_with_storage_grid_size`) | Logical 12 × 10, worker grid **11 × 10 = 110 worker cores** (vs 12 × 10 = 120 on the Galaxy chips; queried at runtime, never hardcoded) | `probe_device` |
+| PCIe link (p150a) | Capable of Gen5 x16 (`32.0 GT/s × 16`), currently negotiated at **Gen5 x8** (`32.0 GT/s × 8`, shared x8/x8 bifurcation with the RTX 5090) | sysfs `current_link_*` / `max_link_*`, `tt-smi` |
+| Host ↔ p150a bandwidth (Spike E, 256 MiB) | **9.33 GB/s write, 8.58 GB/s read** | `spike_e unit` |
+| `tt-metal` | Built `v0.80.0-dev` checkout (clang-20 Release); all 102 host/device targets build and pass 1-chip acceptance (`scripts/test_device.sh`, `scripts/test_python.sh`, `scripts/test_serverd.sh`, `scripts/test_pool.sh`) | `scripts/build.sh` |
+
+### Bugs found and fixed during the pre-development audit
+
+1. **`test_golden` failure under GCC (`core/src/ttraster/scenes.cpp`, `core/tools/ttr_shader_fuzz.cpp`):** `scene_state` passed four `rng.range(...)` calls in one argument list (`vtx(...)`), violating C++ evaluation-order independence; GCC evaluated right-to-left while Clang (which produced the committed golden) evaluated left-to-right, causing 1,383,070 differing pixels on `state`. Extracted each RNG call into its own statement in left-to-right order so GCC and Clang agree bit for bit.
+2. **Opaque alpha missing in 3DGS backend path (`plugins/gaussian/src/gs/render.cpp`):** `render_backend` returned the RGBA8 framebuffer directly after `BlendMode::Alpha` blended all four channels equally, leaving the PNG alpha channel around 60–100 instead of 255 (dimmed renders in viewers and 225-level diffs in `ttr_compare` despite 56.4 dB RGB PSNR). Forced output alpha to 255 to match `to_image(FloatImage)` and added an opacity check in `plugins/gaussian/tests/test_gaussian.py`.
+3. **Multi-chip and empty-plan edge cases in `core/src/tensix/tensix_renderer.cpp`:** (a) An empty shaded plan (`blocks_total == 0`, e.g., fewer active tiles than chips on a multi-chip shader frame) previously had non-empty `words` (holding the program table) and proceeded to allocate a 0-byte `out_buf` and empty `CoreRangeSet` in tt-metal; now returns early. (b) `prepare_kernel_dir` collided on `.tmp<pid>` when multi-chip threads compiled the same shader set concurrently in one process, and hashed `directory_iterator` in unsorted order; now sorts files and synchronizes creation with a mutex and atomic sequence suffix. (c) In-memory `failed_` cache now keys on `disk_key` (which includes `plane_mask`, `less_equal`, and `CodegenOptions`).
+4. **Device server and remote client hardening (`core/tools/ttr_serverd.cpp`, `core/src/ttraster/remote.cpp`):** joined the watchdog thread cleanly on exit instead of detaching (avoiding exit UAF on stack `Server`), incremented `clients` before spawning `serve()`, validated `--chips >= 1`, closed the probe fd on early exit, added `SO_SNDTIMEO` alongside `SO_RCVTIMEO` on client sockets, and validated `attr_offset % 3 == 0` in `decode_frame`.
+5. **PLY reader inner-loop speed (`plugins/gaussian/src/gs/ply.cpp`):** pre-resolved property indices once outside the vertex loop (eliminating ~62 `std::map` lookups and string allocations per Gaussian) and verified `end_header` is present.
+6. **Mesa hook fixes (`api/gl/llvmpipe_tensix/lp_tensix.c`, `api/gl/softpipe_tensix/sp_tensix.c`):** `TTR_LP_DEBUG=0` and `TTR_GL_DEBUG=0` no longer enable debug logging; `REALLOC` calls now pass the actual `old_size` instead of `0`.
+7. **Per-host device configuration (`scripts/host_env.sh`, `core/tools/ttr_device.cpp`):** removed Galaxy 0–7 tray hardcoding across all scripts (auto-detects `/dev/tenstorrent/*` or honors `TT_RASTER_ALLOWED_NODES` / `host.env`), added `--chips N` to `ttr_device`, `test_frame_api.py`, `test_gaussian.py`, `test_pipeline.py`, `test_newton_bridge.py`, and `test_isaaclab_shim.py`.
+
+### Open environment items on Host A
+
+- **Mesa 26.3.0 (`build_mesa.sh --llvm`) & Vulkan CTS:** `flex`, `bison`, `libx11-dev`, `libdrm-dev`, `libvulkan-dev`, `vulkan-tools`, `xvfb`, `mesa-utils` are not installed on Host A and `apt-get install` requires a sudo password. Headless Vulkan (`vk_offscreen`) was built without sudo using `Vulkan-Headers` and `glslang 16.7.0` against the system `libvulkan.so.1`, NVIDIA Vulkan ICD (`nvidia_icd.json`) and system lavapipe (`lvp_icd.x86_64.json`), and compared with `libttraster` on p150a (`api/vulkan/tests/bench_vk_ttr.py`).
+- **Isaac Lab 3.x live training:** `venv-newton` (Warp 1.19.0 CUDA + Newton 1.8.0 + MuJoCo 3.17.0) is installed and passes all Track I benchmarks and tests on both RTX 5090 and p150a; a standalone Isaac Lab 3.x checkout is not yet installed on Host A.

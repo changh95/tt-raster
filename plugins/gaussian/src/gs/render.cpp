@@ -184,7 +184,11 @@ Image render_backend(const std::vector<Splat>& splats, const Camera& cam, const 
         stats->build_ms = build_ms;
         stats->render_ms = ms_since(t0);
     }
-    return image_from_framebuffer(fb, cam.width, cam.height);
+    Image img = image_from_framebuffer(fb, cam.width, cam.height);
+    // Blending uses the same factor pair on all four channels, so alpha shrinks below 255; a composited
+    // 3DGS image over its background is opaque (matching to_image(FloatImage)).
+    for (size_t i = 3; i < img.rgba.size(); i += 4) img.rgba[i] = 255;
+    return img;
 }
 
 double psnr_rgb(const Image& a, const Image& b, uint32_t* max_error) {
