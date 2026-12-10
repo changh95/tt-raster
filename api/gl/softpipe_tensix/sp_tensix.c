@@ -202,9 +202,10 @@ sp_tensix_create(struct softpipe_context *sp)
    if (!t)
       return NULL;
    t->sp = sp;
-   t->debug = getenv("TTR_GL_DEBUG") != NULL;
+   const char *dbg = getenv("TTR_GL_DEBUG");
+   t->debug = dbg && *dbg && strcmp(dbg, "0") != 0;
    g_min_pixels = getenv("TTR_GL_MIN_PIXELS") ? (unsigned)strtoul(getenv("TTR_GL_MIN_PIXELS"), NULL, 10) : 0;
-   t->debug_tgsi = t->debug && atoi(getenv("TTR_GL_DEBUG")) >= 2;
+   t->debug_tgsi = t->debug && atoi(dbg) >= 2;
    if (!load_api(t, lib && *lib ? lib : "libttraster.so")) {
       FREE(t);
       return NULL;
@@ -842,14 +843,16 @@ sp_tensix_tri(struct sp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
       return false;
    }
    if (t->nverts + 3 > t->cap) {
+      const size_t old_cap = t->cap;
       t->cap = t->cap ? t->cap * 2 : 3 * 1024;
-      t->verts = REALLOC(t->verts, 0, t->cap * sizeof(ttr_vertex));
+      t->verts = REALLOC(t->verts, old_cap * sizeof(ttr_vertex), t->cap * sizeof(ttr_vertex));
    }
    if (t->shaded) {
       const size_t need = (t->nverts + 3) * (size_t)t->prog->num_inputs;
       if (need > t->attrs_cap) {
+         const size_t old_cap = t->attrs_cap;
          t->attrs_cap = MAX2(need * 2, 3 * 1024 * 8);
-         t->attrs = REALLOC(t->attrs, 0, t->attrs_cap * sizeof(float));
+         t->attrs = REALLOC(t->attrs, old_cap * sizeof(float), t->attrs_cap * sizeof(float));
       }
    }
    for (int k = 0; k < 3; k++) {

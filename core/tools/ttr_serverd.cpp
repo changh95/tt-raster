@@ -88,7 +88,6 @@ struct Server {
     }
 
     void serve(int fd) {
-        clients++;
         {
             std::lock_guard<std::mutex> lock(fds_mutex);
             fds.insert(fd);
@@ -150,8 +149,10 @@ struct Server {
     }
 
     void watchdog() {
-        while (!g_stop) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        std::unique_lock<std::mutex> lock(wd_mutex);
+        while (!wd_stop) {
+            wd_cv.wait_for(lock, std::chrono::milliseconds(250), [&] { return wd_stop || g_stop.load(); });
+            if (wd_stop || g_stop) break;
             for (int i = 0; i < kRenderSlots; i++) {
                 const int64_t t = slot_started[i];
                 if (t != 0 && now_ms() - t > static_cast<int64_t>(frame_timeout_s * 1000)) {
@@ -162,6 +163,16 @@ struct Server {
             }
         }
     }
+    void stop_watchdog() {
+        {
+            std::lock_guard<std::mutex> lock(wd_mutex);
+            wd_stop = true;
+        }
+        wd_cv.notify_all();
+    }
+    std::mutex wd_mutex;
+    std::condition_variable wd_cv;
+    bool wd_stop = false;
     std::string socket_path;
 };
 
@@ -175,7 +186,14 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--socket" && i + 1 < argc) s.socket_path = argv[++i];
         else if (a == "--backend" && i + 1 < argc) s.backend_name = argv[++i];
-        else if (a == "--chips" && i + 1 < argc) s.chips = static_cast<size_t>(std::atoi(argv[++i]));
+        else if (a == "--chips" && i + 1 < argc) {
+            const int n = std::atoi(argv[++i]);
+            if (n <= 0) {
+                std::fprintf(stderr, "ttr_serverd: --chips must be at least 1\n");
+                return 2;
+            }
+            s.chips = static_cast<size_t>(n);
+        }
         else if (a == "--frame-timeout" && i + 1 < argc) s.frame_timeout_s = std::atof(argv[++i]);
         else if (a == "--verbose") s.verbose = true;
         else {
@@ -196,6 +214,7 @@ int main(int argc, char** argv) {
         addr.sun_family = AF_UNIX;
         std::memcpy(addr.sun_path, s.socket_path.c_str(), s.socket_path.size() + 1);
         if (::connect(probe, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0) {
+            ::close(probe);
             std::fprintf(stderr, "ttr_serverd: a server is already listening on %s\n", s.socket_path.c_str());
             return 1;
         }
@@ -239,7 +258,7 @@ int main(int argc, char** argv) {
     ::sigaction(SIGTERM, &sa, nullptr);
     ::signal(SIGPIPE, SIG_IGN);
 
-    std::thread(&Server::watchdog, &s).detach();
+    std::thread wd(&Server::watchdog, &s);
     std::fprintf(stderr, "ttr_serverd: serving %s on %s (frame timeout %.0f s)\n", s.backend_name.c_str(), s.socket_path.c_str(), s.frame_timeout_s);
     while (!g_stop) {
         pollfd p{lfd, POLLIN, 0};
@@ -250,10 +269,13 @@ int main(int argc, char** argv) {
             ::close(fd);
             continue;
         }
+        s.clients++;
         std::thread(&Server::serve, &s, fd).detach();
     }
     ::close(lfd);
     ::unlink(s.socket_path.c_str());
+    s.stop_watchdog();
+    wd.join();
     s.stop_reading();
     // Give the frames in flight a moment to finish before the backend is torn down.
     for (int i = 0; i < 100 && s.clients > 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));

@@ -57,7 +57,7 @@ bool read_ply(const std::string& path, GaussianScene* out, std::string* error) {
     std::getline(in, line);
     if (line.rfind("ply", 0) != 0) return fail(error, path + " is not a PLY file");
     size_t n = 0;
-    bool binary = false, in_vertex = false;
+    bool binary = false, in_vertex = false, saw_end = false;
     std::vector<Prop> props;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -84,10 +84,12 @@ bool read_ply(const std::string& path, GaussianScene* out, std::string* error) {
             if (!type_info(type, &p.size, &p.kind)) return fail(error, "unsupported property type '" + type + "'");
             props.push_back(p);
         } else if (w == "end_header") {
+            saw_end = true;
             break;
         }
     }
     if (!binary) return fail(error, "no format line");
+    if (!saw_end) return fail(error, "missing end_header");
     std::map<std::string, size_t> idx;
     std::vector<size_t> offset(props.size());
     size_t stride = 0;
@@ -109,23 +111,32 @@ bool read_ply(const std::string& path, GaussianScene* out, std::string* error) {
     else return fail(error, "f_rest has " + std::to_string(n_rest) + " components; expected 0, 9, 24 or 45");
     const uint32_t K = (degree + 1) * (degree + 1);
 
+    // Pre-resolve every property index once before reading the vertices (avoids map lookups in the inner loop).
+    const size_t i_xyz[3] = {idx["x"], idx["y"], idx["z"]};
+    const size_t i_op = idx["opacity"];
+    const size_t i_sc[3] = {idx["scale_0"], idx["scale_1"], idx["scale_2"]};
+    const size_t i_rot[4] = {idx["rot_0"], idx["rot_1"], idx["rot_2"], idx["rot_3"]};
+    const size_t i_dc[3] = {idx["f_dc_0"], idx["f_dc_1"], idx["f_dc_2"]};
+    std::vector<size_t> i_rest(n_rest);
+    for (size_t r = 0; r < n_rest; r++) i_rest[r] = idx["f_rest_" + std::to_string(r)];
+
     std::vector<uint8_t> row(stride);
     GaussianScene s;
     s.sh_degree = degree;
     s.xyz.resize(3 * n); s.scale.resize(3 * n); s.rot.resize(4 * n); s.opacity.resize(n); s.sh.assign(n * K * 3, 0.0f);
-    auto val = [&](const char* name) { return read_value(row.data() + offset[idx[name]], props[idx[name]]); };
+    auto val = [&](size_t pi) { return read_value(row.data() + offset[pi], props[pi]); };
     for (size_t i = 0; i < n; i++) {
         if (!in.read(reinterpret_cast<char*>(row.data()), static_cast<std::streamsize>(stride))) return fail(error, "file ends inside the vertex data");
-        s.xyz[3 * i] = static_cast<float>(val("x")); s.xyz[3 * i + 1] = static_cast<float>(val("y")); s.xyz[3 * i + 2] = static_cast<float>(val("z"));
-        s.opacity[i] = static_cast<float>(1.0 / (1.0 + std::exp(-val("opacity"))));
-        for (int k = 0; k < 3; k++) s.scale[3 * i + k] = static_cast<float>(std::exp(val(("scale_" + std::to_string(k)).c_str())));
+        for (int k = 0; k < 3; k++) s.xyz[3 * i + k] = static_cast<float>(val(i_xyz[k]));
+        s.opacity[i] = static_cast<float>(1.0 / (1.0 + std::exp(-val(i_op))));
+        for (int k = 0; k < 3; k++) s.scale[3 * i + k] = static_cast<float>(std::exp(val(i_sc[k])));
         double q[4], len = 0;
-        for (int k = 0; k < 4; k++) { q[k] = val(("rot_" + std::to_string(k)).c_str()); len += q[k] * q[k]; }
+        for (int k = 0; k < 4; k++) { q[k] = val(i_rot[k]); len += q[k] * q[k]; }
         len = std::sqrt(len);
         for (int k = 0; k < 4; k++) s.rot[4 * i + k] = len > 0 ? static_cast<float>(q[k] / len) : (k == 0 ? 1.0f : 0.0f);
-        for (int c = 0; c < 3; c++) s.sh[(i * K + 0) * 3 + c] = static_cast<float>(val(("f_dc_" + std::to_string(c)).c_str()));
+        for (int c = 0; c < 3; c++) s.sh[(i * K + 0) * 3 + c] = static_cast<float>(val(i_dc[c]));
         for (int c = 0; c < 3; c++) {
-            for (uint32_t k = 1; k < K; k++) s.sh[(i * K + k) * 3 + c] = static_cast<float>(val(("f_rest_" + std::to_string(c * (K - 1) + (k - 1))).c_str()));
+            for (uint32_t k = 1; k < K; k++) s.sh[(i * K + k) * 3 + c] = static_cast<float>(val(i_rest[c * (K - 1) + (k - 1)]));
         }
     }
     *out = std::move(s);
@@ -193,7 +204,7 @@ GaussianScene make_synthetic_scene(size_t n, uint32_t seed, uint32_t sh_degree) 
         float q[4], len = 0;
         for (float& v : q) { v = gauss(rng); len += v * v; }
         len = std::sqrt(len);
-        for (int k = 0; k < 4; k++) s.rot[4 * i + k] = q[k] / len;
+        for (int k = 0; k < 4; k++) s.rot[4 * i + k] = len > 0 ? q[k] / len : (k == 0 ? 1.0f : 0.0f);
         s.opacity[i] = 0.2f + 0.75f * u01(rng);
         for (int c = 0; c < 3; c++) {
             s.sh[(i * K) * 3 + c] = (col[c] - 0.5f) / 0.28209479177387814f;   // degree-0 term gives exactly this colour

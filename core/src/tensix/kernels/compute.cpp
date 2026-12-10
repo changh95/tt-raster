@@ -92,6 +92,8 @@ void kernel_main() {
         uint32_t n_pages = 1;
 #ifdef RASTER_SHADERS
         float tile_cx = 0.0f, tile_cy = 0.0f;   // the tile centre in window pixels
+        (void)tile_cx;
+        (void)tile_cy;
 #endif
         for (uint32_t p = 0; p < n_pages; p++) {
             cb_wait_front(cb_tri, 1);

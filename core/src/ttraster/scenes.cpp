@@ -426,8 +426,11 @@ void scene_state(Frame& f, uint32_t w, uint32_t h) {
         for (int i = 0; i < 3; i++) {
             const float dx = rng.range(-0.3f, 0.3f) * W;
             const float dy = rng.range(-0.3f, 0.3f) * H;
-            Vertex v = vtx(cx + dx, cy + dy, k % 6 == 5 ? z0 : z0 + rng.range(-0.05f, 0.05f), rng.range(0.1f, 1.0f),
-                           rng.range(0.1f, 1.0f), rng.range(0.1f, 1.0f));
+            const float z = k % 6 == 5 ? z0 : z0 + rng.range(-0.05f, 0.05f);
+            const float r = rng.range(0.1f, 1.0f);
+            const float g = rng.range(0.1f, 1.0f);
+            const float b = rng.range(0.1f, 1.0f);
+            Vertex v = vtx(cx + dx, cy + dy, z, r, g, b);
             v.color[3] = (k % 6 == 0 || k % 6 == 5) ? 1.0f : alpha;
             t.v[i] = v;
         }

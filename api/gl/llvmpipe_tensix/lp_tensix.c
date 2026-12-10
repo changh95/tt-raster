@@ -203,8 +203,9 @@ lp_tensix_create(struct lp_setup_context *setup)
       return NULL;
    t->setup = setup;
    t->lp = llvmpipe_context(setup->pipe);
-   t->debug = getenv("TTR_LP_DEBUG") != NULL;
-   t->debug_tgsi = t->debug && atoi(getenv("TTR_LP_DEBUG")) >= 2;
+   const char *dbg = getenv("TTR_LP_DEBUG");
+   t->debug = dbg && *dbg && strcmp(dbg, "0") != 0;
+   t->debug_tgsi = t->debug && atoi(dbg) >= 2;
    if (!load_api(t, lib && *lib ? lib : "libttraster.so")) {
       FREE(t);
       return NULL;
@@ -988,14 +989,16 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
       return false;
    }
    if (t->nverts + 3 > t->cap) {
+      const size_t old_cap = t->cap;
       t->cap = t->cap ? t->cap * 2 : 3 * 1024;
-      t->verts = REALLOC(t->verts, 0, t->cap * sizeof(ttr_vertex));
+      t->verts = REALLOC(t->verts, old_cap * sizeof(ttr_vertex), t->cap * sizeof(ttr_vertex));
    }
    if (t->shaded) {
       const size_t need = (t->nverts + 3) * (size_t)t->prog->num_inputs;
       if (need > t->attrs_cap) {
+         const size_t old_cap = t->attrs_cap;
          t->attrs_cap = MAX2(need * 2, 3 * 1024 * 8);
-         t->attrs = REALLOC(t->attrs, 0, t->attrs_cap * sizeof(float));
+         t->attrs = REALLOC(t->attrs, old_cap * sizeof(float), t->attrs_cap * sizeof(float));
       }
    }
    for (int k = 0; k < 3; k++) {

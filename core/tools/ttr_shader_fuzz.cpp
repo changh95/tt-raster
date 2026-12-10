@@ -152,7 +152,9 @@ struct ProgramBuilder {
             for (uint32_t i = 0; i < count; i++) total += weights[i];
             uint32_t pick = rng.below(total), k = 0;
             while (pick >= weights[k]) pick -= weights[k++];
-            emit(ops[k], rng.below(p.num_regs), rng.chance(0.1));
+            const uint32_t dst = rng.below(p.num_regs);
+            const bool sat = rng.chance(0.1);
+            emit(ops[k], dst, sat);
         }
         // The colour: every channel from some register, mostly through Frc so that it is not just 0 or 1.
         for (uint32_t k = 0; k < 4; k++) {

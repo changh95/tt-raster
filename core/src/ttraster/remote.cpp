@@ -184,7 +184,7 @@ bool decode_frame(const uint8_t* data, size_t size, Frame* out, std::string* err
     if (!r.ok || r.left != 0) return fail("trailing or missing bytes");
     for (const Triangle& t : f.triangles) {
         if (t.shader > f.shaders.size()) return fail("triangle names a shader that does not exist");
-        if (t.shader != 0 && static_cast<uint64_t>(t.attr_offset) + 3ull * f.shaders[t.shader - 1].num_inputs > f.attrs.size())
+        if (t.shader != 0 && (t.attr_offset % 3 != 0 || static_cast<uint64_t>(t.attr_offset) + 3ull * f.shaders[t.shader - 1].num_inputs > f.attrs.size()))
             return fail("triangle varyings outside the attribute table");
         if (!f.viewports.empty() && t.viewport >= f.viewports.size()) return fail("triangle names a viewport that does not exist");
     }
@@ -358,6 +358,7 @@ bool RemoteBackend::try_remote(Slot& s, const Frame& frame, uint32_t planes) {
         if (const char* t = std::getenv("TTR_SERVER_TIMEOUT_MS")) timeout_ms = std::strtol(t, nullptr, 10);
         timeval tv{static_cast<time_t>(timeout_ms / 1000), static_cast<suseconds_t>((timeout_ms % 1000) * 1000)};
         ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
         s.fd = fd;
         remote::Header h;
         std::vector<uint8_t> reply;

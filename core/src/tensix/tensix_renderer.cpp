@@ -253,18 +253,6 @@ std::string kernel_source_dir() {
     return kdir_env != nullptr ? std::string(kdir_env) + "/" : std::string(TT_RASTER_TENSIX_KERNELS);
 }
 
-// A key over the programs of a frame (code, register counts, interface), for remembering which program sets did not build.
-uint64_t shader_set_key(const std::vector<ShaderProgram>& programs) {
-    uint64_t h = 1469598103934665603ull;
-    auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
-    for (const ShaderProgram& p : programs) {
-        mix(p.num_inputs); mix(p.num_regs); mix(p.out_reg); mix(static_cast<uint64_t>(p.fragcoord_reg) + 7);
-        for (const ShaderInstr& in : p.code) for (uint32_t w : in.w) mix(w);
-        mix(0xfeedu);
-    }
-    return h & ~3ull;   // the low two bits carry the level
-}
-
 CodegenOptions codegen_options(const DeviceOptions& opt) {
     if (opt.codegen) {
         CodegenOptions c = *opt.codegen;
@@ -286,10 +274,14 @@ std::string prepare_kernel_dir(const std::string& kernel_dir, const std::string&
     namespace fs = std::filesystem;
     uint64_t h = 1469598103934665603ull;   // FNV-1a over the header and the kernel directory name
     for (char c : header + kernel_dir) h = (h ^ static_cast<unsigned char>(c)) * 1099511628211ull;
-    // The kernel sources are part of the key too: an edit of a kernel must not reuse an old copy.
+    // The kernel sources are part of the key too (sorted so the hash does not depend on directory order).
+    std::vector<fs::path> files;
     for (const auto& e : fs::directory_iterator(kernel_dir)) {
-        if (!e.is_regular_file()) continue;
-        std::ifstream f(e.path(), std::ios::binary);
+        if (e.is_regular_file()) files.push_back(e.path());
+    }
+    std::sort(files.begin(), files.end());
+    for (const fs::path& fpath : files) {
+        std::ifstream f(fpath, std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         for (char c : text) h = (h ^ static_cast<unsigned char>(c)) * 1099511628211ull;
     }
@@ -297,11 +289,14 @@ std::string prepare_kernel_dir(const std::string& kernel_dir, const std::string&
     char name[32];
     std::snprintf(name, sizeof name, "%016llx", static_cast<unsigned long long>(h));
     const fs::path dir = root / name;
+    static std::mutex cache_mutex;
+    static std::atomic<uint64_t> tmp_seq{0};
+    std::lock_guard<std::mutex> lock(cache_mutex);
     if (!fs::exists(dir / "shader_compiled.h")) {
-        const fs::path tmp = root / (std::string(name) + ".tmp" + std::to_string(::getpid()));
+        const fs::path tmp = root / (std::string(name) + ".tmp" + std::to_string(::getpid()) + "_" + std::to_string(tmp_seq.fetch_add(1)));
         fs::create_directories(tmp);
-        for (const auto& e : fs::directory_iterator(kernel_dir)) {
-            if (e.is_regular_file()) fs::copy_file(e.path(), tmp / e.path().filename(), fs::copy_options::overwrite_existing);
+        for (const fs::path& fpath : files) {
+            fs::copy_file(fpath, tmp / fpath.filename(), fs::copy_options::overwrite_existing);
         }
         std::ofstream(tmp / "shader_compiled.h") << header;
         std::error_code ec;
@@ -415,7 +410,6 @@ DeviceFrame TensixRenderer::render(
     // Compiled kernels may not build (the code does not fit the core's kernel text, or the compiler runs out of local registers):
     // try level 2 (values kept in local registers), then level 1 (everything through Dest), then the interpreter, and remember what failed
     // (in this process, and in the cache directory for the next one).
-    const uint64_t key = shader_set_key(frame.shaders);
     const uint32_t mask = effective_plane_mask(opt);
     const bool less_equal = frame.depth_func == DepthFunc::LessEqual;
     for (uint32_t level = std::min<uint32_t>(opt.compile_level, 2); level >= 1; level--) {
@@ -425,9 +419,9 @@ DeviceFrame TensixRenderer::render(
         const uint64_t disk_key = shader_set_hash(frame.shaders, mask, less_equal, level, copt) ^ kernel_sources_hash();
         {
             std::lock_guard<std::mutex> lock(failed_mutex_);
-            if (failed_.count(key | level) != 0) continue;
-            if (failed_checked_.insert(key | level).second && shader_set_known_failed(disk_key)) {
-                failed_.insert(key | level);
+            if (failed_.count(disk_key) != 0) continue;
+            if (failed_checked_.insert(disk_key).second && shader_set_known_failed(disk_key)) {
+                failed_.insert(disk_key);
                 continue;
             }
         }
@@ -440,7 +434,7 @@ DeviceFrame TensixRenderer::render(
             why = why.substr(0, why.find('\n'));
             std::fprintf(stderr, "tensix: kernel with compiled shaders (level %u) failed (%s); trying the next level\n", level, why.c_str());
             std::lock_guard<std::mutex> lock(failed_mutex_);
-            failed_.insert(key | level);
+            failed_.insert(disk_key);
             remember_shader_set_failed(disk_key);
         }
     }
@@ -604,7 +598,7 @@ DeviceFrame TensixRenderer::render_impl(
         out.times.vec_partial += cc.vec_partial;
         out.times.vec_full += cc.vec_full;
     }
-    if (words.empty()) {
+    if (blocks_total == 0 || words.empty()) {
         return out;
     }
     out.times.build_ms = ms_since(t0);
