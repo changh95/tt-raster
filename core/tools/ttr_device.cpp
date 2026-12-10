@@ -422,6 +422,7 @@ int main(int argc, char** argv) {
             write_png(png_dir + "/" + name + "_reference.png", image_from_framebuffer(ref, w, h));
         }
     }
+    renderer.release_device_resources();
     mesh->close();
     std::printf("%s\n", all_ok ? "OK" : "FAILED");
     return all_ok ? 0 : 1;

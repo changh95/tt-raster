@@ -24,7 +24,14 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 llvm=0
-if [[ "${1:-}" == "--llvm" ]]; then llvm=1; shift; fi
+headless=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --llvm) llvm=1; shift ;;
+        --headless) headless=1; shift ;;
+        *) break ;;
+    esac
+done
 src="${TT_RASTER_MESA_SRC:-$HOME/experiments/refs/mesa}"
 if [[ $llvm == 1 ]]; then
     build="${TT_RASTER_MESA_BUILD:-$HOME/experiments/mesa-build-llvm}"
@@ -70,14 +77,19 @@ sed 's/ttr_prog/lp_ttr_prog/g; s/SP_TENSIX_SHADER_H/LP_TENSIX_SHADER_H/g; s/sp_t
 sed 's/ttr_prog/lp_ttr_prog/g; s/sp_tensix_shader\.h/lp_tensix_shader.h/g' "$root/api/gl/softpipe_tensix/sp_tensix_shader.c" > "$lpdir/lp_tensix_shader.c"
 
 if [[ ! -d "$build" ]]; then
-    common=(-Dbuildtype=release -Dplatforms=x11 -Dglx=dri -Degl=enabled -Dgbm=disabled -Dgles1=disabled -Dgles2=enabled
+    if [[ $headless == 1 ]]; then
+        plat_args=(-Dplatforms= -Dglx=disabled)
+    else
+        plat_args=(-Dplatforms=x11 -Dglx=dri)
+    fi
+    common=(-Dbuildtype=release "${plat_args[@]}" -Degl=enabled -Dgbm=disabled -Dgles1=disabled -Dgles2=enabled
         -Dvideo-codecs= -Dlmsensors=disabled -Dvalgrind=disabled -Dzstd=disabled -Dgallium-rusticl=false -Dtools= -Dbuild-tests=false)
     if [[ $llvm == 1 ]]; then
-        native="$(mktemp)"
+        mkdir -p "$build"
+        native="$build/llvm-native.ini"
         printf "[binaries]\nllvm-config = '%s'\n" "${TT_RASTER_LLVM_CONFIG:-/usr/bin/llvm-config-20}" > "$native"
         meson setup "$build" "$src" --native-file "$native" --prefix="$prefix" "${common[@]}" -Dgallium-drivers=llvmpipe,softpipe \
             -Dvulkan-drivers=swrast -Dvulkan-layers= -Dllvm=enabled -Dshared-llvm=enabled
-        rm -f "$native"
     else
         meson setup "$build" "$src" --prefix="$prefix" "${common[@]}" -Dgallium-drivers=softpipe -Dvulkan-drivers= -Dllvm=disabled
     fi

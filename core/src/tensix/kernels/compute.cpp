@@ -73,6 +73,9 @@ void kernel_main() {
     constexpr auto cb_first = cb_id;
 #endif
     compute_kernel_hw_startup(cb_tri, cb_first);
+    if (n_blocks == 0) {
+        return;
+    }
 
 #ifdef RASTER_SHADERS
     // The program table: filled once by the reader, never popped. get_tile_address hands the address to the math thread

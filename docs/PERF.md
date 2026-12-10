@@ -407,9 +407,32 @@ On the 32-thread desktop host, p150a edges out the 32-thread CPU float reference
 
 ### Phase P (NoC multicast) re-evaluation on Host A
 
-With Gen5 x8 (9.3 GB/s write, 8.6 GB/s read) and a fast desktop host, the earlier x1 PCIe bottleneck disappeared on 1080p frames (`random_10k` dropped from 16.5 ms to 8.48 ms). Even so, the Phase P decision is unchanged:
+With Gen5 x8 (9.3 GB/s write, 8.6 GB/s read) and a fast desktop host, the earlier x1 PCIe bottleneck disappeared on 1080p frames (`random_10k` dropped from 16.5 ms to 8.48 ms, then 7.55 ms after the optimizations below). Even so, the Phase P decision is unchanged:
 - **Core 1080p (`random_10k`)**: encode 1.54 ms, upload 1.81 ms, device 2.69 ms, readback 1.71 ms — roughly balanced across all four stages; multicast only alters intra-device distribution.
-- **Track I (`1024 × 96 × 96` depth)**: device is only 1.5 ms out of 34.6 ms (host vertex/setup/encode/assemble and readback dominate).
-- **Vulkan ALU (32 layers)**: device is 32.3 ms out of 39.6 ms, entirely SFPU arithmetic bound.
+- **Track I (`1024 × 96 × 96` depth)**: device is only 1.5 ms out of 27.3 ms (host vertex/setup/encode/assemble and readback dominate).
+- **Vulkan ALU (32 layers)**: device is 32.3 ms out of 40.3 ms, entirely SFPU arithmetic bound.
 - **Track S (3DGS)**: dominated by host record construction + SFPU per-splat arithmetic; float Dest accumulation and device-side projection would help far more than multicast.
+
+### Host A optimization pass 1 (2026-12-11): persistent buffers, cached workloads, pipelined NoC, zero-alloc scene
+
+Four low-risk optimizations implemented and verified bit-identical across all 17 host tests, `ttr_device` crops/grid/strict, `ttr_shader_ops`, `test_python.sh` and `test_serverd.sh`:
+1. Persistent `MeshBuffer`s (`in_buf_`, `out_buf_`) with `ShardDataTransfer` region writes/reads and cached all-cores `MeshWorkload`s (zero per-frame DRAM alloc, `CreateProgram`, `CreateKernel` or binary re-dispatch; idle cores exit immediately on `n_blocks == 0`).
+2. Removed the intermediate `Finish(cq)` stalls between upload, workload launch and blocking read-back (`DeviceOptions::sync_stages` / `TTR_TIMING_BARRIERS=1` preserves per-stage timing when needed).
+3. Pipelined DRAM reads (2-page batches on 4-page `cb_tri` in `reader.cpp`) and multi-plane DRAM writes (one barrier per tile block in `writer.cpp`).
+4. Track I (`plugins/isaaclab/src/scene/scene.cpp`): stack-allocated polygon clipping + thread-local vertex scratch (zero per-triangle heap allocations), and skipped `kPlaneId` when `!(mask & kShape)` (halving depth-only read-back from 75.4 MB to 37.7 MB).
+
+| Workload (Host A, 1 × p150a) | Before | After | Speedup |
+| --- | --- | --- | --- |
+| Core 1080p `one_triangle` (`ttr_multichip`) | 1.45 ms | **0.72 ms** | **2.01×** |
+| Core 1080p `coplanar_lequal` | 1.46 ms | **0.78 ms** | **1.87×** |
+| Core 1080p `grid` (4,080 tris) | 4.62 ms | **2.49 ms** | **1.86×** |
+| Core 1080p `perspective` | 2.93 ms | **1.63 ms** | **1.80×** |
+| Core 1080p `interpenetrating` | 2.83 ms | **1.58 ms** | **1.79×** |
+| Core 1080p `tiny_10k` | 4.68 ms | **2.96 ms** | **1.58×** |
+| Core 1080p `random_10k` | 8.48 ms | **7.55 ms** | **1.12×** |
+| Direct `libttraster` 1080p 20k / 100k tris (`bench_vk_ttr.py`) | 7.98 / 18.33 ms | **5.16 / 14.99 ms** | **1.55× / 1.22×** |
+| Mesa 26.3.0 `lavapipe` + p150a offload 1080p: 1k tris / 4 / 8 / 16 / 32 ALU layers | 8.86 / 14.02 / 20.02 / 30.44 / 52.31 ms | **7.24 / 12.54 / 17.71 / 29.61 / 51.74 ms** (vs Mesa 26.3.0 32T lavapipe alone: 2.43 / 8.60 / 15.94 / 30.96 / 60.74 ms) | up to **1.22×** |
+| Track I 1,024 × 96 × 96 `depth` | 34.6 ms (29,608 img/s) | **27.3 ms** (37,555 img/s) | **1.27×** |
+| Track I 1,024 × 96 × 96 `rgb + depth` | 44.7 ms (22,887 img/s) | **35.5 ms** (28,885 img/s) | **1.26×** |
+| Track S trained roadway `.ply` (228k, 1280 × 720, excl. proj) | 204.2 ms | **196.3 ms** | **1.04×** |
 

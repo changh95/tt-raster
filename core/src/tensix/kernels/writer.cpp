@@ -13,6 +13,9 @@ void kernel_main() {
     const uint32_t addr = get_arg_val<uint32_t>(0);
     const uint32_t first_block = get_arg_val<uint32_t>(1);
     const uint32_t n_blocks = get_arg_val<uint32_t>(2);
+    if (n_blocks == 0) {
+        return;
+    }
 
     constexpr uint32_t kMask = RASTER_PLANE_MASK;
     constexpr uint32_t cb_plane[5] = {tt::CBIndex::c_16, tt::CBIndex::c_17, tt::CBIndex::c_18, tt::CBIndex::c_19, tt::CBIndex::c_20};
@@ -20,6 +23,7 @@ void kernel_main() {
     constexpr auto args = TensorAccessorArgs<0>();
     const auto dst = TensorAccessor(args, addr);
 
+    // Issue all output planes of a tile before one write barrier, overlapping multi-plane DRAM writes.
     for (uint32_t k = 0; k < n_blocks; k++) {
         uint32_t rank = 0;
         for (uint32_t p = 0; p < 5; p++) {
@@ -28,9 +32,13 @@ void kernel_main() {
             }
             cb_wait_front(cb_plane[p], 1);
             noc_async_write_page((first_block + k) * kPlanes + rank, dst, get_read_ptr(cb_plane[p]));
-            noc_async_write_barrier();
-            cb_pop_front(cb_plane[p], 1);
             rank++;
+        }
+        noc_async_write_barrier();
+        for (uint32_t p = 0; p < 5; p++) {
+            if (kMask & (1u << p)) {
+                cb_pop_front(cb_plane[p], 1);
+            }
         }
     }
 }

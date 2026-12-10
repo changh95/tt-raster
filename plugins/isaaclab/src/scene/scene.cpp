@@ -230,31 +230,33 @@ CV lerp(const CV& a, const CV& b, double t) {
     return r;
 }
 
-// Clip a convex polygon against near <= -z <= far. Intersections depend only on the edge's two end
-// points, taken in a fixed order, so neighbouring triangles agree on shared cut points.
-std::vector<CV> clip_depth(std::vector<CV> poly, double near_d, double far_d) {
-    for (int pass = 0; pass < 2 && !poly.empty(); pass++) {
+// Clip a convex polygon (at most 8 vertices; a triangle clipped against 2 planes has at most 5) against
+// near <= -z <= far without heap allocations. Intersections order end points so shared edges cut identically.
+int clip_depth(CV poly[8], int n_in, double near_d, double far_d) {
+    CV tmp[8];
+    int n = n_in;
+    for (int pass = 0; pass < 2 && n > 0; pass++) {
         const double bound = pass == 0 ? near_d : far_d;
         auto depth = [](const CV& v) { return -v.pc.z; };
         auto inside = [&](const CV& v) { return pass == 0 ? depth(v) >= bound : depth(v) <= bound; };
-        std::vector<CV> out;
-        for (size_t i = 0; i < poly.size(); i++) {
-            const CV &a = poly[i], &b = poly[(i + 1) % poly.size()];
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            const CV &a = poly[i], &b = poly[(i + 1) % n];
             const bool ia = inside(a), ib = inside(b);
             auto cut = [&]() {
-                // Order the end points by (x, y, z) so that a shared edge is cut identically from either side.
                 const bool swap = std::tie(a.pc.x, a.pc.y, a.pc.z) > std::tie(b.pc.x, b.pc.y, b.pc.z);
                 const CV &p = swap ? b : a, &q = swap ? a : b;
                 const double t = (bound - depth(p)) / (depth(q) - depth(p));
                 return lerp(p, q, t);
             };
-            if (ia && ib) out.push_back(b);
-            else if (ia && !ib) out.push_back(cut());
-            else if (!ia && ib) { out.push_back(cut()); out.push_back(b); }
+            if (ia && ib) tmp[m++] = b;
+            else if (ia && !ib) tmp[m++] = cut();
+            else if (!ia && ib) { tmp[m++] = cut(); tmp[m++] = b; }
         }
-        poly = std::move(out);
+        for (int i = 0; i < m; i++) poly[i] = tmp[i];
+        n = m;
     }
-    return poly;
+    return n;
 }
 
 }  // namespace
@@ -332,7 +334,8 @@ void Scene::render_impl(
             for (int c = 0; c < 3; c++) alb_lin[c] = srgb_to_linear(inst.albedo[c]);
 
             const size_t nv = mesh.position.size() / 3;
-            std::vector<CV> cv(nv);
+            thread_local std::vector<CV> cv;
+            cv.resize(nv);
             for (size_t v = 0; v < nv; v++) {
                 const V3 pw = rotate(iq, V3{mesh.position[3 * v], mesh.position[3 * v + 1], mesh.position[3 * v + 2]}) + ipos;
                 const V3 nw = normalize(rotate(iq, V3{mesh.normal[3 * v], mesh.normal[3 * v + 1], mesh.normal[3 * v + 2]}));
@@ -346,15 +349,20 @@ void Scene::render_impl(
                 for (int c = 0; c < 3; c++) cv[v].lit[c] = linear_to_srgb(static_cast<float>(alb_lin[c] * (amb[c] + ndl)));
             }
             for (size_t t = 0; t + 2 < mesh.index.size(); t += 3) {
-                std::vector<CV> poly = {cv[mesh.index[t]], cv[mesh.index[t + 1]], cv[mesh.index[t + 2]]};
-                bool all_in = true;
-                for (const CV& v : poly) all_in &= -v.pc.z >= near_d && -v.pc.z <= far_d;
-                if (!all_in) poly = clip_depth(std::move(poly), near_d, far_d);
-                if (poly.size() < 3) continue;
+                CV poly[8];
+                poly[0] = cv[mesh.index[t]];
+                poly[1] = cv[mesh.index[t + 1]];
+                poly[2] = cv[mesh.index[t + 2]];
+                int np = 3;
+                const bool all_in = (-poly[0].pc.z >= near_d && -poly[0].pc.z <= far_d) &&
+                                    (-poly[1].pc.z >= near_d && -poly[1].pc.z <= far_d) &&
+                                    (-poly[2].pc.z >= near_d && -poly[2].pc.z <= far_d);
+                if (!all_in) np = clip_depth(poly, 3, near_d, far_d);
+                if (np < 3) continue;
                 // Project, then fan.
                 struct P { float x, y, z, rhw; const CV* v; };
-                std::vector<P> pr(poly.size());
-                for (size_t k = 0; k < poly.size(); k++) {
+                P pr[8];
+                for (int k = 0; k < np; k++) {
                     const double d = -poly[k].pc.z;
                     pr[k].x = static_cast<float>(vp.x + vp.width * 0.5 + poly[k].pc.x / d * fx);
                     pr[k].y = static_cast<float>(vp.y + vp.height * 0.5 - poly[k].pc.y / d * fy);
@@ -362,7 +370,7 @@ void Scene::render_impl(
                     pr[k].rhw = static_cast<float>(1.0 / d);
                     pr[k].v = &poly[k];
                 }
-                for (size_t k = 1; k + 1 < pr.size(); k++) {
+                for (int k = 1; k + 1 < np; k++) {
                     const P* tri[3] = {&pr[0], &pr[k], &pr[k + 1]};
                     detail::ScreenTri st;
                     for (int c = 0; c < 3; c++) {
@@ -387,13 +395,19 @@ void Scene::render_impl(
     // Every pass draws the same triangles with a different colour payload; depth and triangle id come
     // with each. Pass 1 is the first one requested.
     enum Payload { kPAlbedo, kPLit, kPNormal };
+    const bool want_shape = (mask & kShape) != 0;
     std::vector<uint32_t>& shape_of = rs.shape_cache;   // per triangle of the frame: shape id (same for all passes)
-    // Triangles of the frame in world order; shape ids per triangle are the same for every pass.
+    // Triangles of the frame in world order; shape ids per triangle are only needed when kShape is requested.
     std::vector<size_t> first_tri(worlds_ + 1, 0);
     for (uint32_t w = 0; w < worlds_; w++) first_tri[w + 1] = first_tri[w] + per_world[w].size();
-    shape_of.resize(first_tri[worlds_]);
-    for (uint32_t w = 0; w < worlds_; w++)
-        for (size_t k = 0; k < per_world[w].size(); k++) shape_of[first_tri[w] + k] = per_world[w][k].shape;
+    if (want_shape) {
+        shape_of.resize(first_tri[worlds_]);
+        parallel_for(worlds_, threads, [&](uint32_t w) {
+            const size_t base_i = first_tri[w];
+            const auto& pw = per_world[w];
+            for (size_t k = 0; k < pw.size(); k++) shape_of[base_i + k] = pw[k].shape;
+        });
+    }
     auto build = [&](Payload payload) -> Frame& {
         Frame& f = rs.work_frame;
         f.width = base.width;
@@ -473,13 +487,17 @@ void Scene::render_impl(
     auto geometry_from = [&](const Framebuffer& fb) {
         if (have_geometry || !(mask & (kDepth | kForwardDepth | kShape))) return;
         have_geometry = true;
+        const bool has_id = !fb.id.empty();
         const auto a0 = Clock::now();
         parallel_for(worlds_, threads, [&](uint32_t w) {
             for (uint32_t y = 0; y < cam.height; y++) {
                 for (uint32_t x = 0; x < cam.width; x++) {
                     const size_t i = slot_index(fb, w, x, y), o = w * img + static_cast<size_t>(y) * cam.width + x;
-                    const uint32_t id = fb.id[i];
-                    if (id == 0) {
+                    // Under DepthFunc::Less with clear_depth == 1.0f, every rasterized fragment has depth < 1.0f,
+                    // so depth-only passes skip the id plane (halving device DRAM writes and PCIe read-back).
+                    const uint32_t id = has_id ? fb.id[i] : 0u;
+                    const bool hit = has_id ? (id != 0) : (fb.depth[i] < 1.0f);
+                    if (!hit) {
                         if (out.depth) out.depth[o] = 0.0f;
                         if (out.forward_depth) out.forward_depth[o] = 0.0f;
                         if (out.shape) out.shape[o] = 0xFFFFFFFFu;
@@ -513,15 +531,16 @@ void Scene::render_impl(
     };
 
     const bool want_geometry = (mask & (kDepth | kForwardDepth | kShape)) != 0;
+    const uint32_t geom_planes = kPlaneDepth | (want_shape ? kPlaneId : 0u);
     if (mask & kAlbedo) {
         const Frame& f = timed_build(kPAlbedo);
-        const Framebuffer& fb = timed_render(f, kPlaneColor | (want_geometry && !have_geometry ? kPlaneDepth | kPlaneId : 0u));
+        const Framebuffer& fb = timed_render(f, kPlaneColor | (want_geometry && !have_geometry ? geom_planes : 0u));
         colour_from(fb, out.albedo);
         geometry_from(fb);
     }
     if (mask & kRgb) {
         const Frame& f = timed_build(kPLit);
-        const Framebuffer& fb = timed_render(f, kPlaneColor | (want_geometry && !have_geometry ? kPlaneDepth | kPlaneId : 0u));
+        const Framebuffer& fb = timed_render(f, kPlaneColor | (want_geometry && !have_geometry ? geom_planes : 0u));
         colour_from(fb, out.rgb);
         geometry_from(fb);
     }
@@ -545,7 +564,7 @@ void Scene::render_impl(
     }
     if (!have_geometry && (mask & (kDepth | kForwardDepth | kShape))) {
         const Frame& f = timed_build(kPAlbedo);
-        geometry_from(timed_render(f, kPlaneDepth | kPlaneId));
+        geometry_from(timed_render(f, geom_planes));
     }
     local.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     trace("frame end", slot);

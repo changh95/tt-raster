@@ -242,12 +242,14 @@ sp_tensix_destroy(struct sp_tensix *t)
 
 /* ---- what the fast path can do ------------------------------------------------------------------------------- */
 
+static bool color_shifts(enum pipe_format f, unsigned *r_shift, unsigned *b_shift, bool *has_alpha);
+
 static bool
 color_format_ok(enum pipe_format f)
 {
-   const struct util_format_description *d = util_format_description(f);
-   return d && d->layout == UTIL_FORMAT_LAYOUT_PLAIN && d->colorspace == UTIL_FORMAT_COLORSPACE_RGB &&
-          util_format_is_unorm8(d) && d->block.bits == 32;
+   unsigned rs, bs;
+   bool ha;
+   return color_shifts(f, &rs, &bs, &ha);
 }
 
 static bool
@@ -515,19 +517,15 @@ color_shifts(enum pipe_format f, unsigned *r_shift, unsigned *b_shift, bool *has
 {
    switch (f) {
    case PIPE_FORMAT_R8G8B8A8_UNORM:
-   case PIPE_FORMAT_A8B8G8R8_UNORM:
       *r_shift = 0, *b_shift = 16, *has_alpha = true;
       return true;
    case PIPE_FORMAT_R8G8B8X8_UNORM:
-   case PIPE_FORMAT_X8B8G8R8_UNORM:
       *r_shift = 0, *b_shift = 16, *has_alpha = false;
       return true;
    case PIPE_FORMAT_B8G8R8A8_UNORM:
-   case PIPE_FORMAT_A8R8G8B8_UNORM:
       *r_shift = 16, *b_shift = 0, *has_alpha = true;
       return true;
    case PIPE_FORMAT_B8G8R8X8_UNORM:
-   case PIPE_FORMAT_X8R8G8B8_UNORM:
       *r_shift = 16, *b_shift = 0, *has_alpha = false;
       return true;
    default:

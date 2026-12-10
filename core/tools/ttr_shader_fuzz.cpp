@@ -499,6 +499,7 @@ int main(int argc, char** argv) {
         total.max_depth_err = std::max(total.max_depth_err, s.max_depth_err);
         if (verbose) std::fflush(stdout);
     }
+    if (renderer) renderer->release_device_resources();
     if (mesh) mesh->close();
     std::printf("total: %llu pixels, %llu ambiguous skipped, %llu exact, %llu off by one level, %llu bad colour, %llu depth, %llu id; %u of %u frames failed\n",
                 static_cast<unsigned long long>(total.pixels), static_cast<unsigned long long>(total.ambiguous), static_cast<unsigned long long>(total.exact),

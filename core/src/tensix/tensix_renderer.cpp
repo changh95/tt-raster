@@ -170,6 +170,15 @@ std::vector<CoreCoord> TensixRenderer::worker_cores() const {
     return cores;
 }
 
+void TensixRenderer::release_device_resources() {
+    std::lock_guard<std::mutex> device_lock(device_mutex_);
+    program_cache_.clear();
+    in_buf_.reset();
+    out_buf_.reset();
+    in_pages_cap_ = 0;
+    out_pages_cap_ = 0;
+}
+
 std::vector<CorePlan> plan_row_major(const std::vector<CoreCoord>& cores, uint32_t tiles_x, uint32_t tiles_y) {
     const size_t n_tiles = static_cast<size_t>(tiles_x) * tiles_y;
     const size_t n_cores = std::min(cores.size(), n_tiles);
@@ -606,76 +615,151 @@ DeviceFrame TensixRenderer::render_impl(
     const uint32_t mask = effective_plane_mask(opt);
     const uint32_t planes = static_cast<uint32_t>(__builtin_popcount(mask));
     std::vector<uint32_t>& raw = raw_[opt.slot];
-    {   // The chip serves one frame at a time; the buffers and the program are destroyed inside the lock.
+    {   // The chip serves one frame at a time; persistent buffers and cached workloads stay warm across frames.
     trace("  device lock wait", opt.slot);
     std::lock_guard<std::mutex> device_lock(device_mutex_);
     trace("  device lock held", opt.slot);
-    // ---- 2. Buffers, program --------------------------------------------------------------------
+    // ---- 2. Buffers, program (persistent / cached) ----------------------------------------------
     t0 = Clock::now();
     auto& cq = mesh_->mesh_command_queue();
     const uint32_t total_pages = static_cast<uint32_t>(words.size() / (kPageBytes / 4));
-    distributed::DeviceLocalBufferConfig cfg{.page_size = kPageBytes, .buffer_type = BufferType::DRAM};
-    auto in_buf = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(total_pages) * kPageBytes}, cfg, mesh_.get());
-    auto out_buf = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(blocks_total) * planes * kTileBytes}, cfg,
-        mesh_.get());
-    distributed::EnqueueWriteMeshBuffer(cq, in_buf, words, false);
-
-    Program program = CreateProgram();
-    std::set<CoreRange> ranges;
-    for (const CorePlan& cp : plan) {
-        ranges.insert(CoreRange(cp.core));
+    const size_t out_pages = static_cast<size_t>(blocks_total) * planes;
+    const distributed::DeviceLocalBufferConfig cfg{.page_size = kPageBytes, .buffer_type = BufferType::DRAM};
+    if (!in_buf_ || total_pages > in_pages_cap_) {
+        in_pages_cap_ = std::max<size_t>(total_pages, std::max<size_t>(2048, in_pages_cap_ * 2));
+        in_buf_ = distributed::MeshBuffer::create(
+            distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(in_pages_cap_) * kPageBytes}, cfg, mesh_.get());
     }
-    const CoreRangeSet core_set(ranges);
+    if (!out_buf_ || out_pages > out_pages_cap_) {
+        out_pages_cap_ = std::max<size_t>(out_pages, std::max<size_t>(2048, out_pages_cap_ * 2));
+        out_buf_ = distributed::MeshBuffer::create(
+            distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(out_pages_cap_) * kTileBytes}, cfg, mesh_.get());
+    }
+    const bool sync_stages = opt.sync_stages || env_flag("TTR_TIMING_BARRIERS");
+    const uint64_t in_bytes = static_cast<uint64_t>(total_pages) * kPageBytes;
+    const uint64_t out_bytes = static_cast<uint64_t>(out_pages) * kTileBytes;
+    const distributed::MeshCoordinate shard0(0, 0);
+    cq.enqueue_write_shards(
+        in_buf_, {distributed::ShardDataTransfer{shard0}.host_data(words.data()).region(BufferRegion(0, in_bytes))}, false);
 
-    auto make_cb = [&](tt::CBIndex idx, uint32_t pages) {
-        CreateCircularBuffer(
-            program, core_set,
-            CircularBufferConfig(pages * kPageBytes, {{idx, tt::DataFormat::Float32}}).set_page_size(idx, kPageBytes));
-    };
-    make_cb(tt::CBIndex::c_0, 4);
-    if (shaded) make_cb(tt::CBIndex::c_1, kMaxTablePages);   // the program table; a fixed size keeps the kernels the same for every frame
-    for (uint32_t bit = 0; bit < 5; bit++) {   // one output buffer per requested plane: c_16 + bit
-        if (mask & (1u << bit)) {
-            make_cb(static_cast<tt::CBIndex>(static_cast<uint32_t>(tt::CBIndex::c_16) + bit), 2);
+    // Prepare compiled shader header (if enabled) before looking up the cached MeshWorkload.
+    const std::string kdir = kernel_source_dir();
+    std::string compute_dir = kdir;
+    bool compiled = false;
+    if (shaded && !opt.no_compile && (opt.compile_shaders || env_flag("TTR_SHADER_COMPILE"))) {
+        uint32_t n_compiled = 0;
+        const CodegenOptions copt = codegen_options(opt);
+        const std::string header = generate_shader_header(frame.shaders, copt, &n_compiled);
+        if (n_compiled > 0) {
+            compute_dir = prepare_kernel_dir(kdir, header);
+            compiled = true;
+            if (const char* v = std::getenv("TTR_SHADER_COMPILE"); v != nullptr && v[0] == '2') {
+                std::fprintf(stderr, "tensix: compiled %u of %zu shader programs, kernels in %s\n", n_compiled, frame.shaders.size(), compute_dir.c_str());
+            }
         }
     }
 
-    const RasterKernels kernels = create_raster_kernels(
-        program, core_set, TensorAccessorArgs(*in_buf->get_backing_buffer()), TensorAccessorArgs(*out_buf->get_backing_buffer()), frame, mask,
-        shaded, opt);
-    const auto reader = kernels.reader, writer = kernels.writer, compute = kernels.compute;
-
-    for (size_t c = 0; c < plan.size(); c++) {
-        const CoreCoord core = plan[c].core;
-        SetRuntimeArgs(program, reader, core, {static_cast<uint32_t>(in_buf->address()), first_page[c], n_pages[c], table_pages});
-        SetRuntimeArgs(
-            program, writer, core,
-            {static_cast<uint32_t>(out_buf->address()), first_block[c], static_cast<uint32_t>(plan[c].tiles.size())});
-        SetRuntimeArgs(
-            program, compute, core,
-            {static_cast<uint32_t>(plan[c].tiles.size()), float_bits(frame.clear_depth), float_bits(frame.clear_color[0]),
-             float_bits(frame.clear_color[1]), float_bits(frame.clear_color[2]), float_bits(frame.clear_color[3]),
-             pack_rgba8(frame.clear_color), table_pages});
+    // Build a cache key over every compile-time parameter of the program.
+    std::string pkey;
+    pkey.reserve(128);
+    pkey += std::to_string(mask) + "|" + (opt.float_planes ? "1" : "0") + "|" +
+            (frame.depth_func == DepthFunc::LessEqual ? "1" : "0") + "|" + (opt.cover_count ? "1" : "0") + "|" +
+            (shaded ? "1" : "0") + "|" + (compiled ? "1" : "0") + "|" + compute_dir;
+    for (const auto& [k, v] : opt.defines) {
+        pkey += "|" + k + "=" + v;
     }
-    distributed::Finish(cq);  // the upload
+
+    auto it = program_cache_.find(pkey);
+    bool freshly_built = false;
+    CachedProgram fresh_entry;
+    CachedProgram* entry = nullptr;
+    const CoreCoord grid = mesh_->compute_with_storage_grid_size();
+    const tt::tt_metal::CoreRange all_cores({0, 0}, {grid.x - 1, grid.y - 1});
+    if (it != program_cache_.end()) {
+        entry = &it->second;
+    } else {
+        const tt::tt_metal::CoreRangeSet core_set(all_cores);
+        Program program = CreateProgram();
+        auto make_cb = [&](tt::CBIndex idx, uint32_t pages) {
+            CreateCircularBuffer(
+                program, core_set,
+                CircularBufferConfig(pages * kPageBytes, {{idx, tt::DataFormat::Float32}}).set_page_size(idx, kPageBytes));
+        };
+        make_cb(tt::CBIndex::c_0, 4);
+        if (shaded) make_cb(tt::CBIndex::c_1, kMaxTablePages);
+        for (uint32_t bit = 0; bit < 5; bit++) {
+            if (mask & (1u << bit)) {
+                make_cb(static_cast<tt::CBIndex>(static_cast<uint32_t>(tt::CBIndex::c_16) + bit), 2);
+            }
+        }
+        const RasterKernels kernels = create_raster_kernels(
+            program, core_set, TensorAccessorArgs(*in_buf_->get_backing_buffer()), TensorAccessorArgs(*out_buf_->get_backing_buffer()), frame, mask,
+            shaded, opt);
+        fresh_entry.reader = kernels.reader;
+        fresh_entry.writer = kernels.writer;
+        fresh_entry.compute = kernels.compute;
+        fresh_entry.workload = std::make_unique<distributed::MeshWorkload>();
+        fresh_entry.workload->add_program(distributed::MeshCoordinateRange(mesh_->shape()), std::move(program));
+        entry = &fresh_entry;
+        freshly_built = true;
+    }
+
+    Program& prog = entry->workload->get_programs().begin()->second;
+    const uint32_t in_addr = static_cast<uint32_t>(in_buf_->address());
+    const uint32_t out_addr = static_cast<uint32_t>(out_buf_->address());
+    const uint32_t clear_d_bits = float_bits(frame.clear_depth);
+    const uint32_t clear_r_bits = float_bits(frame.clear_color[0]);
+    const uint32_t clear_g_bits = float_bits(frame.clear_color[1]);
+    const uint32_t clear_b_bits = float_bits(frame.clear_color[2]);
+    const uint32_t clear_a_bits = float_bits(frame.clear_color[3]);
+    const uint32_t clear_pk = pack_rgba8(frame.clear_color);
+
+    // Map active cores from `plan`, and zero out any idle cores so the cached all-cores program skips them.
+    const size_t n_grid = static_cast<size_t>(grid.x) * grid.y;
+    std::vector<int> plan_idx(n_grid, -1);
+    for (size_t c = 0; c < plan.size(); c++) {
+        plan_idx[plan[c].core.y * grid.x + plan[c].core.x] = static_cast<int>(c);
+    }
+    for (size_t y = 0; y < grid.y; y++) {
+        for (size_t x = 0; x < grid.x; x++) {
+            const CoreCoord core(x, y);
+            const int pi = plan_idx[y * grid.x + x];
+            if (pi >= 0) {
+                const size_t c = static_cast<size_t>(pi);
+                const uint32_t nt = static_cast<uint32_t>(plan[c].tiles.size());
+                SetRuntimeArgs(prog, entry->reader, core, {in_addr, first_page[c], n_pages[c], table_pages});
+                SetRuntimeArgs(prog, entry->writer, core, {out_addr, first_block[c], nt});
+                SetRuntimeArgs(
+                    prog, entry->compute, core,
+                    {nt, clear_d_bits, clear_r_bits, clear_g_bits, clear_b_bits, clear_a_bits, clear_pk, table_pages});
+            } else {
+                SetRuntimeArgs(prog, entry->reader, core, {in_addr, 0u, 0u, 0u});
+                SetRuntimeArgs(prog, entry->writer, core, {out_addr, 0u, 0u});
+                SetRuntimeArgs(prog, entry->compute, core, {0u, clear_d_bits, clear_r_bits, clear_g_bits, clear_b_bits, clear_a_bits, clear_pk, 0u});
+            }
+        }
+    }
+    if (sync_stages) distributed::Finish(cq);  // optional barrier to isolate upload time
     out.times.upload_ms = ms_since(t0);
 
     // ---- 3. Run ---------------------------------------------------------------------------------
     t0 = Clock::now();
-    distributed::MeshWorkload workload;
-    workload.add_program(distributed::MeshCoordinateRange(mesh_->shape()), std::move(program));
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
+    distributed::EnqueueMeshWorkload(cq, *entry->workload, false);
+    if (sync_stages || freshly_built) distributed::Finish(cq);
+    if (freshly_built) {
+        if (program_cache_.size() >= 32) program_cache_.clear();
+        program_cache_.emplace(std::move(pkey), std::move(fresh_entry));
+    }
     out.times.device_ms = ms_since(t0);
 
     // ---- 4. Read back ---------------------------------------------------------------------------
     t0 = Clock::now();
-    distributed::EnqueueReadMeshBuffer(cq, raw, out_buf, true);
+    raw.resize(out_pages * kTileWords);
+    cq.enqueue_read_shards(
+        {distributed::ShardDataTransfer{shard0}.host_data(raw.data()).region(BufferRegion(0, out_bytes))}, out_buf_, true);
     out.times.read_ms = ms_since(t0);
     trace("  device section done", opt.slot);
-    }   // device_lock released, buffers and program destroyed
+    }   // device_lock released
     // Untile: a tile holds four 16x16 faces (TL, TR, BL, BR), each row-major, so every face row is a
     // 16-word copy into the frame. Colour is a plain copy; depth is a plain copy; the id plane is
     // stored as floats and converted.

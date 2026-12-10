@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
         }
         std::printf("\n");
     }
+    renderer.release_device_resources();
     mesh->close();
     return slow == 0 ? 0 : 1;
 }

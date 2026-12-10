@@ -122,6 +122,7 @@ int main(int argc, char** argv) {
             if (k == 0) std::printf("(%zu tiles, %llu triangle-tile records)\n", static_cast<size_t>(f.tiles_x()) * f.tiles_y(), static_cast<unsigned long long>(bins.entries));
             DeviceOptions opt;
             opt.debug_planes = false;
+            opt.sync_stages = true;
             opt.defines = defines;
             if (g_compiled) {
                 opt.defines["RASTER_EXP_SH_COMPILED_K"] = std::to_string(k);
@@ -141,6 +142,7 @@ int main(int argc, char** argv) {
             std::printf("%-5u %5d %12.3f %12.3f %20.1f\n", op, k, med, med - base, per);
         }
     }
+    renderer.release_device_resources();
     mesh->close();
     return 0;
 }

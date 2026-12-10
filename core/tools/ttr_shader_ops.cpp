@@ -267,6 +267,7 @@ int main(int argc, char** argv) {
         if (!ok) std::printf("   worst input (%g, %g, %g) ref %.9g", inputs[3 * worst_i], inputs[3 * worst_i + 1], inputs[3 * worst_i + 2], refs[worst_i]);
         std::printf("\n");
     }
+    renderer.release_device_resources();
     mesh->close();
     std::printf("%s\n", all_ok ? "OK" : "FAILED");
     return all_ok ? 0 : 1;

@@ -37,6 +37,7 @@ MultiChipRenderer::MultiChipRenderer(size_t n_chips) {
 }
 
 MultiChipRenderer::~MultiChipRenderer() {
+    renderers_.clear();
     for (auto& m : meshes_) {
         m->close();
     }

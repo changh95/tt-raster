@@ -12,6 +12,9 @@ void kernel_main() {
     const uint32_t addr = get_arg_val<uint32_t>(0);
     const uint32_t first_page = get_arg_val<uint32_t>(1);
     const uint32_t n_pages = get_arg_val<uint32_t>(2);
+    if (n_pages == 0) {
+        return;
+    }
 #ifdef RASTER_SHADERS
     const uint32_t table_pages = get_arg_val<uint32_t>(3);
 #endif
@@ -32,10 +35,16 @@ void kernel_main() {
         cb_push_back(cb_prog, table_pages);
     }
 #endif
-    for (uint32_t p = 0; p < n_pages; p++) {
-        cb_reserve_back(cb_tri, 1);
-        noc_async_read_page(first_page + p, src, get_write_ptr(cb_tri));
+    // cb_tri holds 4 pages: read in pairs so two 4 KiB DRAM transfers are in flight per barrier.
+    for (uint32_t p = 0; p < n_pages;) {
+        const uint32_t batch = (n_pages - p >= 2u) ? 2u : 1u;
+        cb_reserve_back(cb_tri, batch);
+        const uint32_t wp = get_write_ptr(cb_tri);
+        for (uint32_t i = 0; i < batch; i++) {
+            noc_async_read_page(first_page + p + i, src, wp + i * ttr::layout::kPageBytes);
+        }
         noc_async_read_barrier();
-        cb_push_back(cb_tri, 1);
+        cb_push_back(cb_tri, batch);
+        p += batch;
     }
 }

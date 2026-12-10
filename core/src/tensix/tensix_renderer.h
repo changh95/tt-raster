@@ -65,6 +65,9 @@ struct DeviceOptions {
     // Which of the renderer's kRenderSlots sets of per-frame buffers this frame uses. Frames in flight at
     // the same time (different threads) need different slots.
     int slot = 0;
+    // Wait for the command queue between upload, device run and read-back so each phase is timed
+    // separately (also enabled by TTR_TIMING_BARRIERS=1). Off by default to avoid extra sync stalls.
+    bool sync_stages = false;
 };
 
 inline uint32_t effective_plane_mask(const DeviceOptions& o) {
@@ -91,6 +94,10 @@ struct DeviceFrame {
 class TensixRenderer {
 public:
     explicit TensixRenderer(std::shared_ptr<tt::tt_metal::distributed::MeshDevice> mesh) : mesh_(std::move(mesh)) {}
+    ~TensixRenderer() { release_device_resources(); }
+
+    // Drop persistent device buffers and cached programs before closing the underlying MeshDevice.
+    void release_device_resources();
 
     // All worker cores of the device as logical coordinates, row-major.
     std::vector<tt::tt_metal::CoreCoord> worker_cores() const;
@@ -108,10 +115,19 @@ public:
     double prewarm(const ShaderSetRecord& record);
 
 private:
+    struct CachedProgram {
+        std::unique_ptr<tt::tt_metal::distributed::MeshWorkload> workload;
+        tt::tt_metal::KernelHandle reader = 0, writer = 0, compute = 0;
+    };
     DeviceFrame render_impl(
         const Frame& frame, const SetupResult& setup, const TileBins& bins, const std::vector<CorePlan>& plan, const DeviceOptions& opt,
         Framebuffer* target);
     std::shared_ptr<tt::tt_metal::distributed::MeshDevice> mesh_;
+    // Persistent DRAM worklist and output buffers, grown lazily so warm frames do not allocate or
+    // recreate programs on every render.
+    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> in_buf_, out_buf_;
+    size_t in_pages_cap_ = 0, out_pages_cap_ = 0;
+    std::map<std::string, CachedProgram> program_cache_;
     // Scratch reused from frame to frame: fresh multi-megabyte allocations cost page faults, which
     // serialize badly when several chips are driven from one process.
     std::vector<uint32_t> words_[kRenderSlots], raw_[kRenderSlots];

@@ -247,19 +247,15 @@ color_format_ok(enum pipe_format f, unsigned *r_shift, bool *has_alpha)
 {
    switch (f) {
    case PIPE_FORMAT_R8G8B8A8_UNORM:
-   case PIPE_FORMAT_A8B8G8R8_UNORM:
       *r_shift = 0, *has_alpha = true;
       return true;
    case PIPE_FORMAT_R8G8B8X8_UNORM:
-   case PIPE_FORMAT_X8B8G8R8_UNORM:
       *r_shift = 0, *has_alpha = false;
       return true;
    case PIPE_FORMAT_B8G8R8A8_UNORM:
-   case PIPE_FORMAT_A8R8G8B8_UNORM:
       *r_shift = 16, *has_alpha = true;
       return true;
    case PIPE_FORMAT_B8G8R8X8_UNORM:
-   case PIPE_FORMAT_X8R8G8B8_UNORM:
       *r_shift = 16, *has_alpha = false;
       return true;
    default:
