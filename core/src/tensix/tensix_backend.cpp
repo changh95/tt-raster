@@ -61,6 +61,31 @@ const Framebuffer& TensixBackend::render(const Frame& frame, uint32_t planes, in
     return *f.fb;
 }
 
+bool TensixBackend::render_direct(const Frame& frame, const DirectOutput& out, int slot) {
+    SlotState& st = slots_[slot];
+    Timings& last_ = st.last;
+    auto t0 = Clock::now();
+    setup_frame(frame, st.setup, st.setup_ws);
+    last_.setup_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    trace("  setup done", slot);
+    t0 = Clock::now();
+    bin_triangles(st.setup, frame.tiles_x(), frame.tiles_y(), st.bins);
+    last_.bin_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    last_.records = st.bins.entries;
+    trace("  bins done", slot);
+
+    DeviceOptions opt;
+    opt.slot = slot;
+    opt.plane_mask = (out.rgba != nullptr ? 1u : 0u) | (out.depth != nullptr ? 2u : 0u);
+    if (opt.plane_mask == 0u) opt.plane_mask = 1u;
+    opt.direct = &out;
+    t0 = Clock::now();
+    const MultiChipFrame f = mc_.render(frame, st.setup, st.bins, opt);
+    last_.device_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    last_.chips = f.times;
+    return true;
+}
+
 std::string TensixBackend::report(int slot) const {
     const Timings& last_ = slots_[slot].last;
     double b = 0, u = 0, d = 0, r = 0, rd = 0;

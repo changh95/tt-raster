@@ -18,6 +18,7 @@ public:
     // TTR_SHADER_WARM=<manifest>: builds the compiled-shader kernels of a recorded run before the first frame (shader_warm.h).
     explicit TensixBackend(size_t n_chips);
     const Framebuffer& render(const Frame& frame, uint32_t planes, int slot = 0) override;
+    bool render_direct(const Frame& frame, const DirectOutput& out, int slot = 0) override;
     std::string report(int slot = 0) const override;
 
     // Phase timings of the most recent render() call (of the given slot).

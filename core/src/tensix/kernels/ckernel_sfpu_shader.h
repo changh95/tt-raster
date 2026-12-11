@@ -31,6 +31,10 @@ constexpr uint32_t kRegBase = kSlotG * kVectors;                     // first sc
 constexpr uint32_t kKillReg = ttr::shader::kMaxRegs;
 constexpr uint32_t kTmpA = kKillReg + 1, kTmpB = kKillReg + 2, kTmpC = kKillReg + 3;
 
+struct ShTri;
+using ShJitHelperFn = void (*)(const ShTri*, uint32_t, uint32_t, uint32_t);
+using ShJitFn = void (*)(const ShTri*, ShJitHelperFn);
+
 // ---- Scalar state of one triangle, loaded from its record and program once ---------------------------------------
 struct ShTri {
     float a0, b0, c0, a1, b1, c1, a2, b2, c2;       // edges
@@ -48,6 +52,8 @@ struct ShTri {
     int32_t fc_reg;
     uint32_t vec_idx;                               // current SFPU vector index (0..31)
     uint32_t tex_mbx;                               // L1 byte address of cb_tex_mbx (0 when RASTER_TEXTURES is off)
+    ShJitFn jit_fn;                                 // native in-L1 binary JIT (x1), or nullptr
+    ShJitFn jit_x2_fn;                              // native in-L1 binary JIT (x2 lockstep), or nullptr
 };
 
 inline void load_shader_tri(ShTri& s, const volatile float* rec, const volatile uint32_t* table, float cx, float cy) {
@@ -85,6 +91,12 @@ inline void load_shader_tri(ShTri& s, const volatile float* rec, const volatile 
         s.out_reg = dir[5];
         s.uses_kill = dir[6];
         s.prog = u[kProgramId];
+        const uint32_t jw = dir[7];
+        const uint32_t j1 = jw & 0xFFFFu;
+        const uint32_t j2 = jw >> 16;
+        const uintptr_t tbase = reinterpret_cast<uintptr_t>(table);
+        s.jit_fn = j1 != 0u ? reinterpret_cast<ShJitFn>(tbase + static_cast<uintptr_t>(j1) * 4u) : nullptr;
+        s.jit_x2_fn = j2 != 0u ? reinterpret_cast<ShJitFn>(tbase + static_cast<uintptr_t>(j2) * 4u) : nullptr;
     } else {
         s.code = nullptr;
         s.consts = nullptr;
@@ -94,6 +106,8 @@ inline void load_shader_tri(ShTri& s, const volatile float* rec, const volatile 
         s.out_reg = 0;
         s.uses_kill = 0;
         s.prog = 0xFFFFFFFFu;
+        s.jit_fn = nullptr;
+        s.jit_x2_fn = nullptr;
     }
 }
 
@@ -612,20 +626,65 @@ __attribute__((always_inline)) inline void sh_run(const ShTri& s) {
     }
 }
 
-// Paired 2-vector Dest scratch layout (for compiled shaders with num_regs <= 30 and no Kill):
+// Paired 2-vector Dest scratch layout (for compiled/JIT shaders with num_regs <= 30 and no Kill):
 // vector 0 uses registers [0..29] + kill slot 30, vector 1 uses [31..60] + kill slot 61 (max row 64+61+30=155 < 160).
 constexpr uint32_t kPairRegStride = 31;
 constexpr uint32_t kPairKill0 = 30;
 constexpr uint32_t kPairKill1 = 61;
 
+// Native in-L1 binary JIT helper dispatcher (core/src/tensix/shader_jit.cpp): single PC-relative
+// function pointer passed in RV32 register a1 (zero static pointer tables / dynamic relocations).
+__attribute__((noinline)) inline void sh_jit_helper_dispatch(
+    const ShTri* s, uint32_t op_arg, uint32_t dst_row, uint32_t src_row) {
+    switch (op_arg & 0xFFu) {
+        case 0u: sfpi::dst_reg[dst_row] = sh_rcp(sfpi::dst_reg[src_row]); break;
+        case 1u: {
+            sfpi::vFloat x = sfpi::dst_reg[src_row];
+            sfpi::dst_reg[dst_row] = sh_rsq(sfpi::abs(x));
+            break;
+        }
+        case 2u: {
+            sfpi::vFloat x = sfpi::dst_reg[src_row];
+            x = sfpi::abs(x);
+            sfpi::vFloat d = x * sh_rsq(x);
+            v_if (x == 0.0f) { d = 0.0f; }
+            v_endif;
+            sfpi::dst_reg[dst_row] = d;
+            break;
+        }
+        case 3u: sfpi::dst_reg[dst_row] = sh_ex2(sfpi::dst_reg[src_row]); break;
+        case 4u: sfpi::dst_reg[dst_row] = sh_lg2(sfpi::dst_reg[src_row]); break;
+        case 5u: sfpi::dst_reg[dst_row] = sh_sin_folded(sh_reduce(sfpi::dst_reg[src_row])); break;
+        case 6u: sfpi::dst_reg[dst_row] = sh_sin_folded(sh_reduce(sfpi::dst_reg[src_row]) + 1.57079633f); break;
+        case 7u: {
+            sfpi::vFloat u = sfpi::dst_reg[kRegBase + kTmpA];
+            sfpi::vFloat v = sfpi::dst_reg[kRegBase + kTmpB];
+            sh_tex2d(*s, dst_row, u, v, (op_arg >> 8) & 0xFFu, (op_arg >> 16) != 0u);
+            break;
+        }
+        default: break;
+    }
+}
+
 // Shaders compiled to straight SFPI (core/src/tensix/shader_codegen.cpp): the generated header defines sh_dispatch(),
-// sh_has_pair(), and sh_dispatch_x2() for 2-vector lockstep execution. Without it, the interpreter.
+// sh_has_pair(), and sh_dispatch_x2() for 2-vector lockstep execution. Without it, dispatch native L1 binary JIT
+// (core/src/tensix/shader_jit.cpp) when present, falling back to the interpreter otherwise.
 #ifdef RASTER_COMPILED_SHADERS
 #include "shader_compiled.h"
 #else
-__attribute__((always_inline)) inline void sh_dispatch(const ShTri& s) { sh_run(s); }
+__attribute__((always_inline)) inline void sh_dispatch(const ShTri& s) {
+    if (s.jit_fn != nullptr) {
+        s.jit_fn(&s, sh_jit_helper_dispatch);
+    } else {
+        sh_run(s);
+    }
+}
 __attribute__((always_inline)) inline bool sh_has_pair(uint32_t) { return false; }
-__attribute__((always_inline)) inline void sh_dispatch_x2(const ShTri&) {}
+__attribute__((always_inline)) inline void sh_dispatch_x2(const ShTri& s) {
+    if (s.jit_x2_fn != nullptr) {
+        s.jit_x2_fn(&s, sh_jit_helper_dispatch);
+    }
+}
 #endif
 
 // Quantize like core/src/ttraster/frame.cpp (see raster_quantize) and pack R in the low byte.
@@ -922,7 +981,7 @@ inline void raster_triangle_shader(
     if (vis_mask != 0u) {
         s.depth_write = 0u;  // depth already written in Visibility Pass 1
     }
-    const bool use_pair = sh_has_pair(s.prog);
+    const bool use_pair = sh_has_pair(s.prog) || (s.jit_x2_fn != nullptr);
     const volatile uint32_t* classes = reinterpret_cast<const volatile uint32_t*>(rec) + ttr::layout::kVecClass;
     for (uint32_t half = 0; half < 2; half++) {
         uint32_t bits = classes[half];

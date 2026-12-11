@@ -353,13 +353,34 @@ int ttr_frame_end_depth(
         }
         ctx->open = false;
         const ttr::Frame& f = ctx->frame;
-        const uint32_t planes = (rgba || !depth ? ttr::kRenderColor : 0u) | (depth ? ttr::kRenderDepth : 0u);
+        const uint32_t pitch = stride_bytes != 0 ? stride_bytes : f.width * 4u;
         const auto t0 = std::chrono::steady_clock::now();
+        ttr::DirectOutput dout;
+        dout.rgba = rgba;
+        dout.rgba_stride = pitch;
+        dout.color_flags = color_flags;
+        if (depth != nullptr) {
+            dout.depth = depth->data;
+            dout.depth_stride = depth->stride_bytes;
+            dout.depth_format = depth->format;
+        }
+        dout.flip_y = flip_y != 0;
+        if (ctx->backend->render_direct(f, dout)) {
+            const auto t1 = std::chrono::steady_clock::now();
+            ctx->report = ctx->backend->report();
+            ctx->ended = true;
+            char buf[96];
+            std::snprintf(buf, sizeof buf, " | render %.1f copy-out 0.0 ms",
+                          std::chrono::duration<double, std::milli>(t1 - t0).count());
+            ctx->report += buf;
+            return 0;
+        }
+        const uint32_t planes = (rgba || !depth ? ttr::kRenderColor : 0u) | (depth ? ttr::kRenderDepth : 0u);
         const ttr::Framebuffer& fb = ctx->backend->render(f, planes);
         const auto t1 = std::chrono::steady_clock::now();
         ctx->report = ctx->backend->report();
         ctx->ended = true;
-        copy_planes(fb, f.width, f.height, rgba, stride_bytes != 0 ? stride_bytes : f.width * 4, color_flags, nullptr, flip_y);
+        copy_planes(fb, f.width, f.height, rgba, pitch, color_flags, nullptr, flip_y);
         if (depth) write_depth_rows(fb, f.width, f.height, *depth, flip_y);
         const auto t2 = std::chrono::steady_clock::now();
         char buf[96];
@@ -381,13 +402,34 @@ int ttr_frame_end_ex(ttr_context* ctx, uint8_t* rgba, uint32_t stride_bytes, uin
         }
         ctx->open = false;
         const ttr::Frame& f = ctx->frame;
-        const uint32_t planes = (rgba || !depth ? ttr::kRenderColor : 0u) | (depth ? ttr::kRenderDepth : 0u);
+        const uint32_t pitch = stride_bytes != 0 ? stride_bytes : f.width * 4u;
         const auto t0 = std::chrono::steady_clock::now();
+        ttr::DirectOutput dout;
+        dout.rgba = rgba;
+        dout.rgba_stride = pitch;
+        dout.color_flags = color_flags;
+        if (depth != nullptr) {
+            dout.depth = reinterpret_cast<uint8_t*>(depth);
+            dout.depth_stride = f.width * 4u;
+            dout.depth_format = TTR_DEPTH_F32;
+        }
+        dout.flip_y = flip_y != 0;
+        if (ctx->backend->render_direct(f, dout)) {
+            const auto t1 = std::chrono::steady_clock::now();
+            ctx->report = ctx->backend->report();
+            ctx->ended = true;
+            char buf[96];
+            std::snprintf(buf, sizeof buf, " | render %.1f copy-out 0.0 ms",
+                          std::chrono::duration<double, std::milli>(t1 - t0).count());
+            ctx->report += buf;
+            return 0;
+        }
+        const uint32_t planes = (rgba || !depth ? ttr::kRenderColor : 0u) | (depth ? ttr::kRenderDepth : 0u);
         const ttr::Framebuffer& fb = ctx->backend->render(f, planes);
         const auto t1 = std::chrono::steady_clock::now();
         ctx->report = ctx->backend->report();
         ctx->ended = true;
-        copy_planes(fb, f.width, f.height, rgba, stride_bytes != 0 ? stride_bytes : f.width * 4, color_flags, depth, flip_y);
+        copy_planes(fb, f.width, f.height, rgba, pitch, color_flags, depth, flip_y);
         const auto t2 = std::chrono::steady_clock::now();
         char buf[96];
         std::snprintf(buf, sizeof buf, " | render %.1f copy-out %.1f ms", std::chrono::duration<double, std::milli>(t1 - t0).count(),

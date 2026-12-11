@@ -524,3 +524,28 @@ Integrated the Spike F2 software texture engine end-to-end into `libttraster` (`
 | Linear opaque: 1 / 4 / 8 / 16 / 32 layers | 0.33 / 0.50 / 0.37 / 0.44 / 0.57 ms | 2.28 / 4.41 / 5.69 / 10.24 / 19.31 ms | **5.08–6.19 ms** (1–16L; dev 2.40–3.31 ms; **10.09 Gpix/s** eff at 16L) | **10.84 / 11.49 / 10.88 / 12.11 / 13.42 ms** (**1.44× faster than 32T lavapipe at 32L**) |
 | Linear blended: 1 / 4 / 8 / 16 / 32 layers | 0.32 / 0.38 / 0.38 / 0.60 / 0.65 ms | 3.44 / 3.50 / 6.49 / 11.47 / 20.53 ms | **5.24 / 12.31 / 21.33 / 39.47 ms** (1–16L; dev 2.36–36.34 ms; **0.92 Gpix/s** raw) | **7.98 / 14.95 / 25.00 / 42.07 / 80.96 ms** |
 
+### Native In-Process Blackhole Binary Shader JIT (`shader_jit.cpp`) & Direct Single-Pass Untile (`DirectOutput`, 2026-12-12)
+
+1. **In-Process `ShaderProgram → RV32I + .ttinsn` Binary JIT (`core/src/tensix/shader_jit.cpp`, enabled by default unless `TTR_SHADER_JIT=0` or `TTR_SHADER_COMPILE=1`):** compiles fragment shaders directly on the host in **< 0.1 ms** (vs ~4–9 s for GCC LTO — **~50,000× faster compilation**, zero subprocesses, zero disk cache, zero first-frame stall!) into native 4-byte Blackhole `.ttinsn` (`rotl32(TT_OP, 2)`) instructions streamed into `cb_prog` (`c_1`, expanded to `kMaxTablePages = 32` / 128 KiB; `reader.cpp` invalidates `TRISC1`'s I-cache in 1 cycle via `cfg[185] = 0x4u`). Features full LREG register allocation, hardware constant registers (`L9 = 0`, `L10 = 1`, `L11 = -1`), compile-time immediate FP32 constant baking (`SFPLOADI`), automatic 2-cycle FPU→non-FPU RAW hazard tracking, native inline `SFPARECIP` + Newton `Rcp`, bit-hack + Newton `Rsq`/`Sqrt`, **2-vector lockstep (`x2`)** execution, and a single PC-relative `sh_jit_helper_dispatch` callback (zero dynamic relocations) for `Ex2`/`Lg2`/`Sin`/`Cos`/`Tex`.
+2. **Single-Pass `DirectOutput` Untile (`backend.h`, `tensix_renderer.cpp`, `multichip.cpp`, `ttraster_capi.cpp`):** `ttr_frame_end_depth` and `ttr_frame_end_ex` untile, R/B-swizzle, alpha-mask, and depth-convert straight from device readback pages into Mesa's colour/depth surfaces in one worker-pool pass (`copy-out = 0.0 ms`, halving host readback memory bandwidth from 33.4 MB → 16.7 MB on 1080p colour+depth frames).
+
+**`ttr_shader_bench` (1920 × 1088, K = 128 instructions/pixel, 120 cores @ 1.35 GHz):**
+
+| Instruction | Interpreter (`TTR_SHADER_JIT=0`) | **Native Binary JIT (`< 0.1 ms` compile)** | Speedup |
+| --- | --- | --- | --- |
+| `Mul` (`op=3`) | 70.1 ns (5.17 ms) | **0.9 ns (0.068 ms = 1.2 cyc/32-px vec; ~3.9 TFLOPS)** | **77.9×** |
+| `Mad` (`op=4`) | 90.7 ns (6.69 ms) | **1.8 ns (0.136 ms = 2.4 cyc/32-px vec)** | **50.4×** |
+| `Slt` (`op=16`) | 68.8 ns (5.07 ms) | **7.5 ns (0.553 ms)** | **9.2×** |
+| `Frc` (`op=7`) | 77.9 ns (5.75 ms) | **10.1 ns (0.746 ms; 19% faster than GCC LTO 12 ns)** | **7.7×** |
+| `Rcp` (`op=9`) | 54.6 ns (4.02 ms) | **14.8 ns (1.095 ms; native `SFPARECIP` + 2 Newton)** | **3.7×** |
+| Empty shader quad (`K=0`) | 0.665 ms | **0.330 ms** (2-vector lockstep) | **2.02×** |
+
+**End-to-End Vulkan 1.4 (1920 × 1080, zero `TTR_SHADER_COMPILE`, zero first-frame stall):**
+
+| Workload (Mesa 26.3.0 `lavapipe` + p150a) | Pass 3 / SW TMU (GCC LTO) | **Now (Binary JIT + DirectOutput)** | vs 32T Mesa 26.3.0 `lavapipe` |
+| --- | --- | --- | --- |
+| `vk_offscreen` ALU 4 / 8 / 16 / **32L** | 10.03 / 9.67 / 11.05 / 13.17 ms | **8.65 / 8.57 / 8.45 / 11.83 ms** (84.5–118.3 FPS; **`0` byte diff**) | **1.86× (8L) / 3.66× (16L) / 5.13× (32L)** (`60.74 ms`) |
+| `vk_tex_test` 2K Linear opaque 1 / 4 / 8 / 16 / **32L** | 10.84 / 11.49 / 10.88 / 12.11 / 13.42 ms | **9.11 / 10.08 / 9.30 / 9.76 / 11.02 ms** (90.7–109.8 FPS) | **1.05× (16L) / 1.75× (32L)** (`19.31 ms`) |
+| Direct `bench_vk_ttr.py` ALU 4 / 8 / 16 / **32L** | 4.89–5.96 / 5.76–6.46 / 5.48–6.91 / 7.25–8.66 ms | **5.24 / 6.24 / 6.49 / 7.66 ms** (zero GCC compile stall!) | **2.0–8.1×** |
+| Core 1080p `shader` scene (`ttr_multichip`) | 3.74 ms (GCC LTO) | **4.34 ms** (`0/0` mismatch, zero GCC compile stall!) | — |
+

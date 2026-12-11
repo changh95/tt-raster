@@ -21,6 +21,7 @@
 
 #include "tensix/shader_codegen.h"
 #include "tensix/shader_warm.h"
+#include "ttraster/backend.h"
 #include "ttraster/reference.h"
 #include "ttraster/setup.h"
 #include "ttraster/tile.h"
@@ -68,6 +69,9 @@ struct DeviceOptions {
     // Wait for the command queue between upload, device run and read-back so each phase is timed
     // separately (also enabled by TTR_TIMING_BARRIERS=1). Off by default to avoid extra sync stalls.
     bool sync_stages = false;
+    // Optional direct-to-surface output target: untiles and format-converts straight into the caller's
+    // colour/depth surfaces in one pass, skipping Framebuffer writes.
+    const DirectOutput* direct = nullptr;
 };
 
 inline uint32_t effective_plane_mask(const DeviceOptions& o) {

@@ -2,6 +2,7 @@
 
 #include "tensix/tensix_renderer.h"
 #include "tensix/shader_codegen.h"
+#include "tensix/shader_jit.h"
 #include "tensix/shader_warm.h"
 
 #include "ttraster/parallel.h"
@@ -70,8 +71,9 @@ uint32_t layout_shader_block(const Frame& frame, const SetupResult& setup, const
     return page + 1;
 }
 
-// The program table of a frame (raster_layout.h): directory, then code and constants of every program.
-std::vector<uint32_t> build_program_table(const Frame& frame) {
+// The program table of a frame (raster_layout.h): directory, code and constants of every program,
+// followed by optional native Blackhole binary JIT machine code (x1 and x2 lockstep) compiled in < 0.1 ms.
+std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
     using namespace layout;
     const size_t n = frame.shaders.size();
     std::vector<uint32_t> t(kTabDirectory + n * kTabEntryWords, 0);
@@ -90,6 +92,26 @@ std::vector<uint32_t> build_program_table(const Frame& frame) {
         t[dir + 4] = static_cast<uint32_t>(p.fragcoord_reg + 1);
         t[dir + 5] = p.out_reg;
         t[dir + 6] = p.uses_kill() ? 1u : 0u;
+        t[dir + 7] = 0u;
+    }
+    if (enable_jit) {
+        const size_t max_words = static_cast<size_t>(kMaxTablePages) * kTileWords;
+        for (size_t k = 0; k < n; k++) {
+            const ShaderProgram& p = frame.shaders[k];
+            const size_t dir = kTabDirectory + k * kTabEntryWords;
+            uint32_t j1_off = 0u, j2_off = 0u;
+            const std::vector<uint32_t> c1 = jit_compile_shader(p, false);
+            if (!c1.empty() && t.size() + c1.size() <= max_words && t.size() <= 0xFFFFu) {
+                j1_off = static_cast<uint32_t>(t.size());
+                t.insert(t.end(), c1.begin(), c1.end());
+            }
+            const std::vector<uint32_t> c2 = jit_compile_shader(p, true);
+            if (!c2.empty() && t.size() + c2.size() <= max_words && t.size() <= 0xFFFFu) {
+                j2_off = static_cast<uint32_t>(t.size());
+                t.insert(t.end(), c2.begin(), c2.end());
+            }
+            t[dir + 7] = j1_off | (j2_off << 16);
+        }
     }
     return t;
 }
@@ -559,8 +581,14 @@ DeviceFrame TensixRenderer::render_impl(
     auto t0 = Clock::now();
     std::vector<uint32_t> table;   // shader frames: the program table goes first in the buffer, cores' pages after it
     uint32_t table_pages = 0;
+    const bool use_gcc_compile = shaded && !opt.no_compile && (opt.compile_shaders || env_flag("TTR_SHADER_COMPILE"));
+    const bool jit_disabled_env = [] {
+        const char* v = std::getenv("TTR_SHADER_JIT");
+        return v != nullptr && v[0] == '0';
+    }();
+    const bool enable_binary_jit = shaded && !use_gcc_compile && !jit_disabled_env && opt.defines.empty();
     if (shaded) {
-        table = build_program_table(frame);
+        table = build_program_table(frame, enable_binary_jit);
         table_pages = static_cast<uint32_t>((table.size() + kTileWords - 1) / kTileWords);
         if (table_pages > kMaxTablePages) {
             throw std::runtime_error("the shader programs of the frame do not fit the program table (" + std::to_string(kMaxTablePages) + " pages)");
@@ -937,6 +965,80 @@ DeviceFrame TensixRenderer::render_impl(
         const uint32_t block = job.block;
         const int tx = job.tx, ty = job.ty;
         uint32_t rank = 0;
+        if (opt.direct != nullptr) {
+            const DirectOutput& dout = *opt.direct;
+            const uint32_t fw = frame.width, fh = frame.height;
+            const uint32_t cflags = dout.color_flags;
+            const uint32_t opaque = (cflags & 2u) ? 0xFF000000u : 0u;
+            const bool swap_rb = (cflags & 1u) != 0u;
+            for (uint32_t bit = 0; bit < 5; bit++) {
+                if (!(mask & (1u << bit))) continue;
+                const uint32_t* tile = &raw[(static_cast<size_t>(block) * planes + rank++) * kTileWords];
+                if (bit == 0 && dout.rgba != nullptr) {
+                    for (uint32_t face = 0; face < 4; face++) {
+                        const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
+                        if (px >= fw) continue;
+                        const uint32_t count = std::min(16u, fw - px);
+                        const uint32_t py0 = static_cast<uint32_t>(ty) * 32u + (face >> 1) * 16u;
+                        const uint32_t rmax = py0 < fh ? std::min(16u, fh - py0) : 0u;
+                        for (uint32_t r = 0; r < rmax; r++) {
+                            const uint32_t* src = tile + face * 256u + r * 16u;
+                            const uint32_t dy = dout.flip_y ? (fh - 1u - (py0 + r)) : (py0 + r);
+                            uint8_t* dst = dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride + static_cast<size_t>(px) * 4u;
+                            if (cflags == 0u) {
+                                std::memcpy(dst, src, static_cast<size_t>(count) * 4u);
+                            } else {
+                                uint32_t* out32 = reinterpret_cast<uint32_t*>(dst);
+                                if (swap_rb) {
+                                    for (uint32_t i = 0; i < count; i++) {
+                                        const uint32_t c = src[i];
+                                        out32[i] = ((c & 0xffu) << 16) | (c & 0xff00u) | ((c >> 16) & 0xffu) | (c & 0xff000000u) | opaque;
+                                    }
+                                } else {
+                                    for (uint32_t i = 0; i < count; i++) out32[i] = src[i] | opaque;
+                                }
+                            }
+                        }
+                    }
+                } else if (bit == 1 && dout.depth != nullptr) {
+                    for (uint32_t face = 0; face < 4; face++) {
+                        const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
+                        if (px >= fw) continue;
+                        const uint32_t count = std::min(16u, fw - px);
+                        const uint32_t py0 = static_cast<uint32_t>(ty) * 32u + (face >> 1) * 16u;
+                        const uint32_t rmax = py0 < fh ? std::min(16u, fh - py0) : 0u;
+                        for (uint32_t r = 0; r < rmax; r++) {
+                            const float* src = reinterpret_cast<const float*>(tile + face * 256u + r * 16u);
+                            const uint32_t dy = dout.flip_y ? (fh - 1u - (py0 + r)) : (py0 + r);
+                            uint8_t* row = dout.depth + static_cast<size_t>(dy) * dout.depth_stride;
+                            if (dout.depth_format == 0) {
+                                std::memcpy(row + static_cast<size_t>(px) * 4u, src, static_cast<size_t>(count) * 4u);
+                            } else if (dout.depth_format == 2) {
+                                uint16_t* d16 = reinterpret_cast<uint16_t*>(row) + px;
+                                for (uint32_t i = 0; i < count; i++) {
+                                    const double z = src[i] < 0.0f ? 0.0 : src[i] > 1.0f ? 1.0 : static_cast<double>(src[i]);
+                                    d16[i] = static_cast<uint16_t>(z * 65535.0 + 0.5);
+                                }
+                            } else {
+                                uint32_t* d32 = reinterpret_cast<uint32_t*>(row) + px;
+                                for (uint32_t i = 0; i < count; i++) {
+                                    const double z = src[i] < 0.0f ? 0.0 : src[i] > 1.0f ? 1.0 : static_cast<double>(src[i]);
+                                    switch (dout.depth_format) {
+                                        case 1: d32[i] = static_cast<uint32_t>(z * 4294967295.0 + 0.5); break;
+                                        case 3: d32[i] = (d32[i] & 0xff000000u) | static_cast<uint32_t>(z * 16777215.0 + 0.5); break;
+                                        case 4: d32[i] = (d32[i] & 0xffu) | (static_cast<uint32_t>(z * 16777215.0 + 0.5) << 8); break;
+                                        case 5: d32[i] = static_cast<uint32_t>(z * 16777215.0 + 0.5); break;
+                                        case 6: d32[i] = static_cast<uint32_t>(z * 16777215.0 + 0.5) << 8; break;
+                                        default: break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         for (uint32_t bit = 0; bit < 5; bit++) {
             if (!(mask & (1u << bit))) {
                 continue;

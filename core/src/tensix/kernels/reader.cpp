@@ -32,6 +32,9 @@ void kernel_main() {
             noc_async_read_page(p, src, wp + p * ttr::layout::kPageBytes);
         }
         noc_async_read_barrier();
+        // Invalidate TRISC1 I-cache so native binary JIT shaders streamed into cb_prog execute fresh from L1.
+        volatile uint32_t* cfg = reinterpret_cast<volatile uint32_t*>(0xFFEF0000u);
+        cfg[185] = 0x4u;  // RISCV_IC_INVALIDATE_InvalidateAll_ADDR32 = RISCV_IC_TRISC1_MASK
         cb_push_back(cb_prog, table_pages);
     }
 #endif

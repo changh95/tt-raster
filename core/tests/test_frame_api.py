@@ -294,7 +294,7 @@ def main():
         code = np.array(instr(OP_MOV, 2, 0) + instr(OP_MOV, 3, 1) + instr(OP_MUL, 4, 0, CONST | 0) + instr(OP_MOV, 5, CONST | 1), dtype=np.uint32)
         d = ShaderDesc(code.ctypes.data, 4, consts.ctypes.data, 1000, 2, 6, 2, -1)
         ids.append(lib.ttr_frame_shader(ctx, C.byref(d)))
-    check(0 < ids.index(0) < 20 and all(i == 0 for i in ids[ids.index(0):]), f"programs beyond the program table are refused ({ids.index(0)} fit)")
+    check(0 < ids.index(0) < 40 and all(i == 0 for i in ids[ids.index(0):]), f"programs beyond the program table are refused ({ids.index(0)} fit)")
     scratch = np.zeros((H, W, 4), dtype=np.uint8)   # kept in a variable: the call must not receive the address of a temporary
     lib.ttr_frame_end(ctx, scratch.ctypes.data, 0, None, 0)   # close the frame
     # Errors and misuse.

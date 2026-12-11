@@ -65,8 +65,9 @@ MultiChipFrame MultiChipRenderer::render(
     const size_t n_px = static_cast<size_t>(pw) * ph;
     const uint32_t m = effective_plane_mask(opt);
     const bool want_color = (m & 1) && !opt.float_planes, want_depth = m & 2, want_id = m & 4, want_float = opt.float_planes;
-    if (fb_.width != pw || fb_.height != ph || (want_color && fb_.color.size() != n_px) || (want_depth && fb_.depth.size() != n_px) ||
-        (want_id && fb_.id.size() != n_px) || (want_float && fb_.plane[0].size() != n_px)) {
+    if (opt.direct == nullptr &&
+        (fb_.width != pw || fb_.height != ph || (want_color && fb_.color.size() != n_px) || (want_depth && fb_.depth.size() != n_px) ||
+         (want_id && fb_.id.size() != n_px) || (want_float && fb_.plane[0].size() != n_px))) {
         fb_.width = pw;
         fb_.height = ph;
         if (want_color) fb_.color.assign(n_px, 0);
@@ -88,43 +89,101 @@ MultiChipFrame MultiChipRenderer::render(
     uint32_t clear_bits[2];
     std::memcpy(&clear_bits[0], &frame.clear_depth, 4);
     clear_bits[1] = pack_rgba8(frame.clear_color);
-    uint32_t key[SlotFill::kKeyWords] = {clear_bits[0], clear_bits[1], m, opt.float_planes ? 1u : 0u, pw, ph};
-    for (int c = 0; c < 3; c++) {
-        std::memcpy(&key[6 + c], &frame.clear_color[c], 4);   // the unquantized clear colour matters for float planes
-    }
-    if (!fill.valid || std::memcmp(fill.key, key, sizeof key) != 0 || fill.clean.size() != tiles_x * tiles_y) {
-        fill.clean.assign(tiles_x * tiles_y, 0);
-        std::memcpy(fill.key, key, sizeof key);
-        fill.valid = true;
-    }
     std::vector<std::pair<int, int>> active;
     std::vector<size_t> to_fill;
     active.reserve(tiles_x * tiles_y);
-    for (size_t ty = 0; ty < tiles_y; ty++) {
-        for (size_t tx = 0; tx < tiles_x; tx++) {
-            const size_t i = ty * tiles_x + tx;
-            if (bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty)).empty()) {
-                if (!fill.clean[i]) to_fill.push_back(i);
-                fill.clean[i] = 1;
-            } else {
-                active.emplace_back(static_cast<int>(tx), static_cast<int>(ty));
-                fill.clean[i] = 0;
+    if (opt.direct != nullptr) {
+        const DirectOutput& dout = *opt.direct;
+        for (size_t ty = 0; ty < tiles_y; ty++) {
+            for (size_t tx = 0; tx < tiles_x; tx++) {
+                if (bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty)).empty()) {
+                    to_fill.push_back(ty * tiles_x + tx);
+                } else {
+                    active.emplace_back(static_cast<int>(tx), static_cast<int>(ty));
+                }
             }
         }
+        uint32_t clear_c = clear_bits[1];
+        if (dout.color_flags & 1u) {
+            clear_c = ((clear_c & 0xffu) << 16) | (clear_c & 0xff00u) | ((clear_c >> 16) & 0xffu) | (clear_c & 0xff000000u);
+        }
+        if (dout.color_flags & 2u) clear_c |= 0xff000000u;
+        const double zd = frame.clear_depth < 0.0f ? 0.0 : frame.clear_depth > 1.0f ? 1.0 : static_cast<double>(frame.clear_depth);
+        uint32_t clear_d32 = 0;
+        uint16_t clear_d16 = 0;
+        switch (dout.depth_format) {
+            case 0: clear_d32 = clear_bits[0]; break;
+            case 1: clear_d32 = static_cast<uint32_t>(zd * 4294967295.0 + 0.5); break;
+            case 2: clear_d16 = static_cast<uint16_t>(zd * 65535.0 + 0.5); break;
+            case 3: case 5: clear_d32 = static_cast<uint32_t>(zd * 16777215.0 + 0.5); break;
+            case 4: case 6: clear_d32 = static_cast<uint32_t>(zd * 16777215.0 + 0.5) << 8; break;
+            default: break;
+        }
+        const uint32_t fw = frame.width, fh = frame.height;
+        parallel_for(to_fill.size(), 0, [&](size_t k) {
+            const uint32_t tx = static_cast<uint32_t>(to_fill[k] % tiles_x) * kTileSize;
+            const uint32_t ty = static_cast<uint32_t>(to_fill[k] / tiles_x) * kTileSize;
+            if (tx >= fw || ty >= fh) return;
+            const uint32_t cw = std::min<uint32_t>(kTileSize, fw - tx);
+            const uint32_t ch = std::min<uint32_t>(kTileSize, fh - ty);
+            for (uint32_t j = 0; j < ch; j++) {
+                const uint32_t dy = dout.flip_y ? (fh - 1u - (ty + j)) : (ty + j);
+                if (dout.rgba != nullptr) {
+                    uint32_t* row = reinterpret_cast<uint32_t*>(dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride) + tx;
+                    std::fill_n(row, cw, clear_c);
+                }
+                if (dout.depth != nullptr) {
+                    uint8_t* row = dout.depth + static_cast<size_t>(dy) * dout.depth_stride;
+                    if (dout.depth_format == 2) {
+                        std::fill_n(reinterpret_cast<uint16_t*>(row) + tx, cw, clear_d16);
+                    } else if (dout.depth_format == 3) {
+                        uint32_t* p = reinterpret_cast<uint32_t*>(row) + tx;
+                        for (uint32_t i = 0; i < cw; i++) p[i] = (p[i] & 0xff000000u) | clear_d32;
+                    } else if (dout.depth_format == 4) {
+                        uint32_t* p = reinterpret_cast<uint32_t*>(row) + tx;
+                        for (uint32_t i = 0; i < cw; i++) p[i] = (p[i] & 0xffu) | clear_d32;
+                    } else {
+                        std::fill_n(reinterpret_cast<uint32_t*>(row) + tx, cw, clear_d32);
+                    }
+                }
+            }
+        });
+    } else {
+        uint32_t key[SlotFill::kKeyWords] = {clear_bits[0], clear_bits[1], m, opt.float_planes ? 1u : 0u, pw, ph};
+        for (int c = 0; c < 3; c++) {
+            std::memcpy(&key[6 + c], &frame.clear_color[c], 4);   // the unquantized clear colour matters for float planes
+        }
+        if (!fill.valid || std::memcmp(fill.key, key, sizeof key) != 0 || fill.clean.size() != tiles_x * tiles_y) {
+            fill.clean.assign(tiles_x * tiles_y, 0);
+            std::memcpy(fill.key, key, sizeof key);
+            fill.valid = true;
+        }
+        for (size_t ty = 0; ty < tiles_y; ty++) {
+            for (size_t tx = 0; tx < tiles_x; tx++) {
+                const size_t i = ty * tiles_x + tx;
+                if (bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty)).empty()) {
+                    if (!fill.clean[i]) to_fill.push_back(i);
+                    fill.clean[i] = 1;
+                } else {
+                    active.emplace_back(static_cast<int>(tx), static_cast<int>(ty));
+                    fill.clean[i] = 0;
+                }
+            }
+        }
+        parallel_for(to_fill.size(), 0, [&](size_t k) {
+            const size_t tx = to_fill[k] % tiles_x, ty = to_fill[k] / tiles_x;
+            for (int j = 0; j < kTileSize; j++) {
+                const size_t row = fb_.index(static_cast<uint32_t>(tx * kTileSize), static_cast<uint32_t>(ty * kTileSize + j));
+                if (want_color) std::fill_n(fb_.color.begin() + static_cast<std::ptrdiff_t>(row), kTileSize, clear_bits[1]);
+                if (want_float) for (int c = 0; c < 3; c++) std::fill_n(fb_.plane[c].begin() + static_cast<std::ptrdiff_t>(row), kTileSize, frame.clear_color[c]);
+                if (want_depth) std::fill_n(fb_.depth.begin() + static_cast<std::ptrdiff_t>(row), kTileSize, frame.clear_depth);
+                if (want_id) {
+                    std::fill_n(fb_.id.begin() + static_cast<std::ptrdiff_t>(row), kTileSize, 0u);
+                    std::fill_n(fb_.cover.begin() + static_cast<std::ptrdiff_t>(row), kTileSize, static_cast<uint8_t>(0));
+                }
+            }
+        });
     }
-    parallel_for(to_fill.size(), 0, [&](size_t k) {
-        const size_t tx = to_fill[k] % tiles_x, ty = to_fill[k] / tiles_x;
-        for (int j = 0; j < kTileSize; j++) {
-            const size_t row = fb_.index(static_cast<uint32_t>(tx * kTileSize), static_cast<uint32_t>(ty * kTileSize + j));
-            if (want_color) std::fill_n(fb_.color.begin() + static_cast<std::ptrdiff_t>(row), kTileSize, clear_bits[1]);
-            if (want_float) for (int c = 0; c < 3; c++) std::fill_n(fb_.plane[c].begin() + static_cast<std::ptrdiff_t>(row), kTileSize, frame.clear_color[c]);
-            if (want_depth) std::fill_n(fb_.depth.begin() + static_cast<std::ptrdiff_t>(row), kTileSize, frame.clear_depth);
-            if (want_id) {
-                std::fill_n(fb_.id.begin() + static_cast<std::ptrdiff_t>(row), kTileSize, 0u);
-                std::fill_n(fb_.cover.begin() + static_cast<std::ptrdiff_t>(row), kTileSize, static_cast<uint8_t>(0));
-            }
-        }
-    });
     const auto bands = split_balanced(active, bins, chips());
     out.times.partition_ms = ms_since(t0);
     out.times.chip.resize(chips());
