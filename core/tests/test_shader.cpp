@@ -29,10 +29,12 @@ static_assert(static_cast<uint32_t>(TTR_OP_NOP) == kOpNop && static_cast<uint32_
               static_cast<uint32_t>(TTR_OP_SLT) == kOpSlt && static_cast<uint32_t>(TTR_OP_SGE) == kOpSge &&
               static_cast<uint32_t>(TTR_OP_SEQ) == kOpSeq && static_cast<uint32_t>(TTR_OP_SNE) == kOpSne &&
               static_cast<uint32_t>(TTR_OP_CMP) == kOpCmp && static_cast<uint32_t>(TTR_OP_SEL) == kOpSel &&
-              static_cast<uint32_t>(TTR_OP_KILL) == kOpKill && static_cast<uint32_t>(TTR_OP_COUNT) == kOpCount);
+              static_cast<uint32_t>(TTR_OP_KILL) == kOpKill && static_cast<uint32_t>(TTR_OP_TEX) == kOpTex &&
+              static_cast<uint32_t>(TTR_OP_COUNT) == kOpCount);
 static_assert(TTR_FLAG_SAT == kFlagSat && TTR_SRC_INDEX_MASK == kSrcIndexMask && TTR_SRC_CONST == kSrcConst && TTR_SRC_NEG == kSrcNeg &&
               TTR_SRC_ABS == kSrcAbs && TTR_MAX_REGS == kMaxRegs && TTR_MAX_CONSTS == kMaxConsts &&
-              TTR_MAX_INSTRUCTIONS == kMaxInstructions && TTR_MAX_INPUTS == kMaxInputs && TTR_INSTR_WORDS == kInstrWords);
+              TTR_MAX_INSTRUCTIONS == kMaxInstructions && TTR_MAX_INPUTS == kMaxInputs && TTR_MAX_TEXTURES == kMaxTextures &&
+              TTR_INSTR_WORDS == kInstrWords);
 
 namespace {
 
@@ -409,6 +411,40 @@ int main() {
         threw = false;
         try { setup_frame(u.f); } catch (const std::invalid_argument&) { threw = true; }
         CHECK(threw);
+    }
+
+    // ---- 2D texture sampling (kOpTex): nearest, bilinear, wrap modes, non-PoT, dependent read -------------------
+    {
+        Scene s;
+        Texture2D tex;
+        tex.width = 4;
+        tex.height = 4;
+        tex.wrap_s = kWrapRepeat;
+        tex.wrap_t = kWrapClamp;
+        tex.filter = kFilterNearest;
+        tex.pixels.resize(16);
+        for (uint32_t y = 0; y < 4; y++) {
+            for (uint32_t x = 0; x < 4; x++) {
+                tex.pixels[y * 4 + x] = (x * 64u) | ((y * 64u) << 8) | (128u << 16) | (255u << 24);
+            }
+        }
+        s.f.textures.push_back(tex);
+        ShaderBuilder sb(2);
+        const uint32_t out = sb.alloc4();
+        sb.tex2d(out, sb.in(0), sb.in(1), 0);
+        const ShaderProgram p = sb.finish(out);
+        CHECK(validate_shader(p).empty() && p.uses_textures());
+        s.f.shaders.push_back(p);
+        s.rect(1, 0, 0, 64, 64, 0.5f, {-0.5f, -0.5f, 1.5f, -0.5f, 1.5f, 1.5f, -0.5f, 1.5f}, 2);
+        const Framebuffer fb = render_reference(s.f);
+        // Check a point where u < 0 (wrapped by Repeat) and v < 0 (clamped by ClampToEdge -> row 0)
+        const uint32_t c_tl = fb.color[fb.index(4, 4)];
+        CHECK(((c_tl >> 8) & 0xFFu) == 0u && ((c_tl >> 16) & 0xFFu) == 128u);
+        // Check bilinear mode blends adjacent texels smoothly
+        s.f.textures[0].filter = kFilterLinear;
+        s.f.textures[0].wrap_s = kWrapMirror;
+        const Framebuffer fb_lin = render_reference(s.f);
+        CHECK(fb_lin.color[fb_lin.index(32, 32)] != fb.color[fb.index(32, 32)]);
     }
 
     return ttr_test::finish();

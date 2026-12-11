@@ -38,6 +38,7 @@ enum {
     TTR_OP_CMP,   /* d = a < 0 ? b : c */
     TTR_OP_SEL,   /* d = a != 0 ? b : c */
     TTR_OP_KILL,  /* the fragment is discarded if a < 0 (no destination) */
+    TTR_OP_TEX,   /* r[d..d+3] = sample2D(sampler=c, u=a, v=b) in RGBA [0, 1] */
     TTR_OP_COUNT
 };
 
@@ -51,6 +52,7 @@ enum {
 #define TTR_MAX_CONSTS 1024
 #define TTR_MAX_INSTRUCTIONS 1024
 #define TTR_MAX_INPUTS 32
+#define TTR_MAX_TEXTURES 16
 #define TTR_INSTR_WORDS 4
 
 #endif

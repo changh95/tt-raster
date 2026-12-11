@@ -34,11 +34,11 @@
 #define MAX_VI 4096
 
 /* vreg numbering */
-enum { V_IN = 0, V_FC = 32, V_OUT = 36, V_TEMP = 40 };
+enum { V_IN = 0, V_FC = 32, V_OUT = 36, V_TEX = 40, V_TEMP = 44 };
 #define V_SCRATCH (V_TEMP + 4 * MAX_TEMPS)
 #define MAX_VREGS (V_SCRATCH + 4096)
 
-enum { K_NONE = 0, K_REG, K_IMM, K_UNI };
+enum { K_NONE = 0, K_REG, K_IMM, K_UNI, K_RAW };
 
 /* A uniform slot holding the framebuffer height (minus half a pixel for an integer pixel centre), filled per draw. */
 #define HEIGHT_MARK 0xFFFFFFFFu
@@ -88,6 +88,10 @@ struct xl {
    bool uses_kill;
    bool origin_lower_left, pixel_center_integer;   /* gl_FragCoord conventions of the shader (TGSI properties) */
    int fcx, fcy;                                    /* vregs of the converted fragment coordinate, -1 until needed */
+   uint32_t n_samplers;
+   uint8_t sview_unit[TTR_MAX_TEXTURES];
+   uint8_t sampler_unit[TTR_MAX_TEXTURES];
+   uint8_t sview_target[32];
    const char *why;
 };
 
@@ -110,6 +114,13 @@ static struct opnd
 reg(int id)
 {
    struct opnd o = {K_REG, 0, 0, id};
+   return o;
+}
+
+static struct opnd
+raw_u32(int id)
+{
+   struct opnd o = {K_RAW, 0, 0, id};
    return o;
 }
 
@@ -892,15 +903,77 @@ translate_inst(struct xl *x, const struct tgsi_full_instruction *inst)
    case TGSI_OPCODE_ENDSUB: return fail(x, "subroutine");
    case TGSI_OPCODE_TEX:
    case TGSI_OPCODE_TXB:
-   case TGSI_OPCODE_TXP:
-   case TGSI_OPCODE_TXD:
    case TGSI_OPCODE_TXL:
-   case TGSI_OPCODE_TXF:
-   case TGSI_OPCODE_TXQ:
    case TGSI_OPCODE_SAMPLE:
    case TGSI_OPCODE_SAMPLE_B:
+   case TGSI_OPCODE_SAMPLE_L: {
+      const bool is_sample = inst->Instruction.Opcode == TGSI_OPCODE_SAMPLE ||
+                             inst->Instruction.Opcode == TGSI_OPCODE_SAMPLE_B ||
+                             inst->Instruction.Opcode == TGSI_OPCODE_SAMPLE_L;
+      if (inst->Texture.NumOffsets != 0)
+         return fail(x, "texture offset");
+      unsigned sv_idx = 0, samp_idx = 0;
+      const struct tgsi_full_src_register *swz_src = NULL;
+      if (is_sample) {
+         if (inst->Instruction.NumSrcRegs < 3 ||
+             inst->Src[1].Register.File != TGSI_FILE_SAMPLER_VIEW || inst->Src[1].Register.Indirect ||
+             inst->Src[2].Register.File != TGSI_FILE_SAMPLER || inst->Src[2].Register.Indirect)
+            return fail(x, "unsupported SAMPLE operands");
+         sv_idx = (unsigned)inst->Src[1].Register.Index;
+         samp_idx = (unsigned)inst->Src[2].Register.Index;
+         if (sv_idx >= 32 || x->sview_target[sv_idx] != TGSI_TEXTURE_2D)
+            return fail(x, "non-2D texture sampling");
+         swz_src = &inst->Src[1];
+      } else {
+         if (inst->Texture.Texture != TGSI_TEXTURE_2D)
+            return fail(x, "non-2D texture sampling");
+         if (inst->Instruction.NumSrcRegs < 2 ||
+             inst->Src[1].Register.File != TGSI_FILE_SAMPLER || inst->Src[1].Register.Indirect)
+            return fail(x, "unsupported TEX sampler operand");
+         sv_idx = samp_idx = (unsigned)inst->Src[1].Register.Index;
+         swz_src = &inst->Src[1];
+      }
+      int slot = -1;
+      for (unsigned k = 0; k < x->n_samplers; k++) {
+         if (x->sview_unit[k] == sv_idx && x->sampler_unit[k] == samp_idx) {
+            slot = (int)k;
+            break;
+         }
+      }
+      if (slot < 0) {
+         if (x->n_samplers >= TTR_MAX_TEXTURES)
+            return fail(x, "too many textures in shader");
+         slot = (int)x->n_samplers++;
+         x->sview_unit[slot] = (uint8_t)sv_idx;
+         x->sampler_unit[slot] = (uint8_t)samp_idx;
+      }
+      const struct tgsi_full_dst_register *d = &inst->Dst[0];
+      const unsigned mask = d->Register.WriteMask;
+      int ids[4] = {-1, -1, -1, -1};
+      if (!get_dst(x, d, ids))
+         return false;
+      SRC(0, 0, u)
+      SRC(0, 1, v)
+      emit(x, TTR_OP_TEX, V_TEX, u, v, raw_u32(slot), inst->Instruction.Saturate);
+      for (int c = 0; c < 4; c++) {
+         x->defined[V_TEX + c] = 1;
+         x->is_bool[V_TEX + c] = 0;
+         x->bool_scope[V_TEX + c] = -1;
+      }
+      const unsigned swz[4] = {swz_src->Register.SwizzleX, swz_src->Register.SwizzleY,
+                               swz_src->Register.SwizzleZ, swz_src->Register.SwizzleW};
+      for (unsigned lane = 0; lane < 4; lane++) {
+         if (!(mask & (1u << lane)))
+            continue;
+         store_lane(x, ids[lane], V_TEX + (int)(swz[lane] & 3u));
+      }
+      return !x->why;
+   }
+   case TGSI_OPCODE_TXP:
+   case TGSI_OPCODE_TXD:
+   case TGSI_OPCODE_TXF:
+   case TGSI_OPCODE_TXQ:
    case TGSI_OPCODE_SAMPLE_C:
-   case TGSI_OPCODE_SAMPLE_L:
    case TGSI_OPCODE_SAMPLE_D: return fail(x, "texture sampling");
    case TGSI_OPCODE_DDX:
    case TGSI_OPCODE_DDY:
@@ -920,6 +993,12 @@ static bool
 is_out(int id)
 {
    return id >= V_OUT && id < V_OUT + 4;
+}
+
+static bool
+is_tex(int id)
+{
+   return id >= V_TEX && id < V_TEX + 4;
 }
 
 static struct ttr_prog *
@@ -1009,7 +1088,7 @@ finish(struct xl *x, const char **why)
       for (int p = 0; p < MAX_PHYS; p++)
          if (busy[p] && holder_end[p] <= (int)n)
             busy[p] = false;
-      if (i->dst >= 0 && !is_out(i->dst) && phys[i->dst] < 0) {
+      if (i->dst >= 0 && !is_out(i->dst) && !is_tex(i->dst) && phys[i->dst] < 0) {
          int p = 0;
          while (p < MAX_PHYS && busy[p])
             p++;
@@ -1023,6 +1102,15 @@ finish(struct xl *x, const char **why)
          if (p + 1 > top)
             top = p + 1;
       }
+   }
+   if (x->n_samplers > 0) {
+      if (top + 8 > TTR_MAX_REGS) {
+         *why = "too many live values";
+         goto bad;
+      }
+      for (int c = 0; c < 4; c++)
+         phys[V_TEX + c] = top + c;
+      top += 4;
    }
    const int out_reg = top;
    if (out_reg + 4 > TTR_MAX_REGS) {
@@ -1063,6 +1151,11 @@ finish(struct xl *x, const char **why)
    p->position_input = x->fc_used ? x->position_input : -1;
    p->height_offset = x->pixel_center_integer ? 0.5f : 0.0f;
    p->uses_kill = x->uses_kill;
+   p->n_samplers = x->n_samplers;
+   for (unsigned k = 0; k < x->n_samplers; k++) {
+      p->sview_unit[k] = x->sview_unit[k];
+      p->sampler_unit[k] = x->sampler_unit[k];
+   }
    for (unsigned n = 0; n < x->n; n++) {
       const struct vi *i = &x->v[n];
       uint32_t *w = &p->code[4 * n];
@@ -1070,6 +1163,10 @@ finish(struct xl *x, const char **why)
       for (int s = 0; s < 3; s++) {
          const struct opnd *o = &i->s[s];
          uint32_t v = 0;
+         if (o->kind == K_RAW) {
+            w[1 + s] = (uint32_t)o->id;
+            continue;
+         }
          if (o->kind == K_REG)
             v = (uint32_t)phys[o->id];
          else if (o->kind == K_IMM)
@@ -1161,9 +1258,14 @@ ttr_prog_translate_ex(const struct tgsi_token *tokens, const char **why, bool or
             break;
          case TGSI_FILE_CONSTANT:
          case TGSI_FILE_IMMEDIATE:
+         case TGSI_FILE_SAMPLER:
+            break;
+         case TGSI_FILE_SAMPLER_VIEW:
+            for (unsigned j = d->Range.First; j <= d->Range.Last && j < 32; j++)
+               x->sview_target[j] = (uint8_t)d->SamplerView.Resource;
             break;
          default:
-            fail(x, "unsupported register file (samplers, address registers, system values, buffers)");
+            fail(x, "unsupported register file (address registers, system values, buffers)");
          }
          break;
       }

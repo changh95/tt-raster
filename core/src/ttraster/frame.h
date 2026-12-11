@@ -98,6 +98,7 @@ struct Frame {
     // colour back, as on a GPU; frames without shaders keep unquantized float colour while drawing.
     std::vector<ShaderProgram> shaders;
     std::vector<float> attrs;
+    std::vector<Texture2D> textures;   // 2D RGBA8 textures referenced by kOpTex (up to kMaxTextures)
 
     // The render target is the viewport padded up to whole tiles. Pixels in the padding are
     // rasterized like any other and are cropped away on read-back.

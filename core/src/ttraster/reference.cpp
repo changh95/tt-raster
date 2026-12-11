@@ -103,7 +103,9 @@ Framebuffer render_reference(
                             // Window coordinates of the pixel centre: the tile centre is 16 pixels from its corner.
                             const float fc[4] = {std::fmaf(ddx, 0.0625f, static_cast<float>(tx * kTileSize + kTileSize / 2)),
                                                  std::fmaf(ddy, 0.0625f, static_cast<float>(ty * kTileSize + kTileSize / 2)), z, wv};
-                            const ShaderResult r = run_shader(*shader, sh_in.data(), fc, sh_regs.data());
+                            const ShaderResult r = run_shader(
+                                *shader, sh_in.data(), fc, sh_regs.data(), nullptr,
+                                frame.textures.empty() ? nullptr : frame.textures.data(), frame.textures.size());
                             if (r.killed) {
                                 continue;
                             }

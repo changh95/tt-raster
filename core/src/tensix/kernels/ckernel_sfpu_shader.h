@@ -29,7 +29,7 @@ constexpr uint32_t kRegBase = kSlotG * kVectors;                     // first sc
 // Device-internal registers above the program's: the "active" flag of the lanes (>= 0: the pixel is inside the triangle,
 // passed the depth test and has not been killed; -1 otherwise) and two blend coefficients kept in Dest.
 constexpr uint32_t kKillReg = ttr::shader::kMaxRegs;
-constexpr uint32_t kTmpA = kKillReg + 1, kTmpB = kKillReg + 2;
+constexpr uint32_t kTmpA = kKillReg + 1, kTmpB = kKillReg + 2, kTmpC = kKillReg + 3;
 
 // ---- Scalar state of one triangle, loaded from its record and program once ---------------------------------------
 struct ShTri {
@@ -46,6 +46,8 @@ struct ShTri {
     uint32_t n_instr, n_in, out_reg, uses_kill;
     uint32_t prog;                                  // index of the program in the frame (selects compiled code), ~0 for fixed function
     int32_t fc_reg;
+    uint32_t vec_idx;                               // current SFPU vector index (0..31)
+    uint32_t tex_mbx;                               // L1 byte address of cb_tex_mbx (0 when RASTER_TEXTURES is off)
 };
 
 inline void load_shader_tri(ShTri& s, const volatile float* rec, const volatile uint32_t* table, float cx, float cy) {
@@ -70,6 +72,8 @@ inline void load_shader_tri(ShTri& s, const volatile float* rec, const volatile 
     s.kb_sa = kBlendCoef[mode][3];
     s.kb_s = kBlendCoef[mode][4];
     s.rec = rec;
+    s.vec_idx = 0;
+    s.tex_mbx = 0;
     s.wc = rec[kWPlane]; s.wx = rec[kWPlane + 1]; s.wy = rec[kWPlane + 2];
     if (flags & kFlagShader) {
         const volatile uint32_t* dir = table + kTabDirectory + kTabEntryWords * u[kProgramId];
@@ -318,6 +322,203 @@ __attribute__((always_inline)) inline sfpi::vFloat sh_sat(sfpi::vFloat v) {
     return v;
 }
 
+__attribute__((always_inline)) inline sfpi::vFloat sh_unpack_byte(sfpi::vUInt packed, uint32_t ch) {
+    sfpi::vUInt b = (packed >> (8 * ch)) & 0xFFu;
+    return sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vInt>(b), sfpi::RoundMode::Nearest) * (1.0f / 255.0f);
+}
+
+#ifdef RASTER_TEXTURES
+// Direct Blackhole Dest MMIO read/write for one 32-lane SFPU vector at combined slot index `idx = slot_off + vec_idx`.
+// Requires TRISC1 (MathThreadId) configured with no_swizzle=1 (configure_dest_access<MathThreadId>(UInt32, false)).
+// Texels are pre-swizzled via tex_to_dest_raw() on upload; coords are unswizzled on NCRISC via tex_from_dest_raw().
+__attribute__((always_inline)) inline void sh_dest_read_vec32(uint32_t idx, uint32_t* __restrict__ out32) {
+    const volatile uint32_t* dest = reinterpret_cast<const volatile uint32_t*>(0xFFBD8000u);
+    const uint32_t base = ((idx & ~1u) << 5) | (idx & 1u);
+    for (uint32_t r = 0; r < 4u; r++) {
+        const volatile uint32_t* row = dest + base + (r << 4);
+        uint32_t* __restrict__ dst = out32 + (r << 3);
+        dst[0] = row[0];  dst[1] = row[2];  dst[2] = row[4];  dst[3] = row[6];
+        dst[4] = row[8];  dst[5] = row[10]; dst[6] = row[12]; dst[7] = row[14];
+    }
+}
+
+__attribute__((always_inline)) inline void sh_dest_write_vec32(uint32_t idx, const uint32_t* __restrict__ in32) {
+    volatile uint32_t* dest = reinterpret_cast<volatile uint32_t*>(0xFFBD8000u);
+    const uint32_t base = ((idx & ~1u) << 5) | (idx & 1u);
+    for (uint32_t r = 0; r < 4u; r++) {
+        volatile uint32_t* row = dest + base + (r << 4);
+        const uint32_t* __restrict__ src = in32 + (r << 3);
+        row[0]  = src[0]; row[2]  = src[1]; row[4]  = src[2]; row[6]  = src[3];
+        row[8]  = src[4]; row[10] = src[5]; row[12] = src[6]; row[14] = src[7];
+    }
+}
+
+// Scatter 32 contiguous 16-byte {c00, c10, c01, c11} bilinear quads into 4 consecutive Dest rows (idx..idx+3).
+// Temporarily enables TRISC1's 64B L0 data cache so each 16B quad is 1 L1 fill + 3x 2-cycle L0 hits.
+__attribute__((always_inline)) inline void sh_trisc_l0_on() {
+    asm volatile("li t1, 0x8\ncsrrc zero, 0x7c0, t1\nfence\n" ::: "t1", "memory");
+}
+__attribute__((always_inline)) inline void sh_trisc_l0_off() {
+    asm volatile("fence\nli t1, 0x8\ncsrrs zero, 0x7c0, t1\n" ::: "t1", "memory");
+}
+
+__attribute__((always_inline)) inline void sh_dest_write_quad32(uint32_t idx, const uint32_t* __restrict__ quads) {
+    sh_trisc_l0_on();
+    volatile uint32_t* dest = reinterpret_cast<volatile uint32_t*>(0xFFBD8000u);
+    const uint32_t b0 = (((idx + 0u) & ~1u) << 5) | ((idx + 0u) & 1u);
+    const uint32_t b1 = (((idx + 1u) & ~1u) << 5) | ((idx + 1u) & 1u);
+    const uint32_t b2 = (((idx + 2u) & ~1u) << 5) | ((idx + 2u) & 1u);
+    const uint32_t b3 = (((idx + 3u) & ~1u) << 5) | ((idx + 3u) & 1u);
+    const uint32_t* __restrict__ q = quads;
+    for (uint32_t r = 0; r < 4u; r++) {
+        const uint32_t ro = r << 4;
+        volatile uint32_t* r0 = dest + b0 + ro;
+        volatile uint32_t* r1 = dest + b1 + ro;
+        volatile uint32_t* r2 = dest + b2 + ro;
+        volatile uint32_t* r3 = dest + b3 + ro;
+#pragma GCC unroll 8
+        for (uint32_t c = 0; c < 16u; c += 2u) {
+            const uint32_t v0 = q[0], v1 = q[1], v2 = q[2], v3 = q[3];
+            q += 4;
+            r0[c] = v0; r1[c] = v1; r2[c] = v2; r3[c] = v3;
+        }
+    }
+    sh_trisc_l0_off();
+}
+
+__attribute__((always_inline)) inline sfpi::vFloat sh_tex_wrap_norm(sfpi::vFloat u, uint32_t wrap) {
+    if (wrap == ttr::shader::kWrapRepeat) {
+        return sh_frc_any(u);
+    }
+    if (wrap == ttr::shader::kWrapMirror) {
+        sfpi::vFloat t = sh_frc_any(u * 0.5f) * 2.0f;
+        v_if (t >= 1.0f) { t = 2.0f - t; }
+        v_endif;
+        return sh_sat(t);
+    }
+    return sh_sat(u);
+}
+
+__attribute__((always_inline)) inline sfpi::vFloat sh_bilin_ch(uint32_t d, uint32_t ch) {
+    sfpi::vFloat p00 = sh_unpack_byte(sfpi::vUInt(sfpi::dst_reg[d + 0]), ch);
+    sfpi::vFloat p10 = sh_unpack_byte(sfpi::vUInt(sfpi::dst_reg[d + 1]), ch);
+    sfpi::vFloat fx = sfpi::dst_reg[kRegBase + kTmpA];
+    sfpi::vFloat top = (p10 - p00) * fx + p00;
+    sfpi::vFloat p01 = sh_unpack_byte(sfpi::vUInt(sfpi::dst_reg[d + 2]), ch);
+    sfpi::vFloat p11 = sh_unpack_byte(sfpi::vUInt(sfpi::dst_reg[d + 3]), ch);
+    sfpi::vFloat bot = (p11 - p01) * fx + p01;
+    sfpi::vFloat fy = sfpi::dst_reg[kRegBase + kTmpB];
+    return (bot - top) * fy + top;
+}
+
+// Software Texture Unit (Workstream 2): SFPU wraps UV + computes 16-bit texel coords & exact FP32
+// bilinear weights, hands 32 packed coords to NCRISC via L1 mailbox (512 KiB/core L0-cached Morton
+// texture cache), receives 1 or 4 RGBA8 taps via Dest MMIO, and unpacks / exact FP32 filters on SFPU.
+__attribute__((always_inline)) inline void sh_tex2d(
+    const ShTri& s, uint32_t dst_reg_idx, sfpi::vFloat u, sfpi::vFloat v, uint32_t sampler, bool sat) {
+    using namespace ttr::layout;
+    using namespace ttr::shader;
+    const uint32_t d = kRegBase + dst_reg_idx;
+    if (s.tex_mbx == 0u || sampler >= kTexMaxSamplers) {
+        sfpi::dst_reg[d + 0] = 0.0f;
+        sfpi::dst_reg[d + 1] = 0.0f;
+        sfpi::dst_reg[d + 2] = 0.0f;
+        sfpi::dst_reg[d + 3] = 1.0f;
+        return;
+    }
+    volatile uint32_t* mbx = reinterpret_cast<volatile uint32_t*>(s.tex_mbx);
+    const volatile uint32_t* td = mbx + kTexMbxDescs + sampler * kTexDescWords;
+    const uint32_t W = td[kTdWidth];
+    const uint32_t H = td[kTdHeight];
+    if (W == 0u || H == 0u) {
+        sfpi::dst_reg[d + 0] = 0.0f;
+        sfpi::dst_reg[d + 1] = 0.0f;
+        sfpi::dst_reg[d + 2] = 0.0f;
+        sfpi::dst_reg[d + 3] = 1.0f;
+        return;
+    }
+    const uint32_t ws = td[kTdWrapS];
+    const uint32_t wt = td[kTdWrapT];
+    const uint32_t filt = td[kTdFilter];
+    const float fw = static_cast<float>(W);
+    const float fh = static_cast<float>(H);
+
+    sfpi::vFloat uw = sh_tex_wrap_norm(u, ws);
+    sfpi::vFloat vw = sh_tex_wrap_norm(v, wt);
+    if (filt == kFilterNearest) {
+        sfpi::vFloat ux_f = sh_floor_any(uw * fw);
+        sfpi::vFloat vy_f = sh_floor_any(vw * fh);
+        v_if (ux_f < 0.0f) { ux_f = 0.0f; } v_endif;
+        v_if (vy_f < 0.0f) { vy_f = 0.0f; } v_endif;
+        sfpi::vUInt ux = sfpi::vUInt(sfpi::convert<sfpi::vUInt16>(ux_f, sfpi::RoundMode::Nearest));
+        sfpi::vUInt vy = sfpi::vUInt(sfpi::convert<sfpi::vUInt16>(vy_f, sfpi::RoundMode::Nearest));
+        sfpi::dst_reg[d] = (vy << 16) | ux;
+    } else {
+        sfpi::vFloat fu = uw * fw - 0.5f;
+        sfpi::vFloat x0f = sh_floor_any(fu);
+        sfpi::dst_reg[kRegBase + kTmpA] = fu - x0f;
+        sfpi::vFloat fv = vw * fh - 0.5f;
+        sfpi::vFloat y0f = sh_floor_any(fv);
+        sfpi::dst_reg[kRegBase + kTmpB] = fv - y0f;
+        sfpi::vFloat ix_f = x0f + 1.0f;
+        sfpi::vFloat iy_f = y0f + 1.0f;
+        v_if (ix_f < 0.0f) { ix_f = 0.0f; } v_endif;
+        v_if (iy_f < 0.0f) { iy_f = 0.0f; } v_endif;
+        sfpi::vUInt ux = sfpi::vUInt(sfpi::convert<sfpi::vUInt16>(ix_f, sfpi::RoundMode::Nearest));
+        sfpi::vUInt vy = sfpi::vUInt(sfpi::convert<sfpi::vUInt16>(iy_f, sfpi::RoundMode::Nearest));
+        sfpi::dst_reg[d] = (vy << 16) | ux;
+    }
+
+    ckernel::tensix_sync();
+    while (mbx[kTexMbxCmd] != 0u) {}
+    mbx[kTexMbxSampler] = sampler;
+    mbx[kTexMbxFilter] = filt;
+    sh_dest_read_vec32(d + s.vec_idx, reinterpret_cast<uint32_t*>(s.tex_mbx + kTexMbxCoords * 4u));
+    asm volatile("fence" ::: "memory");
+    mbx[kTexMbxCmd] = 1u;
+    while (mbx[kTexMbxCmd] != 0u) {}
+    asm volatile("fence" ::: "memory");
+
+    const uint32_t* taps_ptr = reinterpret_cast<const uint32_t*>(s.tex_mbx + kTexMbxTaps * 4u);
+    if (filt == kFilterNearest) {
+        sh_dest_write_vec32(d + s.vec_idx, taps_ptr);
+        ckernel::tensix_sync();
+        sfpi::vUInt p = sfpi::dst_reg[d];
+        sfpi::dst_reg[d + 3] = sh_unpack_byte(p, 3);
+        sfpi::dst_reg[d + 2] = sh_unpack_byte(p, 2);
+        sfpi::dst_reg[d + 1] = sh_unpack_byte(p, 1);
+        sfpi::dst_reg[d + 0] = sh_unpack_byte(p, 0);
+    } else {
+        sh_dest_write_quad32(d + s.vec_idx, taps_ptr);
+        ckernel::tensix_sync();
+        sfpi::dst_reg[kRegBase + kTmpC] = sh_bilin_ch(d, 0);
+        sfpi::vFloat g = sh_bilin_ch(d, 1);
+        sfpi::vFloat b = sh_bilin_ch(d, 2);
+        sfpi::vFloat a = sh_bilin_ch(d, 3);
+        sfpi::vFloat r = sfpi::dst_reg[kRegBase + kTmpC];
+        if (sat) {
+            r = sh_sat(r);
+            g = sh_sat(g);
+            b = sh_sat(b);
+            a = sh_sat(a);
+        }
+        sfpi::dst_reg[d + 0] = r;
+        sfpi::dst_reg[d + 1] = g;
+        sfpi::dst_reg[d + 2] = b;
+        sfpi::dst_reg[d + 3] = a;
+    }
+}
+#else
+__attribute__((always_inline)) inline void sh_tex2d(
+    const ShTri&, uint32_t dst_reg_idx, sfpi::vFloat, sfpi::vFloat, uint32_t, bool) {
+    const uint32_t d = kRegBase + dst_reg_idx;
+    sfpi::dst_reg[d + 0] = 0.0f;
+    sfpi::dst_reg[d + 1] = 0.0f;
+    sfpi::dst_reg[d + 2] = 0.0f;
+    sfpi::dst_reg[d + 3] = 1.0f;
+}
+#endif
+
 // Operand: register or constant, with the absolute value and negate modifiers.
 __attribute__((always_inline)) inline sfpi::vFloat sh_src(uint32_t w, const volatile float* consts) {
     using namespace ttr::shader;
@@ -390,6 +591,11 @@ __attribute__((always_inline)) inline void sh_run(const ShTri& s) {
                 sfpi::vFloat x = a + 0.0f;
                 v_if (x < 0.0f) { sfpi::dst_reg[kRegBase + kKillReg] = -1.0f; }
                 v_endif;
+                continue;
+            }
+            case kOpTex: {
+                SH_A SH_B
+                sh_tex2d(s, instr_dst(w0), a, b, in[3], (instr_flags(w0) & kFlagSat) != 0u);
                 continue;
             }
             default: break;
@@ -708,9 +914,11 @@ inline void raster_vis_shader(const volatile float* rec, float vis_tag) {
 // When vis_mask != 0: Visibility Buffer Pass 2 — shade only vectors in vis_mask where kSlotId == vis_tag
 // (depth was already resolved in Pass 1). Keeps a single sh_shade() call site so compiled shader code is not duplicated.
 inline void raster_triangle_shader(
-    const volatile float* rec, const volatile uint32_t* table, float cx, float cy, uint32_t vis_mask = 0u, float vis_tag = 0.0f) {
+    const volatile float* rec, const volatile uint32_t* table, float cx, float cy, uint32_t vis_mask = 0u, float vis_tag = 0.0f,
+    uint32_t tex_mbx = 0u) {
     ShTri s;
     load_shader_tri(s, rec, table, cx, cy);
+    s.tex_mbx = tex_mbx;
     if (vis_mask != 0u) {
         s.depth_write = 0u;  // depth already written in Visibility Pass 1
     }
@@ -729,6 +937,7 @@ inline void raster_triangle_shader(
             const bool active0 = vis_mask != 0u ? (vm0 != 0u) : (cls0 != 0u);
             const bool active1 = vis_mask != 0u ? (vm1 != 0u) : (cls1 != 0u);
             if (use_pair && active0 && active1) {
+                s.vec_idx = half * 16u + p * 2u;
                 if (vis_mask != 0u) {
                     sfpi::dst_reg[kRegBase + kPairKill0] = -1.0f;
                     sfpi::vFloat c0 = sfpi::dst_reg[kSlotId * kVectors + 0];
@@ -753,6 +962,7 @@ inline void raster_triangle_shader(
             const bool act_arr[2] = {active0, active1};
             for (uint32_t lane = 0; lane < 2; lane++) {
                 if (act_arr[lane]) {
+                    s.vec_idx = half * 16u + p * 2u + lane;
                     if (vis_mask != 0u) {
                         sfpi::dst_reg[kRegBase + kKillReg] = -1.0f;
                         sfpi::vFloat cur = sfpi::dst_reg[kSlotId * kVectors];

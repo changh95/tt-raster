@@ -67,6 +67,7 @@ uint32_t temporaries(uint32_t op) {
         case kOpRcp: case kOpRsq: case kOpSin: case kOpCos: return 4;
         case kOpSqrt: case kOpEx2: return 5;
         case kOpLg2: return 6;
+        case kOpTex: return 7;   // flushes all live LREGs to Dest across sh_tex2d
         default: return 0;
     }
 }
@@ -147,7 +148,13 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level) 
             if (reaching[n][k] >= 0) last_use[static_cast<size_t>(reaching[n][k])] = static_cast<int32_t>(n);
             if (reaching[n][k] >= 0 && (op == kOpAdd || (op == kOpMad && k == 2))) fusible[static_cast<size_t>(reaching[n][k])] = true;
         }
-        if (op_writes(op) && instr_dst(in[0]) < def_of.size()) def_of[instr_dst(in[0])] = static_cast<int32_t>(n);
+        if (op == kOpTex) {
+            for (uint32_t c = 0; c < 4 && instr_dst(in[0]) + c < def_of.size(); c++) {
+                def_of[instr_dst(in[0]) + c] = -1;
+            }
+        } else if (op_writes(op) && instr_dst(in[0]) < def_of.size()) {
+            def_of[instr_dst(in[0])] = static_cast<int32_t>(n);
+        }
     }
     for (uint32_t c = 0; c < 4; c++) {
         if (p.out_reg + c < def_of.size() && def_of[p.out_reg + c] >= 0) live_out[static_cast<size_t>(def_of[p.out_reg + c])] = true;
@@ -165,7 +172,7 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level) 
         std::vector<size_t> order;
         for (size_t n = 0; n < n_instr; n++) {
             const uint32_t op = instr_op(p.code[n].w[0]);
-            if (op_writes(op) && last_use[n] > static_cast<int32_t>(n) && !(op == kOpMul && fusible[n])) order.push_back(n);
+            if (op != kOpTex && op_writes(op) && last_use[n] > static_cast<int32_t>(n) && !(op == kOpMul && fusible[n])) order.push_back(n);
         }
         std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return last_use[x] - static_cast<int32_t>(x) < last_use[y] - static_cast<int32_t>(y); });
         for (size_t d : order) {
@@ -206,6 +213,20 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level) 
         const uint32_t op = instr_op(in[0]);
         const uint32_t sources = op_sources(op);
         w.line("    // %zu", n);
+        if (op == kOpTex) {
+            w.line("    {");
+            const char* names[2] = {"a", "b"};
+            for (uint32_t k = 0; k < 2; k++) {
+                const int32_t from = reaching[n][k];
+                const uint32_t ci = in[1 + k] & kSrcIndexMask;
+                const std::string cloc = (in[1 + k] & kSrcConst) && ci < n_consts && const_local[ci] ? "kc" + std::to_string(ci) : std::string();
+                operand(w, names[k], in[1 + k], from >= 0 && local[static_cast<size_t>(from)] ? "d" + std::to_string(from) : std::string(), cloc);
+            }
+            w.line("        sh_tex2d(s, %uu, a, b, %uu, %s);", instr_dst(in[0]), in[3],
+                   (instr_flags(in[0]) & kFlagSat) ? "true" : "false");
+            w.line("    }");
+            continue;
+        }
         const std::string dname = "d" + std::to_string(n);
         if (op_writes(op)) {
             if (needs_zero_init(op)) w.line("    sfpi::vFloat %s = 0.0f;", dname.c_str());
@@ -412,6 +433,7 @@ uint32_t estimate_compiled_bytes(const ShaderProgram& p) {
             case kOpEx2: b = 400; break;
             case kOpLg2: b = 450; break;
             case kOpSin: case kOpCos: b = 500; break;
+            case kOpTex: b = 900; break;
             default: break;
         }
         if (instr_flags(in.w[0]) & kFlagSat) b += 60;
@@ -440,7 +462,7 @@ std::string generate_shader_header(const std::vector<ShaderProgram>& programs, c
         for (uint32_t i : chosen) {
             if (chosen_x2.size() >= 4) break;
             const ShaderProgram& p = programs[i];
-            if (p.num_regs > 30 || p.uses_kill()) continue;
+            if (p.num_regs > 30 || p.uses_kill() || p.uses_textures()) continue;
             const uint32_t est_x2 = estimate_compiled_bytes(p) * 2u;
             if (bytes + est_x2 > x2_cap) continue;
             bytes += est_x2;

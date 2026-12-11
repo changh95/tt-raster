@@ -39,6 +39,9 @@ struct ttr_prog {
    int position_input;      /* the fragment shader input with the POSITION semantic, or -1 */
    float height_offset;     /* gl_FragCoord with a lower-left origin uses the framebuffer height: slot value = height - offset */
    bool uses_kill;
+   uint32_t n_samplers;     /* distinct 2D sampler slots used by TTR_OP_TEX (0..TTR_MAX_TEXTURES) */
+   uint8_t sview_unit[16];  /* Gallium sampler view index per program sampler slot */
+   uint8_t sampler_unit[16];/* Gallium sampler state index per program sampler slot */
 };
 
 /* Translate a fragment shader. Returns NULL and sets *why to a static string if the shader is out of reach. */

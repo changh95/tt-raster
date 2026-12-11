@@ -3,11 +3,45 @@
 // Writes the output planes of every tile block to DRAM: block k of this core, plane p goes to
 // page (first_block + k) * (number of planes) + rank of the plane among those in RASTER_PLANE_MASK. The
 // planes come from CBs c_16 (colour), c_17 (depth), c_18 (id), c_19 (G), c_20 (B).
-// Runtime args: DRAM buffer address, first block, number of blocks.
+// Runtime args: DRAM buffer address, first block, number of blocks [, texture DRAM buffer address].
+//
+// When RASTER_TEXTURES is defined, NCRISC also acts as the core's L0-cached Software Texture Unit
+// (Spike F2 engine: 512 KiB/core L1 cache in c_4 = 60 MiB chip-wide, 2-cycle private local-RAM tags
+// and 2x2 Morton LUTs, serving 32-lane nearest/bilinear gather requests from TRISC1 via c_5 mailbox
+// while the tile is being shaded).
 
 #include <cstdint>
 
 #include "raster_layout.h"
+#ifdef RASTER_TEXTURES
+#include "risc_common.h"
+#endif
+
+#ifdef RASTER_TEXTURES
+namespace {
+
+struct TexDescLocal {
+    uint32_t base_page;
+    int32_t width;
+    int32_t height;
+    uint32_t tiles_x;
+    uint32_t wrap_s;
+    uint32_t wrap_t;
+    uint32_t filter;
+};
+
+static inline __attribute__((always_inline)) int32_t wrap_idx(int32_t i, int32_t n, uint32_t wrap) {
+    if (n <= 1) return 0;
+    if (wrap == 0u) {  // Repeat
+        if (i < 0) return n - 1;
+        if (i >= n) return i - n;
+        return i;
+    }
+    return i < 0 ? 0 : (i >= n ? n - 1 : i);
+}
+
+}  // namespace
+#endif
 
 void kernel_main() {
     const uint32_t addr = get_arg_val<uint32_t>(0);
@@ -23,6 +57,177 @@ void kernel_main() {
     constexpr auto args = TensorAccessorArgs<0>();
     const auto dst = TensorAccessor(args, addr);
 
+#ifdef RASTER_TEXTURES
+    using namespace ttr::layout;
+    const uint32_t tex_addr = get_arg_val<uint32_t>(3);
+    constexpr auto tex_args = TensorAccessorArgs<args.next_compile_time_args_offset()>();
+    const auto tex = TensorAccessor(tex_args, tex_addr);
+
+    constexpr uint32_t cb_tex_cache = tt::CBIndex::c_4;
+    constexpr uint32_t cb_tex_mbx = tt::CBIndex::c_5;
+    const uint32_t cache_base = get_write_ptr(cb_tex_cache);
+    cb_reserve_back(cb_tex_mbx, 1);
+    const uint32_t mbx_addr = get_write_ptr(cb_tex_mbx);
+    volatile uint32_t* mbx = reinterpret_cast<volatile uint32_t*>(mbx_addr);
+
+    // Read page 0 of tex_buf_ (TexDesc[16]) into L1 cache slot 0 temporarily, copy into both
+    // mbx[kTexMbxDescs..] (for TRISC1) and private 2-cycle local-RAM `descs[]` (for NCRISC).
+    noc_async_read_page(0, tex, cache_base);
+    noc_async_read_barrier();
+    const volatile uint32_t* src_td = reinterpret_cast<const volatile uint32_t*>(cache_base);
+    TexDescLocal descs[kTexMaxSamplers];
+    for (uint32_t s = 0; s < kTexMaxSamplers; s++) {
+        const uint32_t o = s * kTexDescWords;
+        for (uint32_t w = 0; w < kTexDescWords; w++) {
+            mbx[kTexMbxDescs + o + w] = src_td[o + w];
+        }
+        descs[s].base_page = src_td[o + kTdBasePage];
+        descs[s].width = static_cast<int32_t>(src_td[o + kTdWidth]);
+        descs[s].height = static_cast<int32_t>(src_td[o + kTdHeight]);
+        descs[s].tiles_x = src_td[o + kTdTilesX];
+        descs[s].wrap_s = src_td[o + kTdWrapS];
+        descs[s].wrap_t = src_td[o + kTdWrapT];
+        descs[s].filter = src_td[o + kTdFilter];
+    }
+    mbx[kTexMbxCmd] = 0u;
+    asm volatile("fence" ::: "memory");
+    cb_push_back(cb_tex_mbx, 1);
+
+    // Direct-mapped 128 x 4 KiB (512 KiB) cache tag directory + Morton LUTs in 2-cycle local RAM (stack).
+    constexpr uint32_t kSlotMask = kTexCacheSlots - 1u;
+    uint32_t tags[kTexCacheSlots];
+    for (uint32_t i = 0; i < kTexCacheSlots; i++) tags[i] = 0xFFFFFFFFu;
+    uint16_t rx32[32], ry32[32];
+    for (uint32_t i = 0; i < 32u; i++) {
+        rx32[i] = static_cast<uint16_t>(((i & 30u) << 1) | (i & 1u));
+        ry32[i] = static_cast<uint16_t>(((i & 30u) << 5) | ((i & 1u) << 1));
+    }
+
+    auto fetch_page = [&](uint32_t page_id) -> const uint32_t* {
+        const uint32_t slot = (page_id ^ (page_id >> 7)) & kSlotMask;
+        const uint32_t slot_addr = cache_base + (slot << 12);
+        if (__builtin_expect(tags[slot] != page_id, 0)) {
+            noc_async_read_page(page_id, tex, slot_addr);
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+            tags[slot] = page_id;
+        }
+        return reinterpret_cast<const uint32_t*>(slot_addr);
+    };
+
+    // Enable Blackhole Baby RISC-V L0 data cache for 2-cycle L1 texture cache hits.
+    set_l1_data_cache<true>();
+
+    for (uint32_t k = 0; k < n_blocks; k++) {
+        for (;;) {
+            invalidate_l1_cache();
+            const uint32_t cmd = mbx[kTexMbxCmd];
+            if (cmd == 2u) {
+                break;
+            }
+            if (cmd == 1u) {
+                const uint32_t samp = mbx[kTexMbxSampler];
+                const uint32_t filt = mbx[kTexMbxFilter];
+                const TexDescLocal& td = descs[samp & (kTexMaxSamplers - 1u)];
+                const int32_t W = td.width;
+                const int32_t H = td.height;
+                const uint32_t tx_stride = td.tiles_x;
+                const uint32_t base_pg = td.base_page;
+                const uint32_t ws = td.wrap_s;
+                const uint32_t wt = td.wrap_t;
+                const uint32_t* __restrict__ coords = reinterpret_cast<const uint32_t*>(mbx_addr + kTexMbxCoords * 4u);
+                uint32_t* __restrict__ taps = reinterpret_cast<uint32_t*>(mbx_addr + kTexMbxTaps * 4u);
+
+                uint32_t cur_pg = 0xFFFFFFFFu;
+                const uint32_t* __restrict__ cur_ptr = nullptr;
+
+                if (filt == 0u) {
+                    // Nearest: 32 pixels -> 32 pre-swizzled RGBA8 words in taps[0..31].
+                    for (uint32_t i = 0; i < 32u; i++) {
+                        const uint32_t c = tex_from_dest_raw(coords[i]);
+                        const uint32_t x = static_cast<uint32_t>(wrap_idx(static_cast<int32_t>(c & 0xFFFFu), W, ws));
+                        const uint32_t y = static_cast<uint32_t>(wrap_idx(static_cast<int32_t>(c >> 16), H, wt));
+                        const uint32_t pg = base_pg + (y >> 5) * tx_stride + (x >> 5);
+                        if (__builtin_expect(pg != cur_pg, 0)) {
+                            cur_ptr = fetch_page(pg);
+                            cur_pg = pg;
+                        }
+                        taps[i] = cur_ptr[ry32[y & 31u] | rx32[x & 31u]];
+                    }
+                } else {
+                    // Bilinear 16B coalesced gather: 32 pixels -> taps[4*i + 0..3] = {c00, c10, c01, c11}.
+                    uint32_t* __restrict__ o = taps;
+                    for (uint32_t i = 0; i < 32u; i++) {
+                        const uint32_t c = tex_from_dest_raw(coords[i]);
+                        const int32_t ix = static_cast<int32_t>(c & 0xFFFFu) - 1;
+                        const int32_t iy = static_cast<int32_t>(c >> 16) - 1;
+                        const uint32_t x0 = static_cast<uint32_t>(wrap_idx(ix, W, ws));
+                        const uint32_t x1 = static_cast<uint32_t>(wrap_idx(ix + 1, W, ws));
+                        const uint32_t y0 = static_cast<uint32_t>(wrap_idx(iy, H, wt));
+                        const uint32_t y1 = static_cast<uint32_t>(wrap_idx(iy + 1, H, wt));
+                        const uint32_t bx0 = x0 >> 5, by0 = y0 >> 5;
+                        const uint32_t pg00 = base_pg + by0 * tx_stride + bx0;
+                        if (__builtin_expect(pg00 != cur_pg, 0)) {
+                            cur_ptr = fetch_page(pg00);
+                            cur_pg = pg00;
+                        }
+                        const uint32_t lx0 = x0 & 31u, ly0 = y0 & 31u;
+                        const uint32_t bx1 = x1 >> 5, by1 = y1 >> 5;
+                        if (__builtin_expect(bx1 == bx0 && by1 == by0, 1)) {
+                            // Fast path (~94% of pixels): all 4 taps in one 32x32 macro-tile via 2-cycle LUTs.
+                            const uint32_t rx0 = rx32[lx0], rx1 = rx32[x1 & 31u];
+                            const uint32_t ry0 = ry32[ly0], ry1 = ry32[y1 & 31u];
+                            const uint32_t c00 = cur_ptr[ry0 | rx0];
+                            const uint32_t c10 = cur_ptr[ry0 | rx1];
+                            const uint32_t c01 = cur_ptr[ry1 | rx0];
+                            const uint32_t c11 = cur_ptr[ry1 | rx1];
+                            o[0] = c00; o[1] = c10; o[2] = c01; o[3] = c11;
+                        } else {
+                            const uint32_t lx1 = x1 & 31u, ly1 = y1 & 31u;
+                            const uint32_t pg10 = base_pg + by0 * tx_stride + bx1;
+                            const uint32_t pg01 = base_pg + by1 * tx_stride + bx0;
+                            const uint32_t pg11 = base_pg + by1 * tx_stride + bx1;
+                            const uint32_t* p10 = (pg10 == pg00) ? cur_ptr : fetch_page(pg10);
+                            const uint32_t* p01 = (pg01 == pg00) ? cur_ptr : fetch_page(pg01);
+                            const uint32_t* p11 = (pg11 == pg00) ? cur_ptr : (pg11 == pg10) ? p10 : (pg11 == pg01) ? p01 : fetch_page(pg11);
+                            const uint32_t* p00 = (tags[(pg00 ^ (pg00 >> 7)) & kSlotMask] == pg00) ? cur_ptr : fetch_page(pg00);
+                            const uint32_t c00 = p00[ry32[ly0] | rx32[lx0]];
+                            const uint32_t c10 = p10[ry32[ly0] | rx32[lx1]];
+                            const uint32_t c01 = p01[ry32[ly1] | rx32[lx0]];
+                            const uint32_t c11 = p11[ry32[ly1] | rx32[lx1]];
+                            o[0] = c00; o[1] = c10; o[2] = c01; o[3] = c11;
+                            cur_pg = 0xFFFFFFFFu;
+                        }
+                        o += 4;
+                    }
+                }
+                asm volatile("fence" ::: "memory");
+                mbx[kTexMbxCmd] = 0u;
+            }
+        }
+
+        // Issue all output planes of tile k before one write barrier, overlapping multi-plane DRAM writes.
+        uint32_t rank = 0;
+        for (uint32_t p = 0; p < 5; p++) {
+            if (!(kMask & (1u << p))) {
+                continue;
+            }
+            cb_wait_front(cb_plane[p], 1);
+            noc_async_write_page((first_block + k) * kPlanes + rank, dst, get_read_ptr(cb_plane[p]));
+            rank++;
+        }
+        noc_async_write_barrier();
+        for (uint32_t p = 0; p < 5; p++) {
+            if (kMask & (1u << p)) {
+                cb_pop_front(cb_plane[p], 1);
+            }
+        }
+        asm volatile("fence" ::: "memory");
+        mbx[kTexMbxCmd] = 0u;
+    }
+
+    set_l1_data_cache<false>();
+#else
     // Issue all output planes of a tile before one write barrier, overlapping multi-plane DRAM writes.
     for (uint32_t k = 0; k < n_blocks; k++) {
         uint32_t rank = 0;
@@ -41,4 +246,5 @@ void kernel_main() {
             }
         }
     }
+#endif
 }

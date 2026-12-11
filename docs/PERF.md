@@ -507,3 +507,20 @@ Overturns the earlier Spike F texture kill-gate result by enabling the Baby RISC
 | **DRAM 2K bilinear `lerp8` (all cores, 120 MiB L1)** | 120 | 55.80 | 24.2 | **2.90** | 1,053 | **5.5–24×** |
 | **DRAM 2K bilinear gather 16 B (all cores, 120 MiB L1)** | 120 | 28.21 | 47.9 | **5.74** | 1,053 | **10.8–48×** (**1.91× vs 64T `llvmpipe`** `3.0 Gpix/s`) |
 
+### End-to-End Software Texture Unit (Workstream 2, 2026-12-12)
+
+Integrated the Spike F2 software texture engine end-to-end into `libttraster` (`kOpTex` / `TTR_OP_TEX`, `ttr_frame_texture` with zero-copy `TTR_TEX_BORROW` + parallel 32-thread content hash & GDDR6 VRAM caching), Blackhole Tensix kernels (`writer.cpp` NCRISC 512 KiB/core = 60 MiB chip-wide L1 software texture cache with L0 data cache + 32 × 32 / 2 × 2 Morton GDDR6 macro-tiles + 16 B coalesced gather; `ckernel_sfpu_shader.h` SFPU UV wrap/coord generation + lossless `no_swizzle=1` Dest MMIO bijection + TRISC1 L0-cached scatter + exact FP32 bilinear filtering; compatible with both interpreter, compiled shaders, and In-L1 Visibility Buffer TBDR), and Mesa 26.3.0 OpenGL + Vulkan (`sp_tensix_shader.c` TGSI `TEX`/`TXL`/`TXB`/`SAMPLE`, `lp_tensix.c` classic Gallium samplers + Vulkan `lavapipe` bindless `lp_image_descriptor`/`lp_sampler_descriptor` NIR lowering).
+
+**Correctness (`ttr_tex_bench` + `vk_tex_test`):**
+- `ttr_tex_bench` (14/14 PASS vs CPU reference, compiled & interpreted, non-PoT `173 × 99`, all wrap modes `Repeat`/`ClampToEdge`/`MirroredRepeat`, corner bit patterns `0x00000000`, `0x7FFFFFFF`, `0x80000000`, `0xFFFFFFFF`, dependent 2-texture read + VisBuf + alpha blend): **0 differing pixels** on Nearest, **max 1 LSB** on exact FP32 Bilinear.
+- Real Vulkan 1.4 `vk_tex_test` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER` + `sampler2D`, `640 × 480`, `256 × 256` RGBA8 texture) vs Mesa 26.3.0 `lavapipe`: **0/921,600 differing bytes** on 4-layer Nearest (`repeat`/`clamp`/`mirror`) and **max 1 LSB (`0` bytes > 1)** across all 6 Linear (`repeat`/`clamp`/`mirror`, 1 & 4 layers) cases.
+
+**1080p 2048 × 2048 (16 MiB GDDR6) Textured Throughput (Host A, 1 × p150a, 120 cores):**
+
+| Workload (16 MiB 2048 × 2048 RGBA8 texture) | RTX 5090 (Vulkan) | 32T Mesa 26.3.0 `lavapipe` | p150a direct (`ttr_tex_bench`, 1920 × 1088) | p150a Vulkan (`vk_tex_test`, 1920 × 1080) |
+| --- | --- | --- | --- | --- |
+| Nearest opaque: 1 / 4 / 8 / 16 layers | — | — | **4.07 / 4.20 / 4.78 / 5.84 ms** (dev 1.44–2.37 ms; **14.13 Gpix/s** eff at 16L) | — |
+| Nearest blended: 1 / 4 / 8 / 16 layers | — | — | **4.16 / 8.52 / 13.96 / 24.91 ms** (dev 1.42–21.52 ms; **1.55 Gpix/s** raw) | — |
+| Linear opaque: 1 / 4 / 8 / 16 / 32 layers | 0.33 / 0.50 / 0.37 / 0.44 / 0.57 ms | 2.28 / 4.41 / 5.69 / 10.24 / 19.31 ms | **5.08–6.19 ms** (1–16L; dev 2.40–3.31 ms; **10.09 Gpix/s** eff at 16L) | **10.84 / 11.49 / 10.88 / 12.11 / 13.42 ms** (**1.44× faster than 32T lavapipe at 32L**) |
+| Linear blended: 1 / 4 / 8 / 16 / 32 layers | 0.32 / 0.38 / 0.38 / 0.60 / 0.65 ms | 3.44 / 3.50 / 6.49 / 11.47 / 20.53 ms | **5.24 / 12.31 / 21.33 / 39.47 ms** (1–16L; dev 2.36–36.34 ms; **0.92 Gpix/s** raw) | **7.98 / 14.95 / 25.00 / 42.07 / 80.96 ms** |
+

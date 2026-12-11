@@ -17,6 +17,13 @@ bool ShaderProgram::uses_kill() const {
     return false;
 }
 
+bool ShaderProgram::uses_textures() const {
+    for (const ShaderInstr& i : code) {
+        if (instr_op(i.w[0]) == kOpTex) return true;
+    }
+    return false;
+}
+
 std::string validate_shader(const ShaderProgram& p) {
     if (p.code.empty() || p.code.size() > kMaxInstructions) return "program length out of range";
     if (p.consts.size() > kMaxConsts) return "too many constants";
@@ -39,6 +46,10 @@ std::string validate_shader(const ShaderProgram& p) {
         const uint32_t ns = op_sources(op);
         for (uint32_t s = 0; s < 3; s++) {
             const uint32_t w = in.w[1 + s];
+            if (op == kOpTex && s == 2) {
+                if (w >= kMaxTextures) return where + "sampler index out of range";
+                continue;
+            }
             if (s >= ns) {
                 if (w != 0) return where + "unused operand is not zero";
                 continue;
@@ -54,8 +65,9 @@ std::string validate_shader(const ShaderProgram& p) {
         }
         if (op_writes(op)) {
             const uint32_t d = instr_dst(in.w[0]);
-            if (d >= p.num_regs) return where + "destination out of range";
-            defined[d] = 1;
+            const uint32_t nw = op_write_count(op);
+            if (d + nw > p.num_regs) return where + "destination out of range";
+            for (uint32_t k = 0; k < nw; k++) defined[d + k] = 1;
         } else if (instr_dst(in.w[0]) != 0) {
             return where + "instruction without a destination has one";
         }
@@ -70,9 +82,78 @@ namespace {
 
 inline float apply_sat(float v) { return v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f; }   // NaN -> 0
 
+inline float wrap_coord_norm(float u, uint32_t wrap) {
+    if (wrap == kWrapRepeat) {
+        return u - std::floor(u);
+    }
+    if (wrap == kWrapMirror) {
+        float t = (u * 0.5f - std::floor(u * 0.5f)) * 2.0f;
+        if (t >= 1.0f) t = 2.0f - t;
+        return apply_sat(t);
+    }
+    return apply_sat(u);
+}
+
+inline int32_t wrap_texel_idx(int32_t i, int32_t n, uint32_t wrap) {
+    if (n <= 1) return 0;
+    if (wrap == kWrapRepeat) {
+        if (i < 0) return n - 1;
+        if (i >= n) return i - n;
+        return i;
+    }
+    return i < 0 ? 0 : (i >= n ? n - 1 : i);
+}
+
+inline void sample_tex2d(const Texture2D* textures, size_t n_textures, uint32_t sampler, float u, float v, float out[4]) {
+    if (textures == nullptr || sampler >= n_textures || textures[sampler].width == 0 || textures[sampler].height == 0 ||
+        textures[sampler].pixel_count() < static_cast<size_t>(textures[sampler].width) * textures[sampler].height) {
+        out[0] = out[1] = out[2] = 0.0f;
+        out[3] = 1.0f;
+        return;
+    }
+    const Texture2D& tex = textures[sampler];
+    const uint32_t* px_data = tex.data();
+    const int32_t w = static_cast<int32_t>(tex.width);
+    const int32_t h = static_cast<int32_t>(tex.height);
+    const float uw = wrap_coord_norm(u, tex.wrap_s);
+    const float vw = wrap_coord_norm(v, tex.wrap_t);
+    constexpr float kInv255 = 1.0f / 255.0f;
+    if (tex.filter == kFilterNearest) {
+        const int32_t ix = wrap_texel_idx(static_cast<int32_t>(std::floor(uw * static_cast<float>(w))), w, tex.wrap_s);
+        const int32_t iy = wrap_texel_idx(static_cast<int32_t>(std::floor(vw * static_cast<float>(h))), h, tex.wrap_t);
+        const uint32_t px = px_data[static_cast<size_t>(iy) * tex.width + static_cast<size_t>(ix)];
+        for (int ch = 0; ch < 4; ch++) out[ch] = static_cast<float>((px >> (8 * ch)) & 0xFFu) * kInv255;
+        return;
+    }
+    const float fu = uw * static_cast<float>(w) - 0.5f;
+    const float fv = vw * static_cast<float>(h) - 0.5f;
+    const float x0f = std::floor(fu);
+    const float y0f = std::floor(fv);
+    const float fx = fu - x0f;
+    const float fy = fv - y0f;
+    const int32_t x0 = wrap_texel_idx(static_cast<int32_t>(x0f), w, tex.wrap_s);
+    const int32_t x1 = wrap_texel_idx(static_cast<int32_t>(x0f) + 1, w, tex.wrap_s);
+    const int32_t y0 = wrap_texel_idx(static_cast<int32_t>(y0f), h, tex.wrap_t);
+    const int32_t y1 = wrap_texel_idx(static_cast<int32_t>(y0f) + 1, h, tex.wrap_t);
+    const uint32_t c00 = px_data[static_cast<size_t>(y0) * tex.width + static_cast<size_t>(x0)];
+    const uint32_t c10 = px_data[static_cast<size_t>(y0) * tex.width + static_cast<size_t>(x1)];
+    const uint32_t c01 = px_data[static_cast<size_t>(y1) * tex.width + static_cast<size_t>(x0)];
+    const uint32_t c11 = px_data[static_cast<size_t>(y1) * tex.width + static_cast<size_t>(x1)];
+    for (int ch = 0; ch < 4; ch++) {
+        const float p00 = static_cast<float>((c00 >> (8 * ch)) & 0xFFu) * kInv255;
+        const float p10 = static_cast<float>((c10 >> (8 * ch)) & 0xFFu) * kInv255;
+        const float p01 = static_cast<float>((c01 >> (8 * ch)) & 0xFFu) * kInv255;
+        const float p11 = static_cast<float>((c11 >> (8 * ch)) & 0xFFu) * kInv255;
+        const float top = std::fmaf(p10 - p00, fx, p00);
+        const float bot = std::fmaf(p11 - p01, fx, p01);
+        out[ch] = std::fmaf(bot - top, fy, top);
+    }
+}
+
 }  // namespace
 
-ShaderResult run_shader(const ShaderProgram& p, const float* inputs, const float* fragcoord, float* r, bool* hazard) {
+ShaderResult run_shader(const ShaderProgram& p, const float* inputs, const float* fragcoord, float* r, bool* hazard,
+                        const Texture2D* textures, size_t n_textures) {
     for (uint32_t k = 0; k < p.num_inputs; k++) r[k] = inputs[k];
     if (p.fragcoord_reg >= 0) {
         for (int k = 0; k < 4; k++) r[p.fragcoord_reg + k] = fragcoord[k];
@@ -90,6 +171,18 @@ ShaderResult run_shader(const ShaderProgram& p, const float* inputs, const float
             v[s] = x;
         }
         const float a = v[0], b = v[1], c = v[2];
+        if (op == kOpTex) {
+            float rgba[4];
+            sample_tex2d(textures, n_textures, in.w[3], a, b, rgba);
+            const uint32_t dst = instr_dst(in.w[0]);
+            const bool sat = (instr_flags(in.w[0]) & kFlagSat) != 0;
+            for (uint32_t ch = 0; ch < 4; ch++) {
+                float val = sat ? apply_sat(rgba[ch]) : rgba[ch];
+                if (hazard && (!std::isfinite(val) || (val != 0.0f && std::fabs(val) < FLT_MIN))) *hazard = true;
+                r[dst + ch] = val;
+            }
+            continue;
+        }
         float d = 0.0f;
         switch (op) {
             case kOpMov: d = a; break;
@@ -146,6 +239,16 @@ uint32_t ShaderBuilder::emit_to(uint32_t op, uint32_t dst, Src a, Src b, Src c, 
     in.w[3] = c.bits;
     p_.code.push_back(in);
     return dst;
+}
+
+uint32_t ShaderBuilder::tex2d(uint32_t dst4, Src u, Src v, uint32_t sampler, bool sat) {
+    ShaderInstr in;
+    in.w[0] = make_word0(kOpTex, sat ? kFlagSat : 0u, dst4);
+    in.w[1] = u.bits;
+    in.w[2] = v.bits;
+    in.w[3] = sampler;
+    p_.code.push_back(in);
+    return dst4;
 }
 
 void ShaderBuilder::kill(Src a) {

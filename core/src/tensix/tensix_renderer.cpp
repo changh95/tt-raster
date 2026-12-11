@@ -194,8 +194,12 @@ void TensixRenderer::release_device_resources() {
     program_cache_.clear();
     in_buf_.reset();
     out_buf_.reset();
+    tex_buf_.reset();
     in_pages_cap_ = 0;
     out_pages_cap_ = 0;
+    tex_pages_cap_ = 0;
+    tex_cache_sig_ = 0;
+    tex_cache_valid_ = false;
 }
 
 std::vector<CorePlan> plan_row_major(const std::vector<CoreCoord>& cores, uint32_t tiles_x, uint32_t tiles_y) {
@@ -343,16 +347,17 @@ struct RasterKernels {
 };
 
 // The three kernels of a frame (reader, writer, compute) with their compile-time arguments and defines; with compiled shaders the compute
-// kernel comes from the generated copy of the kernel directory. 
+// kernel comes from the generated copy of the kernel directory.
 RasterKernels create_raster_kernels(
-    Program& program, const CoreRangeSet& core_set, const TensorAccessorArgs& in_args, const TensorAccessorArgs& out_args, const Frame& frame,
-    uint32_t mask, bool shaded, const DeviceOptions& opt) {
+    Program& program, const CoreRangeSet& core_set, const TensorAccessorArgs& in_args, const TensorAccessorArgs& out_args,
+    const TensorAccessorArgs* tex_args, const Frame& frame, uint32_t mask, bool shaded, bool textured, const DeviceOptions& opt) {
     using namespace tt::tt_metal;
     // TT_RASTER_KERNEL_DIR overrides the kernel directory (A/B runs of older kernel versions).
     const std::string kdir = kernel_source_dir();
     std::vector<uint32_t> reader_args, writer_args;
     in_args.append_to(reader_args);
     out_args.append_to(writer_args);
+    if (textured && tex_args != nullptr) tex_args->append_to(writer_args);
     std::map<std::string, std::string> reader_defines;
     if (shaded) reader_defines["RASTER_SHADERS"] = "1";
     auto reader = CreateKernel(
@@ -364,6 +369,9 @@ RasterKernels create_raster_kernels(
     if (shaded) {
         defines["RASTER_SHADERS"] = "1";
         defines["RASTER_PACKED_COLOUR"] = "1";   // colour in one Dest slot frees three tiles for shader registers
+    }
+    if (textured) {
+        defines["RASTER_TEXTURES"] = "1";
     }
     defines["RASTER_PLANE_MASK"] = std::to_string(mask);
     if (opt.float_planes) {
@@ -678,6 +686,105 @@ DeviceFrame TensixRenderer::render_impl(
     cq.enqueue_write_shards(
         in_buf_, {distributed::ShardDataTransfer{shard0}.host_data(words.data()).region(BufferRegion(0, in_bytes))}, false);
 
+    // Software Texture Unit (Workstream 2): pack textures into 32x32 (4 KiB) 2x2-Morton macro-tiles
+    // in persistent GDDR6 `tex_buf_`, skipping swizzle + PCIe upload whenever textures are unchanged.
+    bool textured = false;
+    if (shaded) {
+        for (const ShaderProgram& sp : frame.shaders) {
+            if (sp.uses_textures()) {
+                textured = true;
+                break;
+            }
+        }
+    }
+    if (textured) {
+        uint64_t sig = 1469598103934665603ull;
+        auto mix = [&](uint64_t v) { sig = (sig ^ v) * 1099511628211ull; };
+        const size_t n_tex = std::min<size_t>(frame.textures.size(), kTexMaxSamplers);
+        mix(n_tex);
+        size_t total_tex_pages = 1;  // page 0: TexDesc[16]
+        for (size_t s = 0; s < n_tex; s++) {
+            const Texture2D& tx = frame.textures[s];
+            const size_t np = tx.pixel_count();
+            const uint32_t* px_data = tx.data();
+            mix(tx.width); mix(tx.height); mix(tx.wrap_s); mix(tx.wrap_t); mix(tx.filter);
+            if (tx.cache_key != 0) {
+                mix(tx.cache_key);
+            } else {
+                mix(np);
+                const size_t n64 = np / 2;
+                const uint64_t* p64 = reinterpret_cast<const uint64_t*>(px_data);
+                if (n64 >= 32768) {
+                    constexpr size_t kChunks = 32;
+                    uint64_t partial[kChunks];
+                    parallel_for(kChunks, opt.host_threads, [&](size_t c) {
+                        const size_t lo = n64 * c / kChunks, hi = n64 * (c + 1) / kChunks;
+                        uint64_t h = 1469598103934665603ull ^ c;
+                        for (size_t i = lo; i < hi; i++) h = (h ^ p64[i]) * 1099511628211ull;
+                        partial[c] = h;
+                    });
+                    for (size_t c = 0; c < kChunks; c++) mix(partial[c]);
+                } else {
+                    for (size_t i = 0; i < n64; i++) mix(p64[i]);
+                }
+                if (np & 1u) mix(px_data[np - 1]);
+            }
+            if (tx.width > 0 && tx.height > 0 && np >= static_cast<size_t>(tx.width) * tx.height) {
+                const size_t tx_x = (tx.width + 31u) / 32u;
+                const size_t tx_y = (tx.height + 31u) / 32u;
+                total_tex_pages += tx_x * tx_y;
+            }
+        }
+        const bool need_alloc = !tex_buf_ || total_tex_pages > tex_pages_cap_;
+        if (need_alloc) {
+            tex_pages_cap_ = std::max<size_t>(total_tex_pages, std::max<size_t>(64, tex_pages_cap_ * 2));
+            tex_buf_ = distributed::MeshBuffer::create(
+                distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(tex_pages_cap_) * kPageBytes}, cfg, mesh_.get());
+            tex_cache_valid_ = false;
+        }
+        if (!tex_cache_valid_ || sig != tex_cache_sig_) {
+            tex_upload_.assign(total_tex_pages * kTileWords, 0u);
+            uint32_t cur_page = 1u;
+            for (size_t s = 0; s < n_tex; s++) {
+                const Texture2D& tx = frame.textures[s];
+                if (tx.width == 0 || tx.height == 0 || tx.pixel_count() < static_cast<size_t>(tx.width) * tx.height) continue;
+                const uint32_t* px_data = tx.data();
+                const uint32_t tx_x = (tx.width + 31u) / 32u;
+                const uint32_t tx_y = (tx.height + 31u) / 32u;
+                const size_t doff = s * kTexDescWords;
+                tex_upload_[doff + kTdBasePage] = cur_page;
+                tex_upload_[doff + kTdWidth] = tx.width;
+                tex_upload_[doff + kTdHeight] = tx.height;
+                tex_upload_[doff + kTdTilesX] = tx_x;
+                tex_upload_[doff + kTdWrapS] = tx.wrap_s;
+                tex_upload_[doff + kTdWrapT] = tx.wrap_t;
+                tex_upload_[doff + kTdFilter] = tx.filter;
+                tex_upload_[doff + kTdFlags] =
+                    (((tx.width & (tx.width - 1u)) == 0u) ? 1u : 0u) | (((tx.height & (tx.height - 1u)) == 0u) ? 2u : 0u);
+                const uint32_t base_pg = cur_page;
+                cur_page += tx_x * tx_y;
+                parallel_for(static_cast<size_t>(tx_y) * tx_x, opt.host_threads, [&](size_t ti) {
+                    const uint32_t ty = static_cast<uint32_t>(ti / tx_x), tx_i = static_cast<uint32_t>(ti % tx_x);
+                    uint32_t* dst_pg = &tex_upload_[static_cast<size_t>(base_pg + ti) * kTileWords];
+                    const uint32_t y0 = ty * 32u, x0 = tx_i * 32u;
+                    const uint32_t h_max = std::min(32u, tx.height - y0);
+                    const uint32_t w_max = std::min(32u, tx.width - x0);
+                    for (uint32_t ly = 0; ly < h_max; ly++) {
+                        const uint32_t* src_row = &px_data[static_cast<size_t>(y0 + ly) * tx.width + x0];
+                        for (uint32_t lx = 0; lx < w_max; lx++) {
+                            dst_pg[tex_swiz32(lx, ly)] = tex_to_dest_raw(src_row[lx]);
+                        }
+                    }
+                });
+            }
+            const uint64_t tex_bytes = static_cast<uint64_t>(total_tex_pages) * kPageBytes;
+            cq.enqueue_write_shards(
+                tex_buf_, {distributed::ShardDataTransfer{shard0}.host_data(tex_upload_.data()).region(BufferRegion(0, tex_bytes))}, false);
+            tex_cache_sig_ = sig;
+            tex_cache_valid_ = true;
+        }
+    }
+
     // Prepare compiled shader header (if enabled) before looking up the cached MeshWorkload.
     const std::string kdir = kernel_source_dir();
     std::string compute_dir = kdir;
@@ -700,7 +807,7 @@ DeviceFrame TensixRenderer::render_impl(
     pkey.reserve(128);
     pkey += std::to_string(mask) + "|" + (opt.float_planes ? "1" : "0") + "|" +
             (frame.depth_func == DepthFunc::LessEqual ? "1" : "0") + "|" + (opt.cover_count ? "1" : "0") + "|" +
-            (shaded ? "1" : "0") + "|" + (compiled ? "1" : "0") + "|" + compute_dir;
+            (shaded ? "1" : "0") + "|" + (textured ? "1" : "0") + "|" + (compiled ? "1" : "0") + "|" + compute_dir;
     for (const auto& [k, v] : opt.defines) {
         pkey += "|" + k + "=" + v;
     }
@@ -726,15 +833,21 @@ DeviceFrame TensixRenderer::render_impl(
             make_cb(tt::CBIndex::c_1, kMaxTablePages);
             make_cb(tt::CBIndex::c_2, kVisMaxPages);
             make_cb(tt::CBIndex::c_3, 2);
+            if (textured) {
+                make_cb(tt::CBIndex::c_4, kTexCacheSlots);
+                make_cb(tt::CBIndex::c_5, 1);
+            }
         }
         for (uint32_t bit = 0; bit < 5; bit++) {
             if (mask & (1u << bit)) {
                 make_cb(static_cast<tt::CBIndex>(static_cast<uint32_t>(tt::CBIndex::c_16) + bit), 2);
             }
         }
+        std::optional<TensorAccessorArgs> tex_accessor_args;
+        if (textured) tex_accessor_args.emplace(*tex_buf_->get_backing_buffer());
         const RasterKernels kernels = create_raster_kernels(
-            program, core_set, TensorAccessorArgs(*in_buf_->get_backing_buffer()), TensorAccessorArgs(*out_buf_->get_backing_buffer()), frame, mask,
-            shaded, opt);
+            program, core_set, TensorAccessorArgs(*in_buf_->get_backing_buffer()), TensorAccessorArgs(*out_buf_->get_backing_buffer()),
+            textured ? &*tex_accessor_args : nullptr, frame, mask, shaded, textured, opt);
         fresh_entry.reader = kernels.reader;
         fresh_entry.writer = kernels.writer;
         fresh_entry.compute = kernels.compute;
@@ -747,6 +860,7 @@ DeviceFrame TensixRenderer::render_impl(
     Program& prog = entry->workload->get_programs().begin()->second;
     const uint32_t in_addr = static_cast<uint32_t>(in_buf_->address());
     const uint32_t out_addr = static_cast<uint32_t>(out_buf_->address());
+    const uint32_t tex_addr = textured ? static_cast<uint32_t>(tex_buf_->address()) : 0u;
     const uint32_t clear_d_bits = float_bits(frame.clear_depth);
     const uint32_t clear_r_bits = float_bits(frame.clear_color[0]);
     const uint32_t clear_g_bits = float_bits(frame.clear_color[1]);
@@ -768,13 +882,15 @@ DeviceFrame TensixRenderer::render_impl(
                 const size_t c = static_cast<size_t>(pi);
                 const uint32_t nt = static_cast<uint32_t>(plan[c].tiles.size());
                 SetRuntimeArgs(prog, entry->reader, core, {in_addr, first_page[c], n_pages[c], table_pages});
-                SetRuntimeArgs(prog, entry->writer, core, {out_addr, first_block[c], nt});
+                if (textured) SetRuntimeArgs(prog, entry->writer, core, {out_addr, first_block[c], nt, tex_addr});
+                else SetRuntimeArgs(prog, entry->writer, core, {out_addr, first_block[c], nt});
                 SetRuntimeArgs(
                     prog, entry->compute, core,
                     {nt, clear_d_bits, clear_r_bits, clear_g_bits, clear_b_bits, clear_a_bits, clear_pk, table_pages});
             } else {
                 SetRuntimeArgs(prog, entry->reader, core, {in_addr, 0u, 0u, 0u});
-                SetRuntimeArgs(prog, entry->writer, core, {out_addr, 0u, 0u});
+                if (textured) SetRuntimeArgs(prog, entry->writer, core, {out_addr, 0u, 0u, tex_addr});
+                else SetRuntimeArgs(prog, entry->writer, core, {out_addr, 0u, 0u});
                 SetRuntimeArgs(prog, entry->compute, core, {0u, clear_d_bits, clear_r_bits, clear_g_bits, clear_b_bits, clear_a_bits, clear_pk, 0u});
             }
         }

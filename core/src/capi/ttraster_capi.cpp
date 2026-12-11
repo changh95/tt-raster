@@ -88,6 +88,7 @@ int ttr_frame_begin(
     ctx->frame.viewports.clear();
     ctx->frame.shaders.clear();
     ctx->frame.attrs.clear();
+    ctx->frame.textures.clear();
     ctx->table_words = 0;
     ctx->open = true;
     ctx->ended = false;
@@ -218,6 +219,51 @@ uint32_t ttr_frame_shader(ttr_context* ctx, const ttr_shader_desc* desc) {
     } catch (const std::exception& e) {
         g_error = e.what();
         return 0;
+    }
+}
+
+uint32_t ttr_frame_texture(ttr_context* ctx, const ttr_texture_desc* desc) {
+    try {
+        if (!ctx->open) {
+            g_error = "ttr_frame_texture outside a frame";
+            return UINT32_MAX;
+        }
+        if (desc == nullptr || desc->rgba == nullptr || desc->width == 0 || desc->height == 0 ||
+            desc->width > static_cast<uint32_t>(ttr::kMaxTargetSize) || desc->height > static_cast<uint32_t>(ttr::kMaxTargetSize)) {
+            g_error = "texture size must be 1 to 2048 pixels in each direction";
+            return UINT32_MAX;
+        }
+        if (ctx->frame.textures.size() >= ttr::shader::kMaxTextures) {
+            g_error = "too many textures in frame";
+            return UINT32_MAX;
+        }
+        if (desc->wrap_s > TTR_WRAP_MIRROR || desc->wrap_t > TTR_WRAP_MIRROR || desc->filter > TTR_FILTER_LINEAR) {
+            g_error = "invalid texture wrap or filter mode";
+            return UINT32_MAX;
+        }
+        ttr::Texture2D tex;
+        tex.width = desc->width;
+        tex.height = desc->height;
+        tex.wrap_s = desc->wrap_s;
+        tex.wrap_t = desc->wrap_t;
+        tex.filter = desc->filter;
+        tex.cache_key = desc->cache_key;
+        const uint32_t stride = desc->stride_bytes != 0 ? desc->stride_bytes : desc->width * 4u;
+        if ((desc->flags & TTR_TEX_BORROW) != 0 && stride == desc->width * 4u &&
+            (reinterpret_cast<uintptr_t>(desc->rgba) & 3u) == 0u) {
+            tex.pixels_ptr = reinterpret_cast<const uint32_t*>(desc->rgba);
+        } else {
+            tex.pixels.resize(static_cast<size_t>(desc->width) * desc->height);
+            for (uint32_t y = 0; y < desc->height; y++) {
+                std::memcpy(&tex.pixels[static_cast<size_t>(y) * desc->width], desc->rgba + static_cast<size_t>(y) * stride,
+                            static_cast<size_t>(desc->width) * 4u);
+            }
+        }
+        ctx->frame.textures.push_back(std::move(tex));
+        return static_cast<uint32_t>(ctx->frame.textures.size() - 1);
+    } catch (const std::exception& e) {
+        g_error = e.what();
+        return UINT32_MAX;
     }
 }
 

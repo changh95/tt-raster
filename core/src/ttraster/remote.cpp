@@ -102,6 +102,17 @@ std::vector<uint8_t> encode_frame(const Frame& f) {
     }
     w.put<uint64_t>(f.attrs.size());
     w.put_array(f.attrs.data(), f.attrs.size());
+    w.put<uint64_t>(f.textures.size());
+    for (const Texture2D& tex : f.textures) {
+        w.put<uint32_t>(tex.width);
+        w.put<uint32_t>(tex.height);
+        w.put<uint32_t>(tex.wrap_s);
+        w.put<uint32_t>(tex.wrap_t);
+        w.put<uint32_t>(tex.filter);
+        w.put<uint64_t>(tex.cache_key);
+        w.put<uint64_t>(tex.pixel_count());
+        w.put_array(tex.data(), tex.pixel_count());
+    }
     return std::move(w.buf);
 }
 
@@ -181,6 +192,28 @@ bool decode_frame(const uint8_t* data, size_t size, Frame* out, std::string* err
     if (!r.ok) return fail("bad attribute count");
     f.attrs.resize(na);
     r.get_array(f.attrs.data(), na);
+    if (r.left > 0) {
+        const uint64_t ntex = r.count(28);
+        if (!r.ok || ntex > shader::kMaxTextures) return fail("bad texture count");
+        f.textures.resize(ntex);
+        for (Texture2D& tex : f.textures) {
+            tex.width = r.get<uint32_t>();
+            tex.height = r.get<uint32_t>();
+            tex.wrap_s = r.get<uint32_t>();
+            tex.wrap_t = r.get<uint32_t>();
+            tex.filter = r.get<uint32_t>();
+            tex.cache_key = r.get<uint64_t>();
+            const uint64_t np = r.count(4);
+            if (!r.ok || tex.width == 0 || tex.height == 0 || tex.width > static_cast<uint32_t>(kMaxTargetSize) ||
+                tex.height > static_cast<uint32_t>(kMaxTargetSize) || tex.wrap_s > shader::kWrapMirror ||
+                tex.wrap_t > shader::kWrapMirror || tex.filter > shader::kFilterLinear ||
+                np != static_cast<uint64_t>(tex.width) * tex.height) {
+                return fail("bad texture");
+            }
+            tex.pixels.resize(np);
+            r.get_array(tex.pixels.data(), np);
+        }
+    }
     if (!r.ok || r.left != 0) return fail("trailing or missing bytes");
     for (const Triangle& t : f.triangles) {
         if (t.shader > f.shaders.size()) return fail("triangle names a shader that does not exist");

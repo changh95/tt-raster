@@ -123,10 +123,13 @@ private:
         const Frame& frame, const SetupResult& setup, const TileBins& bins, const std::vector<CorePlan>& plan, const DeviceOptions& opt,
         Framebuffer* target);
     std::shared_ptr<tt::tt_metal::distributed::MeshDevice> mesh_;
-    // Persistent DRAM worklist and output buffers, grown lazily so warm frames do not allocate or
-    // recreate programs on every render.
-    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> in_buf_, out_buf_;
-    size_t in_pages_cap_ = 0, out_pages_cap_ = 0;
+    // Persistent DRAM worklist, output, and Morton-tiled texture buffers, grown lazily so warm frames
+    // do not allocate, re-upload static textures, or recreate programs on every render.
+    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> in_buf_, out_buf_, tex_buf_;
+    size_t in_pages_cap_ = 0, out_pages_cap_ = 0, tex_pages_cap_ = 0;
+    uint64_t tex_cache_sig_ = 0;
+    bool tex_cache_valid_ = false;
+    std::vector<uint32_t> tex_upload_;
     std::map<std::string, CachedProgram> program_cache_;
     // Scratch reused from frame to frame: fresh multi-megabyte allocations cost page faults, which
     // serialize badly when several chips are driven from one process.

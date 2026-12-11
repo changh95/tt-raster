@@ -92,6 +92,49 @@ constexpr uint32_t kHdrVisPages = 7;   // pages spanned by those kHdrVisCount re
 constexpr uint32_t kVisMaxPages = 32;  // 128 KiB L1 scratch for tile records in visibility-buffer pass
 constexpr uint32_t kVisMaxRecords = 1024;
 
+// Software Texture Unit (Workstream 2, RASTER_TEXTURES):
+//   tex_buf_ page 0: 16 TexDesc entries (8 words each = 128 words, rest padded to 4 KiB).
+//   tex_buf_ pages 1..: 32x32 (4 KiB) RGBA8 macro-tiles micro-swizzled in 2x2 Morton blocks (swiz32).
+//   cb_tex_cache (c_4): kTexCacheSlots x 4 KiB L1 direct-mapped texture cache per core (512 KiB = 60 MiB chip-wide).
+//   cb_tex_mbx   (c_5): 1 page (4 KiB) L1 mailbox between TRISC1 (compute) and NCRISC (writer).
+//     words   0..3:   cmd (0 idle/done, 1 tex_req, 2 tile_done), sampler, filter, pad
+//     words   4..35:  coords[32] = packed (iy0 << 16) | ix0 (bilinear: +1 biased so 0 means -1)
+//     words  36..163: taps[128]  = nearest: taps[0..31]; bilinear: c00[0..31], c10[0..31], c01[0..31], c11[0..31]
+//     words 256..383: TexDesc[16] copied from tex_buf_ page 0 at startup (readable by both NCRISC and TRISC1).
+constexpr uint32_t kTexMaxSamplers = 16;
+constexpr uint32_t kTexDescWords = 8;
+constexpr uint32_t kTexCacheSlots = 128;  // 128 * 4 KiB = 512 KiB/core = 60 MiB chip-wide L1 software texture cache
+constexpr uint32_t kTexMbxCmd = 0;
+constexpr uint32_t kTexMbxSampler = 1;
+constexpr uint32_t kTexMbxFilter = 2;
+constexpr uint32_t kTexMbxCoords = 4;
+constexpr uint32_t kTexMbxTaps = 36;
+constexpr uint32_t kTexMbxDescs = 256;
+
+// TexDesc word offsets (8 uint32 words per sampler):
+constexpr uint32_t kTdBasePage = 0;
+constexpr uint32_t kTdWidth = 1;
+constexpr uint32_t kTdHeight = 2;
+constexpr uint32_t kTdTilesX = 3;
+constexpr uint32_t kTdWrapS = 4;
+constexpr uint32_t kTdWrapT = 5;
+constexpr uint32_t kTdFilter = 6;
+constexpr uint32_t kTdFlags = 7;  // bit 0: width is PoT, bit 1: height is PoT
+
+// 2x2 Morton micro-block index inside a 32x32 (4 KiB) texture macro-tile.
+constexpr uint32_t tex_swiz32(uint32_t lx, uint32_t ly) {
+    return ((ly & 30u) << 5) | ((lx & 30u) << 1) | ((ly & 1u) << 1) | (lx & 1u);
+}
+
+// Lossless 32-bit bijection between SFPU INT32 (vUInt) and Blackhole unswizzled Dest (no_swizzle=1):
+// pre-applied to GDDR6 texels on upload so neither NCRISC nor TRISC1 pays per-texel bit swizzling.
+constexpr uint32_t tex_to_dest_raw(uint32_t w) {
+    return (w & 0x8000FFFFu) | ((w & 0x7F800000u) >> 7) | ((w & 0x007F0000u) << 8);
+}
+constexpr uint32_t tex_from_dest_raw(uint32_t d) {
+    return (d & 0x8000FFFFu) | ((d & 0x00FF0000u) << 7) | ((d & 0x7F000000u) >> 8);
+}
+
 // Output planes per tile block.
 constexpr uint32_t kPlaneColor = 0;
 constexpr uint32_t kPlaneDepth = 1;

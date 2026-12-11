@@ -41,4 +41,7 @@ if(TT_RASTER_BUILD_DEVICE)
 
     add_executable(ttr_prewarm ttr_prewarm.cpp)
     target_link_libraries(ttr_prewarm PRIVATE ttraster_tensix)
+
+    add_executable(ttr_tex_bench ttr_tex_bench.cpp)
+    target_link_libraries(ttr_tex_bench PRIVATE ttraster_tensix)
 endif()

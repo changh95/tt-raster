@@ -17,6 +17,21 @@ struct ShaderInstr {
     uint32_t w[shader::kInstrWords] = {};
 };
 
+// A 2D RGBA8 UNORM texture (R in low byte, row-major top-to-bottom).
+struct Texture2D {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t wrap_s = shader::kWrapRepeat;
+    uint32_t wrap_t = shader::kWrapRepeat;
+    uint32_t filter = shader::kFilterLinear;
+    uint64_t cache_key = 0;            // optional stable key so unchanged textures stay resident in device GDDR6
+    std::vector<uint32_t> pixels;      // owned width * height packed RGBA8 words (if pixels_ptr == nullptr)
+    const uint32_t* pixels_ptr = nullptr;  // optional borrowed view valid until frame end (zero-copy fast path)
+
+    const uint32_t* data() const { return pixels_ptr != nullptr ? pixels_ptr : pixels.data(); }
+    size_t pixel_count() const { return pixels_ptr != nullptr ? static_cast<size_t>(width) * height : pixels.size(); }
+};
+
 // A program together with its uniforms. A draw that changes a uniform uses another instance with another constant
 // table; the code can be identical.
 struct ShaderProgram {
@@ -29,6 +44,7 @@ struct ShaderProgram {
                                   // coordinates of the pixel centre (y down), z the interpolated depth, 1/w the
                                   // interpolated rhw
     bool uses_kill() const;
+    bool uses_textures() const;
 };
 
 // Empty string if the program is well formed, otherwise what is wrong: register and constant indices in range, only
@@ -46,7 +62,7 @@ struct ShaderResult {
 // differ from this interpreter (it flushes subnormals and its NaN handling is its own), so a test that needs exact agreement
 // can discard such programs.
 ShaderResult run_shader(const ShaderProgram& p, const float* inputs, const float* fragcoord, float* scratch,
-                        bool* hazard = nullptr);
+                        bool* hazard = nullptr, const Texture2D* textures = nullptr, size_t n_textures = 0);
 
 // Register-allocation-free builder: every instruction result goes to a register chosen by the caller.
 class ShaderBuilder {
@@ -72,6 +88,7 @@ public:
     uint32_t emit(uint32_t op, Src a = {0}, Src b = {0}, Src c = {0}, bool sat = false) {
         return emit_to(op, alloc(), a, b, c, sat);
     }
+    uint32_t tex2d(uint32_t dst4, Src u, Src v, uint32_t sampler, bool sat = false);
     void kill(Src a);
     // The fragment colour is r[out .. out + 4); finish() returns the program.
     ShaderProgram finish(uint32_t out_reg);

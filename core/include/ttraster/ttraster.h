@@ -85,6 +85,22 @@ typedef struct {
 } ttr_shader_desc;
 
 uint32_t ttr_frame_shader(ttr_context* ctx, const ttr_shader_desc* desc);
+/* 2D RGBA8 UNORM textures referenced by TTR_OP_TEX (sampler index 0..TTR_MAX_TEXTURES-1).
+ * `cache_key` (optional, 0 = hash pixels) lets the device keep unchanged textures resident in GDDR6 across frames.
+ * Returns the 0-based sampler index, or UINT32_MAX on error. */
+enum { TTR_WRAP_REPEAT = 0, TTR_WRAP_CLAMP = 1, TTR_WRAP_MIRROR = 2 };
+enum { TTR_FILTER_NEAREST = 0, TTR_FILTER_LINEAR = 1 };
+enum { TTR_TEX_BORROW = 1 /* caller guarantees `rgba` (tightly packed, 4-byte aligned) stays valid until ttr_frame_end */ };
+typedef struct {
+    uint32_t width, height;
+    uint32_t stride_bytes;   /* 0 = width * 4 */
+    uint32_t wrap_s, wrap_t; /* TTR_WRAP_* */
+    uint32_t filter;         /* TTR_FILTER_* */
+    const uint8_t* rgba;     /* R, G, B, A bytes in memory order, row-major top-to-bottom */
+    uint64_t cache_key;      /* optional persistent key (0 to compute from pixels) */
+    uint32_t flags;          /* 0 or TTR_TEX_BORROW */
+} ttr_texture_desc;
+uint32_t ttr_frame_texture(ttr_context* ctx, const ttr_texture_desc* desc);
 /* verts: 3 per triangle (position, depth and rhw; the colour is not used). attrs: n_triangles * 3 * num_inputs floats.
  * cull and state as in ttr_frame_triangles. */
 int ttr_frame_triangles_shaded(

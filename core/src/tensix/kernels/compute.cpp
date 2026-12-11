@@ -29,6 +29,7 @@
 
 #ifdef TRISC_MATH
 #ifdef RASTER_SHADERS
+#include "ckernel_dest.h"
 #include "ckernel_sfpu_shader.h"
 #else
 #include "ckernel_sfpu_raster.h"
@@ -89,6 +90,18 @@ void kernel_main() {
     const uint32_t vis_meta = get_tile_address(cb_vis_meta, 0);
     (void)vis_buf;
     (void)vis_meta;
+#ifdef RASTER_TEXTURES
+    constexpr auto cb_tex_mbx = tt::CBIndex::c_5;
+    cb_wait_front(cb_tex_mbx, 1);
+    const uint32_t tex_mbx = get_tile_address(cb_tex_mbx, 0);
+    MATH({
+        ckernel::configure_dest_access<ckernel::MathThreadId>(DataFormat::UInt32, false);
+        ckernel::tensix_sync();
+    });
+#else
+    const uint32_t tex_mbx = 0u;
+#endif
+    (void)tex_mbx;
 #endif
 
     for (uint32_t blk = 0; blk < n_blocks; blk++) {
@@ -155,6 +168,8 @@ void kernel_main() {
                     if (vis_done == vis_count) {
                         // Pass 1 complete: wait for SFPU stores, scan Dest slot 7 (kSlotId) via Blackhole MMIO
                         // to find surviving records and their exact 32-bit vector masks, then run Pass 2 once per visible pixel.
+                        // Always configure Float32 swizzled access explicitly: RISC_DEST_ACCESS_CTRL persists across kernels.
+                        ckernel::configure_dest_access<ckernel::MathThreadId>(DataFormat::Float32, true);
                         ckernel::tensix_sync();
                         for (uint32_t r = 0; r < vis_count; r++) vis_mask[r] = 0u;
                         const volatile uint32_t* vd =
@@ -176,6 +191,10 @@ void kernel_main() {
                                 }
                             }
                         }
+#ifdef RASTER_TEXTURES
+                        ckernel::configure_dest_access<ckernel::MathThreadId>(DataFormat::UInt32, false);
+                        ckernel::tensix_sync();
+#endif
                         for (uint32_t r = 0; r < vis_count; r++) {
                             const uint32_t vm = vis_mask[r];
                             if (vm == 0u) continue;
@@ -183,7 +202,7 @@ void kernel_main() {
                                 reinterpret_cast<const volatile float*>(vis_buf + static_cast<uint32_t>(rec_slot[r]) * kRecordBytes);
                             SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
                                 DST_SYNC_MODE, DST_ACCUM_MODE, raster_triangle_shader, 0, VectorMode::RC_custom, rec,
-                                prog_table, tile_cx, tile_cy, vm, -static_cast<float>(r + 1u));
+                                prog_table, tile_cx, tile_cy, vm, -static_cast<float>(r + 1u), tex_mbx);
                         }
                         // Pass 3 (same page tail): any transparent or discard records following on this page.
                         for (; slot < kRecordsPerPage && remaining > 0;) {
@@ -192,7 +211,7 @@ void kernel_main() {
                             if (flags == kPageEnd) break;
                             SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
                                 DST_SYNC_MODE, DST_ACCUM_MODE, raster_triangle_shader, 0, VectorMode::RC_custom, rec,
-                                prog_table, tile_cx, tile_cy, 0u, 0.0f);
+                                prog_table, tile_cx, tile_cy, 0u, 0.0f, tex_mbx);
                             slot += 1u + ((flags >> kExtShift) & 3u);
                             remaining--;
                         }
@@ -204,7 +223,7 @@ void kernel_main() {
                         if (flags == kPageEnd) break;
                         SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
                             DST_SYNC_MODE, DST_ACCUM_MODE, raster_triangle_shader, 0, VectorMode::RC_custom, rec,
-                            prog_table, tile_cx, tile_cy, 0u, 0.0f);
+                            prog_table, tile_cx, tile_cy, 0u, 0.0f, tex_mbx);
                         slot += 1u + ((flags >> kExtShift) & 3u);
                         remaining--;
                     }
@@ -234,6 +253,14 @@ void kernel_main() {
         MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, raster_finalize_tile, 0, VectorMode::RC_custom));
 #endif
         tile_regs_commit();
+#ifdef RASTER_TEXTURES
+        MATH({
+            volatile uint32_t* mbx = reinterpret_cast<volatile uint32_t*>(tex_mbx);
+            while (mbx[kTexMbxCmd] != 0u) {}
+            asm volatile("fence" ::: "memory");
+            mbx[kTexMbxCmd] = 2u;
+        });
+#endif
         tile_regs_wait();
         // Planes present in RASTER_PLANE_MASK, in this order: colour (Dest slot 1: packed RGBA8, or R as a
         // float), depth (0), triangle id (7), G (2), B (3); each goes to its own circular buffer c_16 + bit.
@@ -264,4 +291,11 @@ void kernel_main() {
 #endif
         tile_regs_release();
     }
+#ifdef RASTER_TEXTURES
+    // Leave RISC_DEST_ACCESS_CTRL in the hardware default (Float32, swizzle enabled) for subsequent kernels.
+    MATH({
+        ckernel::configure_dest_access<ckernel::MathThreadId>(DataFormat::Float32, true);
+        ckernel::tensix_sync();
+    });
+#endif
 }

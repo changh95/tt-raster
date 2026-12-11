@@ -33,7 +33,9 @@
 #include "lp_setup_context.h"
 #include "lp_state_fs.h"
 #include "lp_texture.h"
+#include "lp_texture_handle.h"
 #include "lp_tensix_shader.h"
+#include "ttraster_isa.h"
 #include "nir.h"
 #include "nir/nir_to_tgsi.h"
 #include "tgsi/tgsi_dump.h"
@@ -73,17 +75,53 @@ typedef struct {
    int32_t fragcoord_reg;
 } ttr_shader_desc;
 
+enum { TTR_WRAP_REPEAT = 0, TTR_WRAP_CLAMP = 1, TTR_WRAP_MIRROR = 2 };
+enum { TTR_FILTER_NEAREST = 0, TTR_FILTER_LINEAR = 1 };
+enum { TTR_TEX_BORROW = 1 };
+typedef struct {
+   uint32_t width, height, stride_bytes;
+   uint32_t wrap_s, wrap_t, filter;
+   const uint8_t *rgba;
+   uint64_t cache_key;
+   uint32_t flags;
+} ttr_texture_desc;
+
 struct ttr_api {
    void *(*context_create)(const char *backend, uint32_t n_chips);
    void (*context_destroy)(void *ctx);
    int (*frame_begin)(void *ctx, uint32_t w, uint32_t h, const float clear_color[4], float clear_depth, int depth_func);
    int (*frame_triangles)(void *ctx, const ttr_vertex *verts, uint32_t n, int shading, int cull, const ttr_state *state);
    uint32_t (*frame_shader)(void *ctx, const ttr_shader_desc *desc);
+   uint32_t (*frame_texture)(void *ctx, const ttr_texture_desc *desc);
    int (*frame_triangles_shaded)(void *ctx, const ttr_vertex *verts, uint32_t n, uint32_t shader, const float *attrs,
                                  int perspective, int cull, const ttr_state *state);
    int (*frame_end_depth)(void *ctx, uint8_t *rgba, uint32_t stride, uint32_t color_flags, const ttr_depth_target *depth, int flip_y);
    const char *(*last_error)(void);
    const char *(*context_report)(void *ctx);
+};
+
+struct lp_vk_tex_loc {
+   uint32_t tex_cbuf, tex_offset;
+   uint32_t samp_cbuf, samp_offset;
+};
+
+struct lp_resolved_tex {
+   const uint8_t *pixels;
+   uint32_t width, height, stride;
+   unsigned r_shift;
+   bool has_alpha;
+   uint32_t wrap_s, wrap_t, filter;
+   struct pipe_resource *res;
+};
+
+struct lp_frame_tex_entry {
+   const uint8_t *pixels;
+   uint32_t width, height, stride;
+   unsigned r_shift;
+   bool has_alpha;
+   uint32_t wrap_s, wrap_t, filter;
+   struct pipe_resource *res;
+   uint32_t frame_id;
 };
 
 enum frame_state {
@@ -117,6 +155,8 @@ struct lp_tensix {
       unsigned no;
       struct lp_ttr_prog *prog;   /* NULL: refused */
       const char *why;
+      unsigned n_vk_tex;
+      struct lp_vk_tex_loc vk_tex[TTR_MAX_TEXTURES];
    } shaders[32];
    unsigned n_shaders, next_shader;
 
@@ -126,6 +166,12 @@ struct lp_tensix {
    const char *why;         /* otherwise why not */
    bool shaded;             /* the fragment shader is a translated program (otherwise a colour pass-through) */
    const struct lp_ttr_prog *prog;
+   unsigned draw_n_tex;
+   struct lp_resolved_tex draw_tex[TTR_MAX_TEXTURES];
+   unsigned frame_n_tex;
+   struct lp_frame_tex_entry frame_tex[TTR_MAX_TEXTURES];
+   uint8_t *tex_scratch;
+   size_t tex_scratch_cap;
    uint32_t shader_id;      /* its id in the open frame */
    int input_slot[32];      /* per program input component: the vertex slot of the fragment input, and its interpolation mode */
    int input_interp[32];
@@ -177,6 +223,7 @@ load_api(struct lp_tensix *t, const char *path)
    LOAD(frame_begin, "ttr_frame_begin")
    LOAD(frame_triangles, "ttr_frame_triangles")
    LOAD(frame_shader, "ttr_frame_shader")
+   LOAD(frame_texture, "ttr_frame_texture")
    LOAD(frame_triangles_shaded, "ttr_frame_triangles_shaded")
    LOAD(frame_end_depth, "ttr_frame_end_depth")
    LOAD(last_error, "ttr_last_error")
@@ -235,6 +282,7 @@ lp_tensix_destroy(struct lp_tensix *t)
    t->api.context_destroy(t->ctx);
    FREE(t->verts);
    FREE(t->attrs);
+   FREE(t->tex_scratch);
    for (unsigned i = 0; i < t->n_shaders; i++)
       lp_ttr_prog_free(t->shaders[i].prog);
    dlclose(t->lib);
@@ -340,20 +388,130 @@ passthrough_input(const struct tgsi_token *tokens)
    return ok && count == 1 ? input : -1;
 }
 
+/* Extract (cbuf_idx, byte_offset) from lavapipe's descriptor address expression:
+ *   load_const_buf_base_addr_lvp(cbuf) [+ const_offset] */
+static bool
+extract_lvp_desc_loc(nir_def *def, uint32_t *out_cbuf, uint32_t *out_off)
+{
+   uint64_t off = 0;
+   for (int depth = 0; depth < 8 && def; depth++) {
+      nir_instr *ins = nir_def_instr(def);
+      if (ins->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+         if (intr->intrinsic == nir_intrinsic_load_const_buf_base_addr_lvp && nir_src_is_const(intr->src[0])) {
+            const uint32_t cb = nir_src_as_uint(intr->src[0]);
+            if (cb >= LP_MAX_TGSI_CONST_BUFFERS || off > UINT32_MAX)
+               return false;
+            *out_cbuf = cb;
+            *out_off = (uint32_t)off;
+            return true;
+         }
+         return false;
+      }
+      if (ins->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(ins);
+      if (alu->op == nir_op_mov || alu->op == nir_op_u2u64 || alu->op == nir_op_u2u32) {
+         def = alu->src[0].src.ssa;
+         continue;
+      }
+      if (alu->op == nir_op_iadd) {
+         if (nir_src_is_const(alu->src[1].src)) {
+            off += nir_src_as_uint(alu->src[1].src);
+            def = alu->src[0].src.ssa;
+            continue;
+         }
+         if (nir_src_is_const(alu->src[0].src)) {
+            off += nir_src_as_uint(alu->src[0].src);
+            def = alu->src[1].src.ssa;
+            continue;
+         }
+      }
+      return false;
+   }
+   return false;
+}
+
+/* Rewrite lavapipe's bindless 2D texture/sampler handle operands to classic sampler slots 0..15 so nir_to_tgsi
+ * emits standard TGSI_OPCODE_TEX instructions shared with OpenGL. Returns false if an unsupported texture op
+ * or non-constant handle is encountered. */
+static bool
+lower_lvp_tex_handles(nir_shader *nir, struct lp_vk_tex_loc vk_tex[TTR_MAX_TEXTURES], unsigned *out_n_vk_tex)
+{
+   unsigned n_vk = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array || tex->is_shadow ||
+                (tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb))
+               return false;
+            int th = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+            int sh = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+            if (th < 0 && sh < 0)
+               continue;   /* classic Gallium sampler index (OpenGL) */
+            if (th < 0 || sh < 0)
+               return false;
+            struct lp_vk_tex_loc loc;
+            if (!extract_lvp_desc_loc(tex->src[th].src.ssa, &loc.tex_cbuf, &loc.tex_offset) ||
+                !extract_lvp_desc_loc(tex->src[sh].src.ssa, &loc.samp_cbuf, &loc.samp_offset))
+               return false;
+            int slot = -1;
+            for (unsigned k = 0; k < n_vk; k++) {
+               if (vk_tex[k].tex_cbuf == loc.tex_cbuf && vk_tex[k].tex_offset == loc.tex_offset &&
+                   vk_tex[k].samp_cbuf == loc.samp_cbuf && vk_tex[k].samp_offset == loc.samp_offset) {
+                  slot = (int)k;
+                  break;
+               }
+            }
+            if (slot < 0) {
+               if (n_vk >= TTR_MAX_TEXTURES)
+                  return false;
+               slot = (int)n_vk++;
+               vk_tex[slot] = loc;
+            }
+            /* Remove higher index first so the lower index stays valid. */
+            if (th > sh) {
+               nir_tex_instr_remove_src(tex, (unsigned)th);
+               nir_tex_instr_remove_src(tex, (unsigned)sh);
+            } else {
+               nir_tex_instr_remove_src(tex, (unsigned)sh);
+               nir_tex_instr_remove_src(tex, (unsigned)th);
+            }
+            tex->texture_index = (unsigned)slot;
+            tex->sampler_index = (unsigned)slot;
+            BITSET_SET(nir->info.textures_used, (unsigned)slot);
+         }
+      }
+   }
+   *out_n_vk_tex = n_vk;
+   return true;
+}
+
+static const char *shader_nir_refused(struct lp_tensix *t, const nir_shader *nir);
+
 /* The translated program of a fragment shader (cached by llvmpipe's shader number; a refusal is cached too, with its reason). llvmpipe
  * keeps NIR only, so the shader goes through nir_to_tgsi first, as it does for softpipe, and then through the same translator. A shader
  * that only passes a colour through needs no program: *why is then "passthrough". */
 static const struct lp_ttr_prog *
-get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char **why)
+get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char **why,
+            unsigned *out_n_vk_tex, const struct lp_vk_tex_loc **out_vk_tex)
 {
    for (unsigned i = 0; i < t->n_shaders; i++) {
       if (t->shaders[i].no == fs->no) {
          *why = t->shaders[i].why;
+         if (out_n_vk_tex) *out_n_vk_tex = t->shaders[i].n_vk_tex;
+         if (out_vk_tex) *out_vk_tex = t->shaders[i].vk_tex;
          return t->shaders[i].prog;
       }
    }
    const char *reason = NULL;
    struct lp_ttr_prog *prog = NULL;
+   unsigned n_vk_tex = 0;
+   struct lp_vk_tex_loc vk_tex[TTR_MAX_TEXTURES];
+   memset(vk_tex, 0, sizeof vk_tex);
    if (!fs->base.ir.nir) {
       reason = "fragment shader without NIR";
    } else {
@@ -365,22 +523,32 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
       }
       NIR_PASS(_, clone, nir_lower_global_vars_to_local);
       NIR_PASS(_, clone, nir_lower_vars_to_ssa);
-      NIR_PASS(_, clone, nir_opt_dce);
-      if (t->debug_tgsi)
-         nir_print_shader(clone, stderr);
-      const struct tgsi_token *tok = nir_to_tgsi(clone, t->lp->pipe.screen);
-      if (!tok) {
-         reason = "nir_to_tgsi failed";
+      if (!lower_lvp_tex_handles(clone, vk_tex, &n_vk_tex)) {
+         reason = "unsupported texture sampling";
+         ralloc_free(clone);
       } else {
-         if (t->debug_tgsi)
-            tgsi_dump(tok, 0);
-         if (passthrough_input(tok) >= 0) {
-            reason = "passthrough";
+         NIR_PASS(_, clone, nir_opt_dce);
+         reason = shader_nir_refused(t, clone);
+         if (reason) {
+            ralloc_free(clone);
          } else {
-            prog = lp_ttr_prog_translate_ex(tok, &reason, true);
-            DBG(t, "fragment shader %u %s%s", fs->no, prog ? "translated" : "not translated: ", prog ? "" : reason);
+            if (t->debug_tgsi)
+               nir_print_shader(clone, stderr);
+            const struct tgsi_token *tok = nir_to_tgsi(clone, t->lp->pipe.screen);
+            if (!tok) {
+               reason = "nir_to_tgsi failed";
+            } else {
+               if (t->debug_tgsi)
+                  tgsi_dump(tok, 0);
+               if (passthrough_input(tok) >= 0) {
+                  reason = "passthrough";
+               } else {
+                  prog = lp_ttr_prog_translate_ex(tok, &reason, true);
+                  DBG(t, "fragment shader %u %s%s", fs->no, prog ? "translated" : "not translated: ", prog ? "" : reason);
+               }
+               FREE((void *)tok);
+            }
          }
-         FREE((void *)tok);
       }
    }
    const unsigned slot = t->n_shaders < 32 ? t->n_shaders++ : (t->next_shader++ % 32);
@@ -388,7 +556,11 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
    t->shaders[slot].no = fs->no;
    t->shaders[slot].prog = prog;
    t->shaders[slot].why = reason;
+   t->shaders[slot].n_vk_tex = n_vk_tex;
+   memcpy(t->shaders[slot].vk_tex, vk_tex, sizeof vk_tex);
    *why = reason;
+   if (out_n_vk_tex) *out_n_vk_tex = n_vk_tex;
+   if (out_vk_tex) *out_vk_tex = t->shaders[slot].vk_tex;
    return prog;
 }
 
@@ -400,8 +572,13 @@ shader_nir_refused(struct lp_tensix *t, const nir_shader *nir)
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_tex)
-               return "textures, images or storage buffers";
+            if (instr->type == nir_instr_type_tex) {
+               const nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array || tex->is_shadow ||
+                   (tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb))
+                  return "unsupported texture sampling";
+               continue;
+            }
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             const char *name = nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].name;
@@ -415,6 +592,149 @@ shader_nir_refused(struct lp_tensix *t, const nir_shader *nir)
                return "memory, subgroup or sample intrinsics";
             }
          }
+      }
+   }
+   return NULL;
+}
+
+static bool
+wrap_mode_ok(unsigned wrap, uint32_t *out)
+{
+   switch (wrap) {
+   case PIPE_TEX_WRAP_REPEAT: *out = TTR_WRAP_REPEAT; return true;
+   case PIPE_TEX_WRAP_CLAMP_TO_EDGE: *out = TTR_WRAP_CLAMP; return true;
+   case PIPE_TEX_WRAP_MIRROR_REPEAT: *out = TTR_WRAP_MIRROR; return true;
+   default: return false;
+   }
+}
+
+static bool
+filter_mode_ok(unsigned min_f, unsigned mag_f, uint32_t *out)
+{
+   if (min_f != mag_f)
+      return false;
+   if (min_f == PIPE_TEX_FILTER_NEAREST) {
+      *out = TTR_FILTER_NEAREST;
+      return true;
+   }
+   if (min_f == PIPE_TEX_FILTER_LINEAR) {
+      *out = TTR_FILTER_LINEAR;
+      return true;
+   }
+   return false;
+}
+
+static bool
+tex_swizzle_ok(unsigned r, unsigned g, unsigned b, unsigned a, bool has_alpha)
+{
+   return r == PIPE_SWIZZLE_X && g == PIPE_SWIZZLE_Y && b == PIPE_SWIZZLE_Z &&
+          (a == PIPE_SWIZZLE_W || (!has_alpha && a == PIPE_SWIZZLE_1));
+}
+
+static const uint8_t *
+cbuf_ptr_checked(const struct llvmpipe_context *lp, unsigned cb_idx, uint32_t offset, size_t need_bytes)
+{
+   if (cb_idx >= PIPE_MAX_CONSTANT_BUFFERS)
+      return NULL;
+   const struct pipe_constant_buffer *cb = &lp->constants[MESA_SHADER_FRAGMENT][cb_idx];
+   if (offset + need_bytes > cb->buffer_size)
+      return NULL;
+   if (cb->user_buffer)
+      return (const uint8_t *)cb->user_buffer + offset;
+   if (cb->buffer)
+      return (const uint8_t *)llvmpipe_resource_data(cb->buffer) + cb->buffer_offset + offset;
+   return NULL;
+}
+
+static const char *
+resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
+                      unsigned n_vk_tex, const struct lp_vk_tex_loc *vk_tex)
+{
+   struct llvmpipe_context *lp = t->lp;
+   t->draw_n_tex = prog->n_samplers;
+   if (prog->n_samplers == 0)
+      return NULL;
+   for (unsigned k = 0; k < prog->n_samplers; k++) {
+      struct lp_resolved_tex *rt = &t->draw_tex[k];
+      memset(rt, 0, sizeof *rt);
+      if (n_vk_tex > 0) {
+         const unsigned slot = prog->sview_unit[k];
+         if (slot >= n_vk_tex)
+            return "texture slot out of range";
+         const struct lp_vk_tex_loc *loc = &vk_tex[slot];
+         const struct lp_image_descriptor *imgd = (const struct lp_image_descriptor *)
+            cbuf_ptr_checked(lp, loc->tex_cbuf, loc->tex_offset, sizeof(struct lp_image_descriptor));
+         const struct lp_sampler_descriptor *sampd = (const struct lp_sampler_descriptor *)
+            cbuf_ptr_checked(lp, loc->samp_cbuf, loc->samp_offset, sizeof(struct lp_sampler_descriptor));
+         if (!imgd || !sampd || !imgd->functions || !imgd->texture.base)
+            return "missing texture or sampler descriptor";
+         const struct lp_texture_functions *funcs = (const struct lp_texture_functions *)imgd->functions;
+         const struct lp_static_texture_state *st = &funcs->state.static_state;
+         const struct lp_jit_texture *dyn = &funcs->state.dynamic_state;
+         struct llvmpipe_screen *screen = llvmpipe_screen(lp->pipe.screen);
+         if (sampd->sampler_index >= screen->sampler_matrix.sampler_count)
+            return "sampler index out of range";
+         const struct lp_static_sampler_state *ss = &screen->sampler_matrix.samplers[sampd->sampler_index];
+         unsigned rs = 0;
+         bool has_alpha = true;
+         if (st->target != PIPE_TEXTURE_2D || st->tiled || !color_format_ok(st->format, &rs, &has_alpha) ||
+             !tex_swizzle_ok(st->swizzle_r, st->swizzle_g, st->swizzle_b, st->swizzle_a, has_alpha))
+            return "unsupported texture format or target";
+         if (ss->compare_mode || !ss->normalized_coords || ss->aniso > 1 ||
+             (dyn->first_level != dyn->last_level && ss->min_mip_filter != PIPE_TEX_MIPFILTER_NONE))
+            return "unsupported sampler state (compare, mipmap, aniso or unnormalized)";
+         if (!wrap_mode_ok(ss->wrap_s, &rt->wrap_s) || !wrap_mode_ok(ss->wrap_t, &rt->wrap_t) ||
+             !filter_mode_ok(ss->min_img_filter, ss->mag_img_filter, &rt->filter))
+            return "unsupported wrap or filter mode";
+         const unsigned lvl = dyn->first_level;
+         const uint32_t tw = u_minify(dyn->width, lvl);
+         const uint32_t th = u_minify(dyn->height, lvl);
+         if (tw == 0 || th == 0 || tw > 2048 || th > 2048)
+            return "texture size out of range";
+         rt->pixels = (const uint8_t *)imgd->texture.base + dyn->mip_offsets[lvl];
+         rt->width = tw;
+         rt->height = th;
+         rt->stride = dyn->row_stride[lvl];
+         rt->r_shift = rs;
+         rt->has_alpha = has_alpha;
+         rt->res = NULL;
+      } else {
+         const unsigned sv_u = prog->sview_unit[k];
+         const unsigned ss_u = prog->sampler_unit[k];
+         if (sv_u >= lp->num_sampler_views[MESA_SHADER_FRAGMENT] || ss_u >= lp->num_samplers[MESA_SHADER_FRAGMENT])
+            return "unbound texture or sampler";
+         struct pipe_sampler_view *sv = lp->sampler_views[MESA_SHADER_FRAGMENT][sv_u];
+         const struct pipe_sampler_state *ss = lp->samplers[MESA_SHADER_FRAGMENT][ss_u];
+         if (!sv || !sv->texture || !ss)
+            return "unbound texture or sampler";
+         unsigned rs = 0;
+         bool has_alpha = true;
+         if (sv->target != PIPE_TEXTURE_2D || sv->texture->nr_samples > 1 ||
+             sv->u.tex.first_layer != sv->u.tex.last_layer ||
+             !color_format_ok(sv->format, &rs, &has_alpha) ||
+             !tex_swizzle_ok(sv->swizzle_r, sv->swizzle_g, sv->swizzle_b, sv->swizzle_a, has_alpha))
+            return "unsupported texture format or target";
+         if (ss->compare_mode || ss->unnormalized_coords || ss->max_anisotropy > 1 ||
+             (sv->u.tex.first_level != sv->u.tex.last_level && ss->min_mip_filter != PIPE_TEX_MIPFILTER_NONE))
+            return "unsupported sampler state";
+         if (!wrap_mode_ok(ss->wrap_s, &rt->wrap_s) || !wrap_mode_ok(ss->wrap_t, &rt->wrap_t) ||
+             !filter_mode_ok(ss->min_img_filter, ss->mag_img_filter, &rt->filter))
+            return "unsupported wrap or filter mode";
+         const unsigned lvl = sv->u.tex.first_level;
+         const uint32_t tw = u_minify(sv->texture->width0, lvl);
+         const uint32_t th = u_minify(sv->texture->height0, lvl);
+         if (tw == 0 || th == 0 || tw > 2048 || th > 2048)
+            return "texture size out of range";
+         const uint8_t *px = llvmpipe_resource_map(sv->texture, lvl, sv->u.tex.first_layer, LP_TEX_USAGE_READ);
+         if (!px)
+            return "cannot map texture";
+         rt->pixels = px;
+         rt->width = tw;
+         rt->height = th;
+         rt->stride = llvmpipe_resource_stride(sv->texture, lvl);
+         rt->r_shift = rs;
+         rt->has_alpha = has_alpha;
+         rt->res = sv->texture;
       }
    }
    return NULL;
@@ -504,18 +824,18 @@ state_refused(struct lp_tensix *t)
       return "no fragment shader";
    /* What the shader uses decides, not what is bound (lavapipe binds null descriptors whatever the shader does). */
    const nir_shader *nir = fs->base.ir.nir;
-   if (!nir || BITSET_LAST_BIT(nir->info.textures_used) || BITSET_LAST_BIT(nir->info.images_used) || nir->info.num_ssbos ||
-       nir->info.num_textures || nir->info.num_images || nir->info.fs.uses_fbfetch_output || nir->info.writes_memory)
-      return "textures, images or storage buffers";
+   if (!nir || BITSET_LAST_BIT(nir->info.images_used) || nir->info.num_ssbos ||
+       nir->info.num_images || nir->info.fs.uses_fbfetch_output || nir->info.writes_memory)
+      return "images or storage buffers";
    if (nir->info.outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) | BITFIELD64_BIT(FRAG_RESULT_STENCIL) | BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
       return "shader writes depth, stencil or sample mask";
-   const char *nir_why = shader_nir_refused(t, nir);
-   if (nir_why)
-      return nir_why;
    const char *why = NULL;
-   const struct lp_ttr_prog *prog = get_program(t, fs, &why);
+   unsigned n_vk_tex = 0;
+   const struct lp_vk_tex_loc *vk_tex = NULL;
+   const struct lp_ttr_prog *prog = get_program(t, fs, &why, &n_vk_tex, &vk_tex);
    t->shaded = false;
    t->prog = NULL;
+   t->draw_n_tex = 0;
    if (!prog) {
       if (!why || strcmp(why, "passthrough") != 0)
          return why ? why : "fragment shader";
@@ -553,6 +873,9 @@ state_refused(struct lp_tensix *t)
    }
    if (any_persp && any_linear)
       return "mixed perspective and screen-linear varyings";
+   const char *tex_why = resolve_draw_textures(t, prog, n_vk_tex, vk_tex);
+   if (tex_why)
+      return tex_why;
    t->shaded = true;
    t->prog = prog;
    t->flat = false;
@@ -727,6 +1050,7 @@ begin_frame_state(struct lp_tensix *t, const float color[4], float depth, bool l
    t->loaded = loaded;
    t->batch_open = false;
    t->any_depth_written = false;
+   t->frame_n_tex = 0;
    t->nverts = 0;
    for (int i = 0; i < 4; i++)
       t->clear_color[i] = color[i];
@@ -980,7 +1304,75 @@ register_shader(struct lp_tensix *t)
          fprintf(stderr, " %g", bufs[0].data[i]);
       fprintf(stderr, " | fragcoord_reg %d\n", p->fragcoord_reg);
    }
-   const ttr_shader_desc desc = {p->code, p->n_instr, consts, p->n_consts, p->num_inputs, p->num_regs, p->out_reg, p->fragcoord_reg};
+   const uint32_t *code_ptr = p->code;
+   uint32_t patched_code[TTR_MAX_INSTRUCTIONS * 4];
+   if (t->draw_n_tex > 0) {
+      uint32_t map_slot[TTR_MAX_TEXTURES];
+      for (unsigned k = 0; k < t->draw_n_tex; k++) {
+         const struct lp_resolved_tex *rt = &t->draw_tex[k];
+         int found = -1;
+         for (unsigned f = 0; f < t->frame_n_tex; f++) {
+            const struct lp_frame_tex_entry *e = &t->frame_tex[f];
+            if (e->pixels == rt->pixels && e->width == rt->width && e->height == rt->height && e->stride == rt->stride &&
+                e->r_shift == rt->r_shift && e->has_alpha == rt->has_alpha &&
+                e->wrap_s == rt->wrap_s && e->wrap_t == rt->wrap_t && e->filter == rt->filter) {
+               found = (int)e->frame_id;
+               break;
+            }
+         }
+         if (found >= 0) {
+            map_slot[k] = (uint32_t)found;
+            continue;
+         }
+         if (t->frame_n_tex >= TTR_MAX_TEXTURES)
+            return "too many textures in frame";
+         const uint8_t *src_rgba = rt->pixels;
+         uint32_t src_stride = rt->stride;
+         if (rt->r_shift != 0 || !rt->has_alpha) {
+            const size_t need = (size_t)rt->width * rt->height * 4u;
+            if (need > t->tex_scratch_cap) {
+               t->tex_scratch = REALLOC(t->tex_scratch, t->tex_scratch_cap, need);
+               t->tex_scratch_cap = need;
+            }
+            const uint32_t opaque = rt->has_alpha ? 0u : 0xFF000000u;
+            for (uint32_t y = 0; y < rt->height; y++) {
+               const uint32_t *srow = (const uint32_t *)(rt->pixels + (size_t)y * rt->stride);
+               uint32_t *drow = (uint32_t *)(t->tex_scratch + (size_t)y * rt->width * 4u);
+               if (rt->r_shift != 0) {
+                  for (uint32_t x = 0; x < rt->width; x++) {
+                     const uint32_t c = srow[x];
+                     drow[x] = ((c & 0xffu) << 16) | (c & 0xff00u) | ((c >> 16) & 0xffu) | (c & 0xff000000u) | opaque;
+                  }
+               } else {
+                  for (uint32_t x = 0; x < rt->width; x++) drow[x] = srow[x] | opaque;
+               }
+            }
+            src_rgba = t->tex_scratch;
+            src_stride = rt->width * 4u;
+         }
+         const uint32_t tflags = (src_rgba == rt->pixels && src_stride == rt->width * 4u) ? TTR_TEX_BORROW : 0u;
+         const ttr_texture_desc td = {rt->width, rt->height, src_stride, rt->wrap_s, rt->wrap_t, rt->filter, src_rgba, 0, tflags};
+         const uint32_t fid = t->api.frame_texture(t->ctx, &td);
+         if (fid == UINT32_MAX)
+            return "failed to register texture in frame";
+         struct lp_frame_tex_entry *e = &t->frame_tex[t->frame_n_tex++];
+         e->pixels = rt->pixels; e->width = rt->width; e->height = rt->height; e->stride = rt->stride;
+         e->r_shift = rt->r_shift; e->has_alpha = rt->has_alpha;
+         e->wrap_s = rt->wrap_s; e->wrap_t = rt->wrap_t; e->filter = rt->filter;
+         e->res = rt->res; e->frame_id = fid;
+         map_slot[k] = fid;
+      }
+      memcpy(patched_code, p->code, p->n_instr * 4 * sizeof(uint32_t));
+      for (uint32_t n = 0; n < p->n_instr; n++) {
+         if ((patched_code[4 * n] & 0xFFu) == TTR_OP_TEX) {
+            const uint32_t s = patched_code[4 * n + 3];
+            if (s < t->draw_n_tex)
+               patched_code[4 * n + 3] = map_slot[s];
+         }
+      }
+      code_ptr = patched_code;
+   }
+   const ttr_shader_desc desc = {code_ptr, p->n_instr, consts, p->n_consts, p->num_inputs, p->num_regs, p->out_reg, p->fragcoord_reg};
    t->shader_id = t->api.frame_shader(t->ctx, &desc);
    if (!t->shader_id)
       return "fragment shader program does not fit the frame";
@@ -1105,5 +1497,12 @@ lp_tensix_bind_framebuffer(struct lp_tensix *t, const struct pipe_framebuffer_st
 bool
 lp_tensix_references(const struct lp_tensix *t, const struct pipe_resource *resource)
 {
-   return t && t->state != FRAME_NONE && (resource == t->cbuf || resource == t->zbuf);
+   if (!t || t->state == FRAME_NONE)
+      return false;
+   if (resource == t->cbuf || resource == t->zbuf)
+      return true;
+   for (unsigned i = 0; i < t->frame_n_tex; i++)
+      if (t->frame_tex[i].res == resource)
+         return true;
+   return false;
 }

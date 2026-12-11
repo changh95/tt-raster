@@ -46,7 +46,19 @@ constexpr uint32_t kMaxRegs = 61;          // vector registers: rows of the thre
 constexpr uint32_t kMaxConsts = 1024;      // scalars in the constant table
 constexpr uint32_t kMaxInstructions = 1024;
 constexpr uint32_t kMaxInputs = 32;        // varying components (eight vec4)
+constexpr uint32_t kMaxTextures = 16;      // 2D RGBA8 texture samplers per frame
 constexpr uint32_t kInstrWords = 4;
+
+enum TexWrap : uint32_t {
+    kWrapRepeat = 0,
+    kWrapClamp = 1,
+    kWrapMirror = 2,
+};
+
+enum TexFilter : uint32_t {
+    kFilterNearest = 0,
+    kFilterLinear = 1,
+};
 
 enum Op : uint32_t {
     kOpNop = 0,
@@ -72,6 +84,7 @@ enum Op : uint32_t {
     kOpCmp,
     kOpSel,
     kOpKill,
+    kOpTex,   // r[dst..dst+3] = sample2D(sampler=c, u=a, v=b) in RGBA [0, 1]
     kOpCount,
 };
 
@@ -82,17 +95,20 @@ constexpr uint32_t kSrcConst = 1u << 12;
 constexpr uint32_t kSrcNeg = 1u << 13;
 constexpr uint32_t kSrcAbs = 1u << 14;
 
-// Number of source operands an opcode reads (the rest must be zero), and whether it writes a register.
+// Number of source operands an opcode reads (the rest must be zero, except kOpTex whose word c is raw sampler index),
+// and whether it writes a register.
 constexpr uint32_t op_sources(uint32_t op) {
     switch (op) {
         case kOpMov: case kOpFrc: case kOpFlr: case kOpRcp: case kOpRsq: case kOpSqrt: case kOpEx2: case kOpLg2:
         case kOpSin: case kOpCos: case kOpKill: return 1;
-        case kOpAdd: case kOpMul: case kOpMin: case kOpMax: case kOpSlt: case kOpSge: case kOpSeq: case kOpSne: return 2;
+        case kOpAdd: case kOpMul: case kOpMin: case kOpMax: case kOpSlt: case kOpSge: case kOpSeq: case kOpSne:
+        case kOpTex: return 2;
         case kOpMad: case kOpCmp: case kOpSel: return 3;
         default: return 0;
     }
 }
 constexpr bool op_writes(uint32_t op) { return op != kOpNop && op != kOpKill; }
+constexpr uint32_t op_write_count(uint32_t op) { return op == kOpTex ? 4u : (op_writes(op) ? 1u : 0u); }
 
 constexpr uint32_t make_word0(uint32_t op, uint32_t flags, uint32_t dst) { return op | (flags << 8) | (dst << 16); }
 constexpr uint32_t instr_op(uint32_t w0) { return w0 & 0xFFu; }
