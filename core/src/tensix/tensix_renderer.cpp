@@ -600,6 +600,24 @@ DeviceFrame TensixRenderer::render_impl(
             words[base + kHdrPages] = block_pages;
             put_float(words, base + kHdrCx, static_cast<float>(tx * kTileSize + kTileSize / 2));
             put_float(words, base + kHdrCy, static_cast<float>(ty * kTileSize + kTileSize / 2));
+            if (shaded) {
+                uint32_t vis_count = 0, vis_pages = 0;
+                for (size_t i = 0; i < entries.size() && vis_count < kVisMaxRecords; i++) {
+                    const SetupTriangle& tri = setup.tris[entries[i].tri];
+                    if (tri.blend != BlendMode::None) break;
+                    if (tri.shader != 0 && frame.shaders[tri.shader - 1].uses_kill()) break;
+                    const uint32_t pg = position[i] / kRecordsPerPage + 1u;
+                    if (pg > kVisMaxPages) break;
+                    vis_count++;
+                    vis_pages = pg;
+                }
+                if (vis_count < 2u) {
+                    vis_count = 0u;
+                    vis_pages = 0u;
+                }
+                words[base + kHdrVisCount] = vis_count;
+                words[base + kHdrVisPages] = vis_pages;
+            }
             for (size_t i = 0; i < entries.size(); i++) {
                 const SetupTriangle& tri = setup.tris[entries[i].tri];
                 uint64_t vc[2] = {0, 0};
@@ -704,7 +722,11 @@ DeviceFrame TensixRenderer::render_impl(
                 CircularBufferConfig(pages * kPageBytes, {{idx, tt::DataFormat::Float32}}).set_page_size(idx, kPageBytes));
         };
         make_cb(tt::CBIndex::c_0, 4);
-        if (shaded) make_cb(tt::CBIndex::c_1, kMaxTablePages);
+        if (shaded) {
+            make_cb(tt::CBIndex::c_1, kMaxTablePages);
+            make_cb(tt::CBIndex::c_2, kVisMaxPages);
+            make_cb(tt::CBIndex::c_3, 2);
+        }
         for (uint32_t bit = 0; bit < 5; bit++) {
             if (mask & (1u << bit)) {
                 make_cb(static_cast<tt::CBIndex>(static_cast<uint32_t>(tt::CBIndex::c_16) + bit), 2);

@@ -180,7 +180,8 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    auto mesh = tt::tt_metal::distributed::MeshDevice::create_unit_mesh(0);
+    auto mesh = tt::tt_metal::distributed::MeshDevice::create_unit_mesh(
+        0, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, tt::tt_metal::DispatchCoreConfig{}, {}, 1280 * 1024);
     TensixRenderer renderer(mesh);
     const auto cores = renderer.worker_cores();
     bool all_ok = true;

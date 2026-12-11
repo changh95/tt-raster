@@ -268,7 +268,8 @@ int main(int argc, char** argv) {
         return all_ok ? 0 : 1;
     }
 
-    auto mesh = tt::tt_metal::distributed::MeshDevice::create_unit_mesh(0);
+    auto mesh = tt::tt_metal::distributed::MeshDevice::create_unit_mesh(
+        0, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, tt::tt_metal::DispatchCoreConfig{}, {}, 1280 * 1024);
     TensixRenderer renderer(mesh);
     std::vector<tt::tt_metal::CoreCoord> cores = renderer.worker_cores();
     if (n_cores > 0 && n_cores < cores.size()) cores.resize(n_cores);

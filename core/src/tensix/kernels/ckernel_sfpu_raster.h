@@ -54,7 +54,7 @@ inline void raster_clear_tile(float clear_depth, float cr, float cg, float cb, f
 #else
         (void)cr; (void)cg; (void)cb; (void)ca; (void)clear_packed;
 #endif
-#if (RASTER_PLANE_MASK & 4) || defined(RASTER_COVER_COUNT)
+#if (RASTER_PLANE_MASK & 4) || defined(RASTER_COVER_COUNT) || defined(RASTER_SHADERS)
         sfpi::dst_reg[kSlotId * kVectors + v] = 0.0f;
 #endif
     }

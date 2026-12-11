@@ -474,3 +474,36 @@ All verified bit-identical across the full 1-chip acceptance suite (`scripts/tes
 | Track I 1,024 × 96 × 96 `depth, shape, rgb, normal` | 104.3 ms | — | **95.8 ms** | **1.09×** |
 | Track S 3DGS trained roadway `.ply` (228k, 1280 × 720, excl. proj) | 204.2 ms (56.4 dB) | 196.3 ms | **12.4–13.7 ms** (104.10 dB; 15–17× vs 32T CPU) | **14.9–16.5×** |
 
+### Host A optimization pass 3 (2026-12-12): In-L1 Visibility Buffer (TBDR), 2-vector lockstep shaders, `worker_l1_size` expansion & Spike F2 software texture unit
+
+All renderer changes verified bit-identical across the full 1-chip acceptance suite (`scripts/test.sh` 17/17, `scripts/test_device.sh`, `scripts/test_python.sh`, `scripts/test_serverd.sh`, `scripts/test_pool.sh`, and Mesa 26.3.0 `vk_offscreen` pixel diff: `max_err=0, diff_bytes=0/921600`):
+1. **In-L1 Visibility Buffer (Hybrid TBDR) (`raster_layout.h`, `ckernel_sfpu_shader.h`, `compute.cpp`, `tensix_renderer.cpp`):** for opaque shaded frames, leading non-blended, non-`Kill` records (up to `kVisMaxRecords = 1024` spanning `kVisMaxPages = 32` / 128 KiB L1 scratch in `c_2`, metadata in `c_3`) execute in two passes per tile: Pass 1 (`raster_vis_shader`) resolves only edges and depth, writing `-float(r + 1)` into `kSlotId` (Dest slot 7); after `ckernel::tensix_sync()`, TRISC1 scans `kSlotId` directly via Blackhole Dest MMIO (`0xFFBD8000`) to build exact per-record 32-bit surviving vector masks; Pass 2 shades only surviving records on only surviving vectors (with `depth_write = 0`), followed seamlessly by Pass 3 forward shading for any trailing transparent or discard records.
+2. **2-vector lockstep compiled shaders (`shader_codegen.cpp`, `ckernel_sfpu_shader.h`):** compiles paired `sh_prog_i_x2` variants (64 pixels in lockstep using split Dest scratch `kPairRegStride = 31` + interleaved `sh_frc_any_x2`/`sh_floor_any_x2`) to hide 2-cycle SFPU latency and halve loop/immediate overhead on non-culled shaded work (such as alpha-blended layers or single-layer passes).
+3. **`worker_l1_size` kernel config buffer expansion (`multichip.cpp`, `ttr_device.cpp`, `ttr_shader_fuzz.cpp`, `ttr_shader_ops.cpp`, `shader_codegen.h`):** passes `worker_l1_size = 1280 * 1024` when opening the mesh, expanding Blackhole's L1 kernel config buffer from ~69 KiB to ~217 KiB (3.1× shader text capacity; `CodegenOptions::max_code_bytes` raised from 36 KiB to 64 KiB).
+
+| Workload (Host A, 1 × p150a, 120 cores) | Host A baseline | Pass 2 | Pass 3 (now) | Speedup vs baseline (vs 32T CPU) |
+| --- | --- | --- | --- | --- |
+| Direct `libttraster` 1080p ALU (compiled L2, 134 instr): 4 layers | 8.12 ms | 6.09 ms | **4.89–5.96 ms** (168–204 FPS) | **1.36–1.66×** (1.8–2.1× vs 32T lavapipe) |
+| Direct `libttraster` 1080p ALU: 8 layers | 13.79 ms | 9.92 ms | **5.76–6.46 ms** (155–174 FPS) | **2.13–2.39×** (2.6–2.9× vs 32T lavapipe) |
+| Direct `libttraster` 1080p ALU: 16 layers | 22.11 ms | 16.28 ms | **5.48–6.91 ms** (145–182 FPS) | **3.20–4.03×** (4.5–5.7× vs 32T lavapipe) |
+| Direct `libttraster` 1080p ALU: 32 layers (dev kernel) | 39.64 ms (dev 32.3 ms) | 27.61 ms | **7.25–8.66 ms** (dev **1.8 ms**; 116–138 FPS) | **4.58–5.47× frame / 17.9× dev** (**7.1–8.5× vs 32T lavapipe** `61.89 ms`) |
+| Direct `libttraster` 1080p ALU: 32 layers alpha-blended (no VisBuf, pure 2-vec lockstep) | 39.64 ms opaque (dev 32.3 ms) | — | **31.03 ms** (dev **23.4 ms** with blending ON) | **1.38× dev** even with blending enabled |
+| Mesa 26.3.0 `lavapipe` + p150a 1080p ALU: 4 / 8 / 16 / 32 layers | 14.02 / 20.02 / 30.44 / 52.31 ms | 12.56 / 15.05 / 22.96 / 38.59 ms | **10.03 / 9.67 / 11.05 / 13.17 ms** (76–103 FPS) | **1.40–3.97×** (**4.61× vs 32T Mesa 26.3.0 lavapipe** `60.74 ms` at 32L) |
+| Core 1080p `shader` scene (`ttr_multichip`) | 5.12 ms | 4.63 ms | **3.74 ms** (`0/0` mismatch) | **1.37×** |
+| Track I 1,024 × 96 × 96 per-pixel lit `rgb` (40-instr PBR+sRGB shader, 323,584 tris) | 84.6 ms (dev 47.3 ms) | — | **38.4 ms** (dev **~4.5 ms**) | **2.20× frame / ~10× dev** |
+
+### Spike F2: redesigned Blackhole software texture unit (`core/spikes/f_texel/spike_f2.cpp`)
+
+Overturns the earlier Spike F texture kill-gate result by enabling the Baby RISC-V L0 data cache (`set_l1_data_cache<true>()`), using non-volatile texture pointers, pairing both data-movement cores (`BRISC` on NoC 0 + `NCRISC` on NoC 1), storing 2048 × 2048 RGBA8 (16 MiB) GDDR6 textures as 32 × 32 (4 KiB) macro-tiles micro-swizzled in 2 × 2 Morton blocks (16 B = 1 L0 line), caching 1.0 MiB/core in L1 (**120 MiB chip-wide**) with 2-cycle private local-RAM (`0xFFB0_0000`) tag directories and Morton LUTs, and emitting 16 B coalesced `{c00, c10, c01, c11}` gather stores (verified in RISC-V ELF disassembly). Measured on Host A (1 × p150a, 120 cores @ 1.35 GHz, 37°-rotated 1:1 affine UV Jacobian):
+
+| Configuration (`spike_f2`) | Cores | Cycles / pixel | Per core (Mpix/s) | Chip total (Gpix/s) | Misses / core | vs Spike F |
+| --- | --- | --- | --- | --- | --- | --- |
+| L1 256 × 256 nearest (dual DM, L0 + Morton) | 120 | 12.01 | 112.4 | **13.49** | 0 | 1.50× |
+| L1 256 × 256 bilinear `lerp8` (pure RISC-V, 0 SFPU) | 120 | 53.17 | 25.4 | **3.05** | 0 | 1.69× |
+| L1 256 × 256 bilinear gather 16 B (for SFPU) | 120 | 30.56 | 44.2 | **5.30** | 0 | 2.52× |
+| DRAM 2K nearest (1 core, 1 MiB L1 cache) | 1 | 16.53 | 81.7 | 0.08 | 1,086 | — |
+| DRAM 2K bilinear gather 16 B (1 core, 1 MiB L1) | 1 | 28.13 | 48.0 | 0.05 | 1,088 | — |
+| **DRAM 2K nearest (all cores, 120 MiB L1 cache)** | 120 | 16.59 | 81.4 | **9.77** | 1,028 | **18.4×** (99.6% scaling) |
+| **DRAM 2K bilinear `lerp8` (all cores, 120 MiB L1)** | 120 | 55.80 | 24.2 | **2.90** | 1,053 | **5.5–24×** |
+| **DRAM 2K bilinear gather 16 B (all cores, 120 MiB L1)** | 120 | 28.21 | 47.9 | **5.74** | 1,053 | **10.8–48×** (**1.91× vs 64T `llvmpipe`** `3.0 Gpix/s`) |
+

@@ -303,7 +303,8 @@ int main(int argc, char** argv) {
     if (chips > 1) {
         multi = std::make_unique<MultiChipRenderer>(chips);
     } else {
-        mesh = tt::tt_metal::distributed::MeshDevice::create_unit_mesh(0);
+        mesh = tt::tt_metal::distributed::MeshDevice::create_unit_mesh(
+            0, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, tt::tt_metal::DispatchCoreConfig{}, {}, 1280 * 1024);
         renderer = std::make_unique<TensixRenderer>(mesh);
         cores = renderer->worker_cores();
     }

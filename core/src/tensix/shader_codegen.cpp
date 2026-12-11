@@ -28,7 +28,7 @@ struct Writer {
 
 // `sfpi::vFloat <name> = operand;` with the modifiers (absolute value first, then negate). `local` is the name of the local variable
 // that holds the register's value (or hoisted constant), or empty: then it is read from its Dest row or cached scalar constant.
-void operand(Writer& w, const char* name, uint32_t word, const std::string& local, const std::string& const_local) {
+void operand(Writer& w, const char* name, uint32_t word, const std::string& local, const std::string& const_local, uint32_t reg_off = 0) {
     const uint32_t idx = word & kSrcIndexMask;
     const bool has_mod = (word & (kSrcAbs | kSrcNeg)) != 0;
     if (word & kSrcConst) {
@@ -48,7 +48,7 @@ void operand(Writer& w, const char* name, uint32_t word, const std::string& loca
         }
         w.line("        sfpi::vFloat %s = %s;", name, local.c_str());
     } else {
-        w.line("        sfpi::vFloat %s = sfpi::dst_reg[kRegBase + %u];", name, idx);
+        w.line("        sfpi::vFloat %s = sfpi::dst_reg[kRegBase + %u];", name, reg_off + idx);
     }
     if (word & kSrcAbs) w.line("        %s = sfpi::abs(%s);", name, name);
     if (word & kSrcNeg) w.line("        %s = -%s;", name, name);
@@ -232,6 +232,170 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level) 
     w.line("");
 }
 
+bool interleaved_x2_op(uint32_t op) {
+    return op == kOpMov || op == kOpAdd || op == kOpMul || op == kOpMad || op == kOpFrc || op == kOpFlr;
+}
+
+uint32_t need_x2(uint32_t op) {
+    switch (op) {
+        case kOpMov: return 3;
+        case kOpAdd: case kOpMul: return 4;
+        case kOpMad: return 5;
+        case kOpFrc: case kOpFlr: return 6;  // x0, x1, t0, t1, m/e0 -> leaves 1 LREG for a shared constant
+        default: return op_sources(op) + temporaries(op) + (op_writes(op) ? 1 : 0);  // sequential v0 then v1
+    }
+}
+
+// Emit a 2-vector lockstep variant (64 pixels) for shaders with num_regs <= 30 and no Kill:
+// interleaves Add/Mul/Mad/Frc/Flr across vectors 0 and 1 to hide 2-cycle SFPU latency and shares
+// hoisted constants across both vectors. Dest slots for vector 1 are offset by kPairRegStride (31).
+void program_x2(Writer& w, const ShaderProgram& p, uint32_t index) {
+    const size_t n_instr = p.code.size();
+    const size_t n_consts = p.consts.size();
+    w.line("// Program %u (2-vector lockstep): %zu instructions, %u registers.", index, n_instr, p.num_regs);
+    w.line("__attribute__((always_inline)) inline void sh_prog_%u_x2(const ShTri& s) {", index);
+    w.line("    using namespace ttr::shader;");
+
+    std::vector<std::array<int32_t, 3>> reaching(n_instr, {-1, -1, -1});
+    std::vector<int32_t> last_use(n_instr, -1), def_of(p.num_regs, -1);
+    std::vector<bool> live_out(n_instr, false), fusible(n_instr, false);
+    std::vector<int32_t> c_first(n_consts, -1), c_last(n_consts, -1);
+    std::vector<uint32_t> c_uses(n_consts, 0);
+
+    for (size_t n = 0; n < n_instr; n++) {
+        const uint32_t* in = p.code[n].w;
+        const uint32_t op = instr_op(in[0]);
+        for (uint32_t k = 0; k < op_sources(op); k++) {
+            if (in[1 + k] & kSrcConst) {
+                const uint32_t ci = in[1 + k] & kSrcIndexMask;
+                if (ci < n_consts) {
+                    if (c_first[ci] < 0) c_first[ci] = static_cast<int32_t>(n);
+                    c_last[ci] = static_cast<int32_t>(n);
+                    c_uses[ci]++;
+                }
+                continue;
+            }
+            const uint32_t r = in[1 + k] & kSrcIndexMask;
+            reaching[n][k] = r < def_of.size() ? def_of[r] : -1;
+            if (reaching[n][k] >= 0) last_use[static_cast<size_t>(reaching[n][k])] = static_cast<int32_t>(n);
+            if (reaching[n][k] >= 0 && (op == kOpAdd || (op == kOpMad && k == 2))) fusible[static_cast<size_t>(reaching[n][k])] = true;
+        }
+        if (op_writes(op) && instr_dst(in[0]) < def_of.size()) def_of[instr_dst(in[0])] = static_cast<int32_t>(n);
+    }
+    for (uint32_t c = 0; c < 4; c++) {
+        if (p.out_reg + c < def_of.size() && def_of[p.out_reg + c] >= 0) live_out[static_cast<size_t>(def_of[p.out_reg + c])] = true;
+    }
+
+    // Reserve LREGs: hoist shared constants first (1 LREG serves 64 pixels!), then allocate 2-LREG local pairs.
+    std::vector<int32_t> room(n_instr), across(n_instr, 0);
+    for (size_t n = 0; n < n_instr; n++) {
+        room[n] = static_cast<int32_t>(kLocalRegisters) - static_cast<int32_t>(need_x2(instr_op(p.code[n].w[0])));
+    }
+    std::vector<bool> const_local(n_consts, false), local(n_instr, false);
+    std::vector<size_t> c_order;
+    for (size_t ci = 0; ci < n_consts; ci++) {
+        if (c_uses[ci] >= 2 && c_first[ci] < c_last[ci]) c_order.push_back(ci);
+    }
+    std::stable_sort(c_order.begin(), c_order.end(), [&](size_t a, size_t b) { return c_uses[a] > c_uses[b]; });
+    for (size_t ci : c_order) {
+        bool fits = true;
+        for (int32_t n = c_first[ci]; n <= c_last[ci] && fits; n++) fits = across[n] + 1 <= room[n];
+        if (!fits) continue;
+        const_local[ci] = true;
+        for (int32_t n = c_first[ci]; n <= c_last[ci]; n++) across[n]++;
+    }
+    std::vector<size_t> order;
+    for (size_t n = 0; n < n_instr; n++) {
+        const uint32_t op = instr_op(p.code[n].w[0]);
+        if (op_writes(op) && last_use[n] > static_cast<int32_t>(n) && !(op == kOpMul && fusible[n])) order.push_back(n);
+    }
+    std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) {
+        return last_use[x] - static_cast<int32_t>(x) < last_use[y] - static_cast<int32_t>(y);
+    });
+    for (size_t d : order) {
+        bool fits = true;
+        for (int32_t n = static_cast<int32_t>(d) + 1; n < last_use[d] && fits; n++) fits = across[n] + 2 <= room[n];
+        if (!fits) continue;
+        local[d] = true;
+        for (int32_t n = static_cast<int32_t>(d) + 1; n < last_use[d]; n++) across[n] += 2;
+    }
+
+    for (size_t ci = 0; ci < n_consts; ci++) {
+        if (c_uses[ci] > 0 && !const_local[ci]) w.line("    const float cf%zu = s.consts[%zu];", ci, ci);
+    }
+    constexpr uint32_t kStride = 31;  // must match kPairRegStride in ckernel_sfpu_shader.h
+    for (size_t n = 0; n < n_instr; n++) {
+        for (size_t ci = 0; ci < n_consts; ci++) {
+            if (const_local[ci] && c_first[ci] == static_cast<int32_t>(n)) {
+                w.line("    sfpi::vFloat kc%zu = s.consts[%zu];", ci, ci);
+            }
+        }
+        const uint32_t* in = p.code[n].w;
+        const uint32_t op = instr_op(in[0]);
+        const uint32_t sources = op_sources(op);
+        const bool sat = (instr_flags(in[0]) & kFlagSat) != 0;
+        const std::string d0 = "d" + std::to_string(n) + "_0";
+        const std::string d1 = "d" + std::to_string(n) + "_1";
+        w.line("    // %zu", n);
+        if (op_writes(op)) {
+            if (needs_zero_init(op)) {
+                w.line("    sfpi::vFloat %s = 0.0f;", d0.c_str());
+                w.line("    sfpi::vFloat %s = 0.0f;", d1.c_str());
+            } else {
+                w.line("    sfpi::vFloat %s;", d0.c_str());
+                w.line("    sfpi::vFloat %s;", d1.c_str());
+            }
+        }
+        auto emit_src = [&](const char* nm, uint32_t k, uint32_t vec) {
+            const int32_t from = reaching[n][k];
+            const uint32_t ci = in[1 + k] & kSrcIndexMask;
+            const std::string cloc = (in[1 + k] & kSrcConst) && ci < n_consts && const_local[ci] ? "kc" + std::to_string(ci) : std::string();
+            const std::string loc = from >= 0 && local[static_cast<size_t>(from)]
+                                        ? ("d" + std::to_string(from) + (vec == 0 ? "_0" : "_1"))
+                                        : std::string();
+            operand(w, nm, in[1 + k], loc, cloc, vec == 0 ? 0u : kStride);
+        };
+        if (interleaved_x2_op(op)) {
+            w.line("    {");
+            const char* n0[3] = {"a0", "b0", "c0"};
+            const char* n1[3] = {"a1", "b1", "c1"};
+            for (uint32_t k = 0; k < sources; k++) {
+                emit_src(n0[k], k, 0);
+                emit_src(n1[k], k, 1);
+            }
+            switch (op) {
+                case kOpMov: w.line("        %s = a0; %s = a1;", d0.c_str(), d1.c_str()); break;
+                case kOpAdd: w.line("        %s = a0 + b0; %s = a1 + b1;", d0.c_str(), d1.c_str()); break;
+                case kOpMul: w.line("        %s = a0 * b0; %s = a1 * b1;", d0.c_str(), d1.c_str()); break;
+                case kOpMad: w.line("        %s = a0 * b0 + c0; %s = a1 * b1 + c1;", d0.c_str(), d1.c_str()); break;
+                case kOpFrc: w.line("        sh_frc_any_x2(a0, a1, %s, %s);", d0.c_str(), d1.c_str()); break;
+                case kOpFlr: w.line("        sh_floor_any_x2(a0, a1, %s, %s);", d0.c_str(), d1.c_str()); break;
+                default: break;
+            }
+            if (sat) {
+                w.line("        %s = sh_sat(%s); %s = sh_sat(%s);", d0.c_str(), d0.c_str(), d1.c_str(), d1.c_str());
+            }
+            w.line("    }");
+        } else {
+            const char* names[3] = {"a", "b", "c"};
+            for (uint32_t vec = 0; vec < 2; vec++) {
+                w.line("    {");
+                if (op_writes(op)) w.line("        sfpi::vFloat& d = %s;", vec == 0 ? d0.c_str() : d1.c_str());
+                for (uint32_t k = 0; k < sources; k++) emit_src(names[k], k, vec);
+                w.line("        %s", body(op));
+                if (op_writes(op) && sat) w.line("        d = sh_sat(d);");
+                w.line("    }");
+            }
+        }
+        if (op_writes(op) && (!local[n] || live_out[n])) {
+            w.line("    sfpi::dst_reg[kRegBase + %u] = %s;", instr_dst(in[0]), d0.c_str());
+            w.line("    sfpi::dst_reg[kRegBase + %u] = %s;", kStride + instr_dst(in[0]), d1.c_str());
+        }
+    }
+    w.line("}");
+    w.line("");
+}
+
 }  // namespace
 
 uint32_t estimate_compiled_bytes(const ShaderProgram& p) {
@@ -241,7 +405,7 @@ uint32_t estimate_compiled_bytes(const ShaderProgram& p) {
         uint32_t b = 48;
         switch (op) {
             case kOpMin: case kOpMax: case kOpKill: b = 80; break;
-            case kOpFrc: case kOpFlr: b = 220; break;
+            case kOpFrc: case kOpFlr: b = 180; break;
             case kOpRcp: b = 200; break;
             case kOpRsq: b = 140; break;
             case kOpSqrt: b = 180; break;
@@ -260,6 +424,7 @@ std::string generate_shader_header(const std::vector<ShaderProgram>& programs, c
     Writer w;
     w.line("// Generated by ttr::generate_shader_header (core/src/tensix/shader_codegen.cpp). Included inside namespace ckernel::sfpu.");
     std::vector<uint32_t> chosen;
+    std::vector<uint32_t> chosen_x2;
     uint32_t bytes = 0;
     for (uint32_t i = 0; i < programs.size() && chosen.size() < options.max_programs; i++) {
         if (programs[i].code.size() < options.min_instructions) continue;
@@ -268,12 +433,47 @@ std::string generate_shader_header(const std::vector<ShaderProgram>& programs, c
         bytes += est;
         chosen.push_back(i);
     }
+    // Emit 2-vector lockstep variants when code budget permits (level >= 2, num_regs <= 30, no Kill).
+    // Cap x2 emission at 4 programs / 160 KiB so giant stress-test sets do not stall GCC LTO.
+    if (options.level >= 2) {
+        const uint32_t x2_cap = std::min<uint32_t>(options.max_code_bytes, 160000u);
+        for (uint32_t i : chosen) {
+            if (chosen_x2.size() >= 4) break;
+            const ShaderProgram& p = programs[i];
+            if (p.num_regs > 30 || p.uses_kill()) continue;
+            const uint32_t est_x2 = estimate_compiled_bytes(p) * 2u;
+            if (bytes + est_x2 > x2_cap) continue;
+            bytes += est_x2;
+            chosen_x2.push_back(i);
+        }
+    }
     for (uint32_t i : chosen) program(w, programs[i], i, options.level);
+    for (uint32_t i : chosen_x2) program_x2(w, programs[i], i);
     w.line("__attribute__((always_inline)) inline void sh_dispatch(const ShTri& s) {");
     w.line("    switch (s.prog) {");
     for (uint32_t i : chosen) w.line("        case %u: sh_prog_%u(s); break;", i, i);
     w.line("        default: sh_run(s); break;");
     w.line("    }");
+    w.line("}");
+    w.line("__attribute__((always_inline)) inline bool sh_has_pair(uint32_t prog) {");
+    if (chosen_x2.empty()) {
+        w.line("    (void)prog; return false;");
+    } else {
+        w.line("    switch (prog) {");
+        for (uint32_t i : chosen_x2) w.line("        case %u: return true;", i);
+        w.line("        default: return false;");
+        w.line("    }");
+    }
+    w.line("}");
+    w.line("__attribute__((always_inline)) inline void sh_dispatch_x2(const ShTri& s) {");
+    if (chosen_x2.empty()) {
+        w.line("    (void)s;");
+    } else {
+        w.line("    switch (s.prog) {");
+        for (uint32_t i : chosen_x2) w.line("        case %u: sh_prog_%u_x2(s); break;", i, i);
+        w.line("        default: break;");
+        w.line("    }");
+    }
     w.line("}");
     if (compiled) *compiled = static_cast<uint32_t>(chosen.size());
     return w.out;

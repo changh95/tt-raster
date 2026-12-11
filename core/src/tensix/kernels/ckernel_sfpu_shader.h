@@ -148,6 +148,84 @@ __attribute__((always_inline)) inline sfpi::vFloat sh_frc_any(sfpi::vFloat x) {
     return x;
 }
 
+// 2-vector lockstep fract / floor (64 pixels): interleaves +0, setsgn, +2^23, -2^23 to hide
+// 2-cycle SFPMAD/SFPADD latency and shares the 8388608.0f immediate across both vectors.
+__attribute__((always_inline)) inline void sh_frc_any_x2(
+    sfpi::vFloat x0, sfpi::vFloat x1, sfpi::vFloat& r0, sfpi::vFloat& r1) {
+    x0 = x0 + 0.0f;
+    x1 = x1 + 0.0f;
+    sfpi::vFloat t0 = sfpi::setsgn(x0, 0);
+    sfpi::vFloat t1 = sfpi::setsgn(x1, 0);
+    {
+        sfpi::vFloat m = 8388608.0f;
+        t0 = t0 + m;
+        t1 = t1 + m;
+        t0 = t0 - m;
+        t1 = t1 - m;
+    }
+    {
+        sfpi::vInt e0 = sfpi::exexp(x0);
+        v_if (e0 < 23) {
+            t0 = sfpi::copysgn(t0, x0);
+            v_if (t0 > x0) { t0 = t0 - 1.0f; }
+            v_endif;
+            x0 = x0 - t0;
+        }
+        v_else { x0 = 0.0f; }
+        v_endif;
+    }
+    {
+        sfpi::vInt e1 = sfpi::exexp(x1);
+        v_if (e1 < 23) {
+            t1 = sfpi::copysgn(t1, x1);
+            v_if (t1 > x1) { t1 = t1 - 1.0f; }
+            v_endif;
+            x1 = x1 - t1;
+        }
+        v_else { x1 = 0.0f; }
+        v_endif;
+    }
+    r0 = x0;
+    r1 = x1;
+}
+
+__attribute__((always_inline)) inline void sh_floor_any_x2(
+    sfpi::vFloat x0, sfpi::vFloat x1, sfpi::vFloat& r0, sfpi::vFloat& r1) {
+    x0 = x0 + 0.0f;
+    x1 = x1 + 0.0f;
+    sfpi::vFloat t0 = sfpi::setsgn(x0, 0);
+    sfpi::vFloat t1 = sfpi::setsgn(x1, 0);
+    {
+        sfpi::vFloat m = 8388608.0f;
+        t0 = t0 + m;
+        t1 = t1 + m;
+        t0 = t0 - m;
+        t1 = t1 - m;
+    }
+    {
+        sfpi::vInt e0 = sfpi::exexp(x0);
+        v_if (e0 < 23) {
+            t0 = sfpi::copysgn(t0, x0);
+            v_if (t0 > x0) { t0 = t0 - 1.0f; }
+            v_endif;
+            x0 = t0;
+        }
+        v_endif;
+    }
+    {
+        sfpi::vInt e1 = sfpi::exexp(x1);
+        v_if (e1 < 23) {
+            t1 = sfpi::copysgn(t1, x1);
+            v_if (t1 > x1) { t1 = t1 - 1.0f; }
+            v_endif;
+            x1 = t1;
+        }
+        v_endif;
+    }
+    r0 = x0;
+    r1 = x1;
+}
+
 // 1/x for any non-zero x: the sign is handled here, the magnitude by the Newton-refined reciprocal estimate.
 __attribute__((always_inline)) inline sfpi::vFloat sh_rcp(sfpi::vFloat x) {
     sfpi::vFloat ax = sfpi::abs(x);
@@ -328,12 +406,20 @@ __attribute__((always_inline)) inline void sh_run(const ShTri& s) {
     }
 }
 
-// Shaders compiled to straight SFPI (core/src/tensix/shader_codegen.cpp): the generated header defines sh_dispatch(), which runs the
-// compiled program the triangle record names and the interpreter for programs that were not compiled. Without it, the interpreter.
+// Paired 2-vector Dest scratch layout (for compiled shaders with num_regs <= 30 and no Kill):
+// vector 0 uses registers [0..29] + kill slot 30, vector 1 uses [31..60] + kill slot 61 (max row 64+61+30=155 < 160).
+constexpr uint32_t kPairRegStride = 31;
+constexpr uint32_t kPairKill0 = 30;
+constexpr uint32_t kPairKill1 = 61;
+
+// Shaders compiled to straight SFPI (core/src/tensix/shader_codegen.cpp): the generated header defines sh_dispatch(),
+// sh_has_pair(), and sh_dispatch_x2() for 2-vector lockstep execution. Without it, the interpreter.
 #ifdef RASTER_COMPILED_SHADERS
 #include "shader_compiled.h"
 #else
 __attribute__((always_inline)) inline void sh_dispatch(const ShTri& s) { sh_run(s); }
+__attribute__((always_inline)) inline bool sh_has_pair(uint32_t) { return false; }
+__attribute__((always_inline)) inline void sh_dispatch_x2(const ShTri&) {}
 #endif
 
 // Quantize like core/src/ttraster/frame.cpp (see raster_quantize) and pack R in the low byte.
@@ -353,11 +439,12 @@ __attribute__((always_inline)) inline sfpi::vFloat sh_unpack(sfpi::vUInt packed,
 
 // The fragment colour in registers out..out+3, written to the packed colour, blended with it if the triangle blends
 // (ttr::blend_channel, core/src/ttraster/tile.h).
-__attribute__((always_inline)) inline void sh_write_colour(const ShTri& s) {
-    const uint32_t o = kRegBase + s.out_reg;
+template <uint32_t REG_OFF, uint32_t VEC_OFF>
+__attribute__((always_inline)) inline void sh_write_colour_at(const ShTri& s) {
+    const uint32_t o = kRegBase + REG_OFF + s.out_reg;
     if (!s.blend) {
         sfpi::vFloat r = sfpi::dst_reg[o], g = sfpi::dst_reg[o + 1], b = sfpi::dst_reg[o + 2], a = sfpi::dst_reg[o + 3];
-        sfpi::dst_reg[kSlotR * kVectors] = sh_pack(r, g, b, a);
+        sfpi::dst_reg[kSlotR * kVectors + VEC_OFF] = sh_pack(r, g, b, a);
         return;
     }
     sfpi::vFloat sa = sh_sat(sfpi::dst_reg[o + 3]);
@@ -367,39 +454,43 @@ __attribute__((always_inline)) inline void sh_write_colour(const ShTri& s) {
 #pragma GCC unroll 4
     for (uint32_t ch = 0; ch < 4; ch++) {
         sfpi::vFloat c = sh_sat(sfpi::dst_reg[o + ch]);
-        sfpi::vFloat d = sh_unpack(sfpi::vUInt(sfpi::dst_reg[kSlotR * kVectors]), ch);
+        sfpi::vFloat d = sh_unpack(sfpi::vUInt(sfpi::dst_reg[kSlotR * kVectors + VEC_OFF]), ch);
         sfpi::vFloat bb = c * s.kb_s + sfpi::dst_reg[kRegBase + kTmpB];
         sfpi::vFloat r = c * sfpi::dst_reg[kRegBase + kTmpA] + d * bb;
         acc = acc | (raster_quantize(sh_sat(r)) << (8 * ch));
     }
-    sfpi::dst_reg[kSlotR * kVectors] = acc;
+    sfpi::dst_reg[kSlotR * kVectors + VEC_OFF] = acc;
 }
+
+__attribute__((always_inline)) inline void sh_write_colour(const ShTri& s) { sh_write_colour_at<0, 0>(s); }
 
 // Phase 1 of a vector: the active flag. Lanes inside the triangle (edge tests, unless the whole vector is inside) that pass the
 // depth test get 0, all others -1.
-__attribute__((always_inline)) inline void sh_depth_pass(const ShTri& s, sfpi::vFloat dx, sfpi::vFloat dy) {
+template <uint32_t VEC_OFF, uint32_t KILL_REG>
+__attribute__((always_inline)) inline void sh_depth_pass_at(const ShTri& s, sfpi::vFloat dx, sfpi::vFloat dy) {
     sfpi::vFloat z = s.zx * dx + (s.zy * dy + s.zc);
-    sfpi::vFloat zo = sfpi::dst_reg[kSlotZ * kVectors];
+    sfpi::vFloat zo = sfpi::dst_reg[kSlotZ * kVectors + VEC_OFF];
     if (s.depth_func == 2u) { zo = 3.0e38f; }   // depth test off
     if (s.depth_func == 1u) {
-        v_if (z <= zo) { sfpi::dst_reg[kRegBase + kKillReg] = 0.0f; }
+        v_if (z <= zo) { sfpi::dst_reg[kRegBase + KILL_REG] = 0.0f; }
         v_endif;
     } else {
-        v_if (z < zo) { sfpi::dst_reg[kRegBase + kKillReg] = 0.0f; }
+        v_if (z < zo) { sfpi::dst_reg[kRegBase + KILL_REG] = 0.0f; }
         v_endif;
     }
 }
 
-__attribute__((always_inline)) inline void sh_active_partial(const ShTri& s) {
-    sfpi::dst_reg[kRegBase + kKillReg] = -1.0f;
-    sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
-    sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
+template <uint32_t VEC_OFF, uint32_t KILL_REG>
+__attribute__((always_inline)) inline void sh_active_partial_at(const ShTri& s) {
+    sfpi::dst_reg[kRegBase + KILL_REG] = -1.0f;
+    sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors + VEC_OFF];
+    sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors + VEC_OFF];
     sfpi::vFloat e0 = s.a0 * dx + (s.b0 * dy + s.c0);
     v_if (e0 >= 0.0f) {
         sfpi::vFloat e1 = s.a1 * dx + (s.b1 * dy + s.c1);
         v_if (e1 >= 0.0f) {
             sfpi::vFloat e2 = s.a2 * dx + (s.b2 * dy + s.c2);
-            v_if (e2 >= 0.0f) { sh_depth_pass(s, dx, dy); }
+            v_if (e2 >= 0.0f) { sh_depth_pass_at<VEC_OFF, KILL_REG>(s, dx, dy); }
             v_endif;
         }
         v_endif;
@@ -407,15 +498,70 @@ __attribute__((always_inline)) inline void sh_active_partial(const ShTri& s) {
     v_endif;
 }
 
-__attribute__((always_inline)) inline void sh_active_full(const ShTri& s) {
+template <uint32_t VEC_OFF, uint32_t KILL_REG>
+__attribute__((always_inline)) inline void sh_active_full_at(const ShTri& s) {
     if (s.depth_func == 2u) {
-        sfpi::dst_reg[kRegBase + kKillReg] = 0.0f;
+        sfpi::dst_reg[kRegBase + KILL_REG] = 0.0f;
         return;
     }
-    sfpi::dst_reg[kRegBase + kKillReg] = -1.0f;
-    sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
-    sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
-    sh_depth_pass(s, dx, dy);
+    sfpi::dst_reg[kRegBase + KILL_REG] = -1.0f;
+    sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors + VEC_OFF];
+    sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors + VEC_OFF];
+    sh_depth_pass_at<VEC_OFF, KILL_REG>(s, dx, dy);
+}
+
+__attribute__((always_inline)) inline void sh_active_partial(const ShTri& s) { sh_active_partial_at<0, kKillReg>(s); }
+__attribute__((always_inline)) inline void sh_active_full(const ShTri& s) { sh_active_full_at<0, kKillReg>(s); }
+
+template <uint32_t REG_OFF, uint32_t VEC_OFF>
+__attribute__((always_inline)) inline void sh_load_inputs_at(const ShTri& s) {
+    sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors + VEC_OFF];
+    sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors + VEC_OFF];
+    if (s.persp) {
+        sfpi::vFloat q = raster_reciprocal(s.wx * dx + (s.wy * dy + s.wc));
+        for (uint32_t k = 0; k < s.n_in; k++) {
+            const volatile float* p = k < 4 ? s.rec + ttr::layout::kColor + 3 * k : s.rec + 32 + 3 * (k - 4);
+            sfpi::dst_reg[kRegBase + REG_OFF + k] = (p[1] * dx + (p[2] * dy + p[0])) * q;
+        }
+    } else {
+        for (uint32_t k = 0; k < s.n_in; k++) {
+            const volatile float* p = k < 4 ? s.rec + ttr::layout::kColor + 3 * k : s.rec + 32 + 3 * (k - 4);
+            sfpi::dst_reg[kRegBase + REG_OFF + k] = p[1] * dx + (p[2] * dy + p[0]);
+        }
+    }
+    if (s.fc_reg >= 0) {
+        const uint32_t f = kRegBase + REG_OFF + static_cast<uint32_t>(s.fc_reg);
+        sfpi::dst_reg[f] = dx * 0.0625f + s.cx;
+        sfpi::dst_reg[f + 1] = dy * 0.0625f + s.cy;
+        sfpi::dst_reg[f + 2] = s.zx * dx + (s.zy * dy + s.zc);
+        sfpi::dst_reg[f + 3] = s.wx * dx + (s.wy * dy + s.wc);
+    }
+}
+
+template <uint32_t REG_OFF, uint32_t VEC_OFF, uint32_t KILL_REG>
+__attribute__((always_inline)) inline void sh_commit_at(const ShTri& s) {
+    sfpi::vFloat active = sfpi::dst_reg[kRegBase + KILL_REG];
+    v_if (active >= 0.0f) {
+        if (s.depth_write) {
+            sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors + VEC_OFF];
+            sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors + VEC_OFF];
+            sfpi::dst_reg[kSlotZ * kVectors + VEC_OFF] = s.zx * dx + (s.zy * dy + s.zc);
+        }
+#if (RASTER_PLANE_MASK & 4)
+        sfpi::dst_reg[kSlotId * kVectors + VEC_OFF] = s.id;
+#endif
+        sh_write_colour_at<REG_OFF, VEC_OFF>(s);
+    }
+    v_endif;
+}
+
+// 2-vector lockstep shading: evaluates vector pair (v0, v0+1) simultaneously to hide 2-cycle SFPU latency.
+__attribute__((always_inline)) inline void sh_shade_pair(const ShTri& s) {
+    sh_load_inputs_at<0, 0>(s);
+    sh_load_inputs_at<kPairRegStride, 1>(s);
+    sh_dispatch_x2(s);
+    sh_commit_at<0, 0, kPairKill0>(s);
+    sh_commit_at<kPairRegStride, 1, kPairKill1>(s);
 }
 
 // Phases 2 and 3: inputs, program, then the writes of the lanes that are still active.
@@ -484,25 +630,143 @@ __attribute__((always_inline)) inline void sh_shade(const ShTri& s) {
     v_endif;
 }
 
-// Entry point for the SFPU call macro: one triangle record of a shader frame.
-inline void raster_triangle_shader(const volatile float* rec, const volatile uint32_t* table, float cx, float cy) {
-    ShTri s;
-    load_shader_tri(s, rec, table, cx, cy);
-    const volatile uint32_t* classes = reinterpret_cast<const volatile uint32_t*>(rec) + ttr::layout::kVecClass;
+// Pass 1 of the in-L1 Visibility Buffer (TBDR): resolve edge + depth tests only for an opaque,
+// non-blended, non-discard record, writing negative tag (-float(r + 1)) into kSlotId (Dest slot 7)
+// and updating kSlotZ when depth_write is enabled. Zero varyings or fragment shaders execute here.
+__attribute__((always_inline)) inline void sh_vis_depth(
+    uint32_t depth_func, uint32_t depth_write, float zc, float zx, float zy, float vis_tag, sfpi::vFloat dx, sfpi::vFloat dy) {
+    if (depth_func == 2u) {
+        if (depth_write) { sfpi::dst_reg[kSlotZ * kVectors] = zx * dx + (zy * dy + zc); }
+        sfpi::dst_reg[kSlotId * kVectors] = vis_tag;
+        return;
+    }
+    sfpi::vFloat z = zx * dx + (zy * dy + zc);
+    sfpi::vFloat zo = sfpi::dst_reg[kSlotZ * kVectors];
+    if (depth_func == 1u) {
+        v_if (z <= zo) {
+            if (depth_write) { sfpi::dst_reg[kSlotZ * kVectors] = z; }
+            sfpi::dst_reg[kSlotId * kVectors] = vis_tag;
+        }
+        v_endif;
+    } else {
+        v_if (z < zo) {
+            if (depth_write) { sfpi::dst_reg[kSlotZ * kVectors] = z; }
+            sfpi::dst_reg[kSlotId * kVectors] = vis_tag;
+        }
+        v_endif;
+    }
+}
+
+inline void raster_vis_shader(const volatile float* rec, float vis_tag) {
+    using namespace ttr::layout;
+    const volatile uint32_t* u = reinterpret_cast<const volatile uint32_t*>(rec);
+    const uint32_t flags = u[kFlags];
+    const uint32_t depth_func = (flags >> kDepthFuncShift) & 3u;
+    const uint32_t depth_write = (flags & kFlagDepthWrite) != 0u;
+    const float a0 = rec[0], b0 = rec[1], c0 = rec[2];
+    const float a1 = rec[3], b1 = rec[4], c1 = rec[5];
+    const float a2 = rec[6], b2 = rec[7], c2 = rec[8];
+    const float zc = rec[9], zx = rec[10], zy = rec[11];
+    const volatile uint32_t* classes = u + kVecClass;
     for (uint32_t half = 0; half < 2; half++) {
         uint32_t bits = classes[half];
         for (uint32_t i = 0; i < 16; i++) {
             const uint32_t cls = bits & 3u;
             bits >>= 2;
-            if (cls != 0u) {
-                if (cls == 1u) {
-                    sh_active_partial(s);
+            if (cls == 2u) {
+                if (depth_func == 2u && !depth_write) {
+                    sfpi::dst_reg[kSlotId * kVectors] = vis_tag;
                 } else {
-                    sh_active_full(s);
+                    sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
+                    sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
+                    sh_vis_depth(depth_func, depth_write, zc, zx, zy, vis_tag, dx, dy);
                 }
-                sh_shade(s);   // the only call: one copy of the interpreter
+            } else if (cls == 1u) {
+                sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
+                sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
+                sfpi::vFloat e0 = a0 * dx + (b0 * dy + c0);
+                v_if (e0 >= 0.0f) {
+                    sfpi::vFloat e1 = a1 * dx + (b1 * dy + c1);
+                    v_if (e1 >= 0.0f) {
+                        sfpi::vFloat e2 = a2 * dx + (b2 * dy + c2);
+                        v_if (e2 >= 0.0f) {
+                            sh_vis_depth(depth_func, depth_write, zc, zx, zy, vis_tag, dx, dy);
+                        }
+                        v_endif;
+                    }
+                    v_endif;
+                }
+                v_endif;
             }
             sfpi::dst_reg++;
+        }
+    }
+}
+
+// Entry point for the SFPU call macro: one triangle record of a shader frame.
+// When vis_mask == 0: standard forward shading using record vector classes.
+// When vis_mask != 0: Visibility Buffer Pass 2 — shade only vectors in vis_mask where kSlotId == vis_tag
+// (depth was already resolved in Pass 1). Keeps a single sh_shade() call site so compiled shader code is not duplicated.
+inline void raster_triangle_shader(
+    const volatile float* rec, const volatile uint32_t* table, float cx, float cy, uint32_t vis_mask = 0u, float vis_tag = 0.0f) {
+    ShTri s;
+    load_shader_tri(s, rec, table, cx, cy);
+    if (vis_mask != 0u) {
+        s.depth_write = 0u;  // depth already written in Visibility Pass 1
+    }
+    const bool use_pair = sh_has_pair(s.prog);
+    const volatile uint32_t* classes = reinterpret_cast<const volatile uint32_t*>(rec) + ttr::layout::kVecClass;
+    for (uint32_t half = 0; half < 2; half++) {
+        uint32_t bits = classes[half];
+        uint32_t vm = vis_mask >> (half * 16u);
+        for (uint32_t p = 0; p < 8; p++) {
+            const uint32_t cls0 = bits & 3u;
+            const uint32_t cls1 = (bits >> 2) & 3u;
+            bits >>= 4;
+            const uint32_t vm0 = vm & 1u;
+            const uint32_t vm1 = (vm >> 1) & 1u;
+            vm >>= 2;
+            const bool active0 = vis_mask != 0u ? (vm0 != 0u) : (cls0 != 0u);
+            const bool active1 = vis_mask != 0u ? (vm1 != 0u) : (cls1 != 0u);
+            if (use_pair && active0 && active1) {
+                if (vis_mask != 0u) {
+                    sfpi::dst_reg[kRegBase + kPairKill0] = -1.0f;
+                    sfpi::vFloat c0 = sfpi::dst_reg[kSlotId * kVectors + 0];
+                    v_if (c0 == vis_tag) { sfpi::dst_reg[kRegBase + kPairKill0] = 0.0f; }
+                    v_endif;
+                    sfpi::dst_reg[kRegBase + kPairKill1] = -1.0f;
+                    sfpi::vFloat c1 = sfpi::dst_reg[kSlotId * kVectors + 1];
+                    v_if (c1 == vis_tag) { sfpi::dst_reg[kRegBase + kPairKill1] = 0.0f; }
+                    v_endif;
+                } else {
+                    if (cls0 == 1u) sh_active_partial_at<0, kPairKill0>(s);
+                    else sh_active_full_at<0, kPairKill0>(s);
+                    if (cls1 == 1u) sh_active_partial_at<1, kPairKill1>(s);
+                    else sh_active_full_at<1, kPairKill1>(s);
+                }
+                sh_shade_pair(s);
+                sfpi::dst_reg++;
+                sfpi::dst_reg++;
+                continue;
+            }
+            const uint32_t cls_arr[2] = {cls0, cls1};
+            const bool act_arr[2] = {active0, active1};
+            for (uint32_t lane = 0; lane < 2; lane++) {
+                if (act_arr[lane]) {
+                    if (vis_mask != 0u) {
+                        sfpi::dst_reg[kRegBase + kKillReg] = -1.0f;
+                        sfpi::vFloat cur = sfpi::dst_reg[kSlotId * kVectors];
+                        v_if (cur == vis_tag) { sfpi::dst_reg[kRegBase + kKillReg] = 0.0f; }
+                        v_endif;
+                    } else if (cls_arr[lane] == 1u) {
+                        sh_active_partial(s);
+                    } else {
+                        sh_active_full(s);
+                    }
+                    sh_shade(s);   // the only single-vector call site
+                }
+                sfpi::dst_reg++;
+            }
         }
     }
 }

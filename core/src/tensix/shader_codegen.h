@@ -26,9 +26,9 @@ struct CodegenOptions {
     uint32_t min_instructions = 4;
     // At most this many programs of a frame are compiled (the kernel build time grows with the code), in order.
     uint32_t max_programs = 8;
-    // The compute kernel's code must fit the 70,656 bytes of kernel text of a core together with the interpreter (the build
-    // fails otherwise); a program is compiled only while the estimated size of everything chosen so far stays below this.
-    uint32_t max_code_bytes = 36000;
+    // The compute kernel's code must fit the core's L1 kernel config buffer (~217 KiB with worker_l1_size = 1280 KiB)
+    // together with the interpreter; a program is compiled only while the estimated size stays below this.
+    uint32_t max_code_bytes = 64000;
     // 2: values stay in local registers across instructions while the SFPU's 8 local registers allow it (a lifetime analysis,
     //    estimates of what each helper needs; the kernel may still fail to build). 1: every result goes to its Dest row and
     //    is loaded again (always builds). The renderer tries 2, then 1, then the interpreter.

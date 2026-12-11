@@ -81,8 +81,14 @@ void kernel_main() {
     // The program table: filled once by the reader, never popped. get_tile_address hands the address to the math thread
     // through a mailbox, so that thread starts reading only after the unpack thread has seen the table arrive.
     constexpr auto cb_prog = tt::CBIndex::c_1;
+    constexpr auto cb_vis_rec = tt::CBIndex::c_2;
+    constexpr auto cb_vis_meta = tt::CBIndex::c_3;
     cb_wait_front(cb_prog, table_pages);
     const volatile uint32_t* prog_table = reinterpret_cast<const volatile uint32_t*>(get_tile_address(cb_prog, 0));
+    const uint32_t vis_buf = get_tile_address(cb_vis_rec, 0);
+    const uint32_t vis_meta = get_tile_address(cb_vis_meta, 0);
+    (void)vis_buf;
+    (void)vis_meta;
 #endif
 
     for (uint32_t blk = 0; blk < n_blocks; blk++) {
@@ -95,40 +101,115 @@ void kernel_main() {
         uint32_t n_pages = 1;
 #ifdef RASTER_SHADERS
         float tile_cx = 0.0f, tile_cy = 0.0f;   // the tile centre in window pixels
-        (void)tile_cx;
-        (void)tile_cy;
+        uint32_t vis_count = 0, vis_pages = 0, vis_done = 0;
+        (void)tile_cx; (void)tile_cy; (void)vis_count; (void)vis_pages; (void)vis_done;
 #endif
         for (uint32_t p = 0; p < n_pages; p++) {
             cb_wait_front(cb_tri, 1);
             const uint32_t page = get_tile_address(cb_tri, 0);  // L1 byte address, same on all threads
             const volatile uint32_t* words = reinterpret_cast<const volatile uint32_t*>(page);
             uint32_t first = 0;  // first record slot of this page holding a triangle
+            (void)first;
+            (void)remaining;
             if (p == 0) {
                 remaining = words[kHdrRecords];
 #ifdef RASTER_SHADERS
                 n_pages = words[kHdrPages];
                 tile_cx = word_to_float(words[kHdrCx]);
                 tile_cy = word_to_float(words[kHdrCy]);
+                vis_count = words[kHdrVisCount];
+                vis_pages = words[kHdrVisPages];
+                vis_done = 0;
 #else
                 n_pages = pages_for_records(remaining);
 #endif
                 first = 1;
             }
 #ifdef RASTER_SHADERS
-            // Records take one slot plus their extension slots and never straddle a page; a page whose tail the next
-            // record does not fit in ends with a marker (raster_layout.h).
-            for (uint32_t slot = first; slot < kRecordsPerPage && remaining > 0;) {
-                const volatile float* rec = reinterpret_cast<const volatile float*>(page + slot * kRecordBytes);
-                const uint32_t flags = words[slot * kRecordWords + kFlags];
-                if (flags == kPageEnd) {
-                    break;
+            MATH({
+                uint32_t* vis_mask = reinterpret_cast<uint32_t*>(vis_meta);
+                uint16_t* rec_slot = reinterpret_cast<uint16_t*>(vis_meta + kVisMaxRecords * 4u);
+                if (vis_count > 0u && p < vis_pages) {
+                    // Copy this page into contiguous L1 scratch so Pass 2 can shade surviving records without a second DRAM read.
+                    uint32_t* dst_p = reinterpret_cast<uint32_t*>(vis_buf + p * kPageBytes);
+                    const uint32_t* src_p = reinterpret_cast<const uint32_t*>(page);
+                    for (uint32_t w = 0; w < kTileWords; w += 4) {
+                        dst_p[w + 0] = src_p[w + 0];
+                        dst_p[w + 1] = src_p[w + 1];
+                        dst_p[w + 2] = src_p[w + 2];
+                        dst_p[w + 3] = src_p[w + 3];
+                    }
+                    uint32_t slot = first;
+                    for (; slot < kRecordsPerPage && vis_done < vis_count && remaining > 0;) {
+                        const volatile float* rec = reinterpret_cast<const volatile float*>(page + slot * kRecordBytes);
+                        const uint32_t flags = words[slot * kRecordWords + kFlags];
+                        if (flags == kPageEnd) break;
+                        rec_slot[vis_done] = static_cast<uint16_t>(p * kRecordsPerPage + slot);
+                        SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, raster_vis_shader, 0, VectorMode::RC_custom, rec,
+                            -static_cast<float>(vis_done + 1u));
+                        slot += 1u + ((flags >> kExtShift) & 3u);
+                        vis_done++;
+                        remaining--;
+                    }
+                    if (vis_done == vis_count) {
+                        // Pass 1 complete: wait for SFPU stores, scan Dest slot 7 (kSlotId) via Blackhole MMIO
+                        // to find surviving records and their exact 32-bit vector masks, then run Pass 2 once per visible pixel.
+                        ckernel::tensix_sync();
+                        for (uint32_t r = 0; r < vis_count; r++) vis_mask[r] = 0u;
+                        const volatile uint32_t* vd =
+                            reinterpret_cast<const volatile uint32_t*>(0xFFBD8000u) + ckernel::sfpu::kSlotId * kTileWords;
+                        for (uint32_t f = 0; f < 4u; f++) {
+                            const uint32_t f_base = f << 8;
+                            const uint32_t v_face = f << 3;
+                            for (uint32_t row = 0; row < 16u; row++) {
+                                const uint32_t r_base = f_base | (row << 4);
+                                const uint32_t v_row = v_face | ((row >> 2) << 1);
+                                for (uint32_t col = 0; col < 16u; col++) {
+                                    const uint32_t w = vd[r_base | col];
+                                    if (w & 0x80000000u) {
+                                        const uint32_t exp = ((w >> 23) & 0xFFu) - 127u;
+                                        const uint32_t mant = (w & 0x007FFFFFu) | 0x00800000u;
+                                        const uint32_t ri = (mant >> (23u - exp)) - 1u;
+                                        if (ri < vis_count) vis_mask[ri] |= 1u << (v_row | (col & 1u));
+                                    }
+                                }
+                            }
+                        }
+                        for (uint32_t r = 0; r < vis_count; r++) {
+                            const uint32_t vm = vis_mask[r];
+                            if (vm == 0u) continue;
+                            const volatile float* rec =
+                                reinterpret_cast<const volatile float*>(vis_buf + static_cast<uint32_t>(rec_slot[r]) * kRecordBytes);
+                            SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                                DST_SYNC_MODE, DST_ACCUM_MODE, raster_triangle_shader, 0, VectorMode::RC_custom, rec,
+                                prog_table, tile_cx, tile_cy, vm, -static_cast<float>(r + 1u));
+                        }
+                        // Pass 3 (same page tail): any transparent or discard records following on this page.
+                        for (; slot < kRecordsPerPage && remaining > 0;) {
+                            const volatile float* rec = reinterpret_cast<const volatile float*>(page + slot * kRecordBytes);
+                            const uint32_t flags = words[slot * kRecordWords + kFlags];
+                            if (flags == kPageEnd) break;
+                            SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                                DST_SYNC_MODE, DST_ACCUM_MODE, raster_triangle_shader, 0, VectorMode::RC_custom, rec,
+                                prog_table, tile_cx, tile_cy, 0u, 0.0f);
+                            slot += 1u + ((flags >> kExtShift) & 3u);
+                            remaining--;
+                        }
+                    }
+                } else {
+                    for (uint32_t slot = first; slot < kRecordsPerPage && remaining > 0;) {
+                        const volatile float* rec = reinterpret_cast<const volatile float*>(page + slot * kRecordBytes);
+                        const uint32_t flags = words[slot * kRecordWords + kFlags];
+                        if (flags == kPageEnd) break;
+                        SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, raster_triangle_shader, 0, VectorMode::RC_custom, rec,
+                            prog_table, tile_cx, tile_cy, 0u, 0.0f);
+                        slot += 1u + ((flags >> kExtShift) & 3u);
+                        remaining--;
+                    }
                 }
-                MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
-                    DST_SYNC_MODE, DST_ACCUM_MODE, raster_triangle_shader, 0, VectorMode::RC_custom, rec, prog_table, tile_cx,
-                    tile_cy));
-                slot += 1 + ((flags >> kExtShift) & 3u);
-                remaining--;
-            }
+            });
 #else
             uint32_t n_here = kRecordsPerPage - first;  // records in this page
             if (n_here > remaining) {

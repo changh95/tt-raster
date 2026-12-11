@@ -33,8 +33,11 @@ MultiChipRenderer::MultiChipRenderer(size_t n_chips) {
                                          : (n_chips == 1 && GetNumAvailableDevices() == 1);
     const DispatchCoreConfig dcfg =
         use_eth ? DispatchCoreConfig{DispatchCoreType::ETH} : DispatchCoreConfig{DispatchCoreType::WORKER};
+    // Leave 1280 KiB/core for CBs (we use <256 KiB), expanding the L1 kernel config buffer from 69 KiB to ~217 KiB
+    // so large JIT-compiled GLSL/SPIR-V fragment shaders stay compiled instead of falling back to the interpreter.
+    constexpr size_t kWorkerL1Size = 1280 * 1024;
     auto opened = distributed::MeshDevice::create_unit_meshes(
-        ids, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dcfg);
+        ids, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dcfg, {}, kWorkerL1Size);
     for (int id : ids) {
         meshes_.push_back(opened.at(id));
         renderers_.push_back(std::make_unique<TensixRenderer>(meshes_.back()));
