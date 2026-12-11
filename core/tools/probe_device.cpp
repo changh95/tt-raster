@@ -37,14 +37,17 @@ static void print_device(IDevice* d) {
 int main(int argc, char** argv) {
     std::string mode = "unit";
     int hold_s = 0;
+    bool eth_dispatch = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "unit" || a == "mesh") {
             mode = a;
+        } else if (a == "--eth") {
+            eth_dispatch = true;
         } else if (a == "--hold" && i + 1 < argc) {
             hold_s = std::atoi(argv[++i]);
         } else {
-            std::cerr << "usage: probe_device [unit|mesh] [--hold SECONDS]\n";
+            std::cerr << "usage: probe_device [unit|mesh] [--eth] [--hold SECONDS]\n";
             return 2;
         }
     }
@@ -56,11 +59,15 @@ int main(int argc, char** argv) {
     std::cout << "system mesh shape: " << distributed::SystemMesh::instance().shape() << "\n";
 
     const auto t0 = std::chrono::steady_clock::now();
+    const DispatchCoreConfig dcfg =
+        eth_dispatch ? DispatchCoreConfig{DispatchCoreType::ETH} : DispatchCoreConfig{DispatchCoreType::WORKER};
     std::shared_ptr<distributed::MeshDevice> mesh;
     if (mode == "unit") {
-        mesh = distributed::MeshDevice::create_unit_mesh(0);
+        mesh = distributed::MeshDevice::create_unit_mesh(0, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dcfg);
     } else {
-        mesh = distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
+        mesh = distributed::MeshDevice::create(
+            distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()), DEFAULT_L1_SMALL_SIZE,
+            DEFAULT_TRACE_REGION_SIZE, 1, dcfg);
     }
     const auto t1 = std::chrono::steady_clock::now();
     std::cout << "opened " << mode << " mesh " << mesh->shape() << " with " << mesh->num_devices() << " device(s) in "

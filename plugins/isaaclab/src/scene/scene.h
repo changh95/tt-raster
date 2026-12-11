@@ -128,6 +128,10 @@ struct RenderSlot {
     Frame work_frame;
     std::vector<uint32_t> shape_cache;
     std::vector<std::vector<detail::ScreenTri>> per_world;
+    std::vector<std::vector<uint32_t>> by_world;
+    std::vector<float> ray_scale;
+    uint32_t ray_w = 0, ray_h = 0;
+    double ray_fx = 0, ray_fy = 0;
 };
 
 class Scene {

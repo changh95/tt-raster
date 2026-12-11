@@ -108,25 +108,44 @@ __attribute__((always_inline)) inline sfpi::vFloat sh_floor(sfpi::vFloat x) {
     return r;
 }
 
-// floor for every finite x (the Frc and Flr instructions). sh_floor needs |x| < 2^22 and a +0 in place of -0: the magic
-// constant sum loses the fraction beyond that, and the compare `r > x` reads the sign bit, so with x = -0 it is true and the
-// result would be -1 (found by the random-program test, Frc(-0) was 1). From 2^22 on x has at most one fraction bit, 0.5, the
-// lowest mantissa bit below 2^23, and none from 2^23 on.
+// floor for every finite x (the Flr instruction). Adding +0 turns -0 into +0; for |x| < 2^23,
+// |x| + 2^23 - 2^23 rounds to the nearest integer (ties to even), copysgn restores the sign, and subtracting 1
+// when tmp > x gives floor(x). Every IEEE float with |x| >= 2^23 (exexp >= 23) is already an exact integer.
+// Uses only 3 LREGs total (x, tmp, exp).
 __attribute__((always_inline)) inline sfpi::vFloat sh_floor_any(sfpi::vFloat x) {
     x = x + 0.0f;
-    sfpi::vFloat r = sh_floor(x);
-    sfpi::vFloat ax = sfpi::abs(x);
-    v_if (ax >= 4194304.0f) {
-        r = x;
-        v_if (ax < 8388608.0f) {
-            sfpi::vInt low = sfpi::as<sfpi::vInt>(x) << 31;   // the lowest mantissa bit as the sign
-            v_if (low < 0) { r = x - 0.5f; }
-            v_endif;
-        }
+    sfpi::vFloat tmp = sfpi::setsgn(x, 0);
+    tmp = tmp + 8388608.0f;
+    sfpi::vInt exp = sfpi::exexp(x);
+    tmp = tmp - 8388608.0f;
+    v_if (exp < 23) {
+        tmp = sfpi::copysgn(tmp, x);
+        v_if (tmp > x) { tmp = tmp - 1.0f; }
         v_endif;
+        x = tmp;
     }
     v_endif;
-    return r;
+    return x;
+}
+
+// fract(x) = x - floor(x) for every finite x (the Frc instruction), using only 3 LREGs total.
+__attribute__((always_inline)) inline sfpi::vFloat sh_frc_any(sfpi::vFloat x) {
+    x = x + 0.0f;
+    sfpi::vFloat tmp = sfpi::setsgn(x, 0);
+    tmp = tmp + 8388608.0f;
+    sfpi::vInt exp = sfpi::exexp(x);
+    tmp = tmp - 8388608.0f;
+    v_if (exp < 23) {
+        tmp = sfpi::copysgn(tmp, x);
+        v_if (tmp > x) { tmp = tmp - 1.0f; }
+        v_endif;
+        x = x - tmp;
+    }
+    v_else {
+        x = 0.0f;
+    }
+    v_endif;
+    return x;
 }
 
 // 1/x for any non-zero x: the sign is handled here, the magnitude by the Newton-refined reciprocal estimate.
@@ -263,7 +282,7 @@ __attribute__((always_inline)) inline void sh_run(const ShTri& s) {
             case kOpMad: { SH_A SH_B SH_C d = a * b + c; break; }
             case kOpMin: { SH_A SH_B d = a; v_if (b < a) { d = b; } v_endif; break; }
             case kOpMax: { SH_A SH_B d = a; v_if (b > a) { d = b; } v_endif; break; }
-            case kOpFrc: { SH_A d = a - sh_floor_any(a); break; }
+            case kOpFrc: { SH_A d = sh_frc_any(a); break; }
             case kOpFlr: { SH_A d = sh_floor_any(a); break; }
             case kOpRcp: { SH_A d = sh_rcp(a); break; }
             case kOpRsq: { SH_A d = sh_rsq(sfpi::abs(a)); break; }
@@ -389,6 +408,10 @@ __attribute__((always_inline)) inline void sh_active_partial(const ShTri& s) {
 }
 
 __attribute__((always_inline)) inline void sh_active_full(const ShTri& s) {
+    if (s.depth_func == 2u) {
+        sfpi::dst_reg[kRegBase + kKillReg] = 0.0f;
+        return;
+    }
     sfpi::dst_reg[kRegBase + kKillReg] = -1.0f;
     sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
     sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
@@ -398,26 +421,28 @@ __attribute__((always_inline)) inline void sh_active_full(const ShTri& s) {
 // Phases 2 and 3: inputs, program, then the writes of the lanes that are still active.
 __attribute__((always_inline)) inline void sh_shade(const ShTri& s) {
     using namespace ttr::shader;
-    sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
-    sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
-    sfpi::vFloat z = s.zx * dx + (s.zy * dy + s.zc);
-    sfpi::vFloat wv = s.wx * dx + (s.wy * dy + s.wc);   // interpolated rhw
-    sfpi::vFloat q = 1.0f;
-    if (s.persp) {
-        q = raster_reciprocal(wv);
-    }
-    for (uint32_t k = 0; k < s.n_in; k++) {
-        const volatile float* p = k < 4 ? s.rec + ttr::layout::kColor + 3 * k : s.rec + 32 + 3 * (k - 4);
-        sfpi::vFloat v = p[1] * dx + (p[2] * dy + p[0]);
-        if (s.persp) { v = v * q; }
-        sfpi::dst_reg[kRegBase + k] = v;
-    }
-    if (s.fc_reg >= 0) {
-        const uint32_t f = kRegBase + static_cast<uint32_t>(s.fc_reg);
-        sfpi::dst_reg[f] = dx * 0.0625f + s.cx;
-        sfpi::dst_reg[f + 1] = dy * 0.0625f + s.cy;
-        sfpi::dst_reg[f + 2] = z;
-        sfpi::dst_reg[f + 3] = wv;
+    {
+        sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
+        sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
+        if (s.persp) {
+            sfpi::vFloat q = raster_reciprocal(s.wx * dx + (s.wy * dy + s.wc));
+            for (uint32_t k = 0; k < s.n_in; k++) {
+                const volatile float* p = k < 4 ? s.rec + ttr::layout::kColor + 3 * k : s.rec + 32 + 3 * (k - 4);
+                sfpi::dst_reg[kRegBase + k] = (p[1] * dx + (p[2] * dy + p[0])) * q;
+            }
+        } else {
+            for (uint32_t k = 0; k < s.n_in; k++) {
+                const volatile float* p = k < 4 ? s.rec + ttr::layout::kColor + 3 * k : s.rec + 32 + 3 * (k - 4);
+                sfpi::dst_reg[kRegBase + k] = p[1] * dx + (p[2] * dy + p[0]);
+            }
+        }
+        if (s.fc_reg >= 0) {
+            const uint32_t f = kRegBase + static_cast<uint32_t>(s.fc_reg);
+            sfpi::dst_reg[f] = dx * 0.0625f + s.cx;
+            sfpi::dst_reg[f + 1] = dy * 0.0625f + s.cy;
+            sfpi::dst_reg[f + 2] = s.zx * dx + (s.zy * dy + s.zc);
+            sfpi::dst_reg[f + 3] = s.wx * dx + (s.wy * dy + s.wc);
+        }
     }
 #ifdef RASTER_EXP_SH_COMPILED_K
     // Timing experiment (docs/EVALUATION_GL_VULKAN.md): the chain program of ttr_shader_bench written as straight SFPI, with registers and
@@ -446,8 +471,14 @@ __attribute__((always_inline)) inline void sh_shade(const ShTri& s) {
 #endif
     sfpi::vFloat active = sfpi::dst_reg[kRegBase + kKillReg];
     v_if (active >= 0.0f) {
-        if (s.depth_write) { sfpi::dst_reg[kSlotZ * kVectors] = z; }
+        if (s.depth_write) {
+            sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
+            sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
+            sfpi::dst_reg[kSlotZ * kVectors] = s.zx * dx + (s.zy * dy + s.zc);
+        }
+#if (RASTER_PLANE_MASK & 4)
         sfpi::dst_reg[kSlotId * kVectors] = s.id;
+#endif
         sh_write_colour(s);
     }
     v_endif;

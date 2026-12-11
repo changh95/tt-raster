@@ -59,17 +59,67 @@ void make_edges(const int32_t x[3], const int32_t y[3], Edge e[3]) {
 }
 
 // Fit value(px, py) = c + gx*px + gy*py through three snapped vertices (pixel units, exact).
-Plane fit_plane(const SnappedTriangle& s, double a0, double a1, double a2) {
+struct PlaneBasis {
+    double x0, y0, dx1, dy1, dx2, dy2, inv_det;
+};
+
+PlaneBasis make_plane_basis(const SnappedTriangle& s) {
     const double x0 = s.x[0] / 16.0, y0 = s.y[0] / 16.0;
     const double dx1 = s.x[1] / 16.0 - x0, dy1 = s.y[1] / 16.0 - y0;
     const double dx2 = s.x[2] / 16.0 - x0, dy2 = s.y[2] / 16.0 - y0;
-    const double det = dx1 * dy2 - dy1 * dx2;  // = area2 / 256, exact
+    return {x0, y0, dx1, dy1, dx2, dy2, 1.0 / (dx1 * dy2 - dy1 * dx2)};
+}
+
+inline Plane fit_plane_basis(const PlaneBasis& b, double a0, double a1, double a2) {
     const double da1 = a1 - a0, da2 = a2 - a0;
     Plane p;
-    p.gx = (da1 * dy2 - da2 * dy1) / det;
-    p.gy = (dx1 * da2 - dx2 * da1) / det;
-    p.c = a0 - p.gx * x0 - p.gy * y0;
+    p.gx = (da1 * b.dy2 - da2 * b.dy1) * b.inv_det;
+    p.gy = (b.dx1 * da2 - b.dx2 * da1) * b.inv_det;
+    p.c = a0 - p.gx * b.x0 - p.gy * b.y0;
     return p;
+}
+
+// Stack-allocated Sutherland-Hodgman clip against a 4-sided ClipRect (a triangle yields at most 7 vertices).
+int clip_polygon_stack(Pt poly[16], int n, const ClipRect& r) {
+    struct Bound {
+        bool vertical;
+        bool keep_ge;
+        int64_t value;
+    };
+    const Bound bounds[4] = {
+        {true, true, r.x0}, {true, false, r.x1}, {false, true, r.y0}, {false, false, r.y1}};
+    Pt tmp[16];
+    for (const Bound& b : bounds) {
+        if (n == 0) break;
+        const int u = b.vertical ? 0 : 1;
+        auto inside = [&](const Pt& p) { return b.keep_ge ? p[u] >= b.value : p[u] <= b.value; };
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            const Pt& cur = poly[i];
+            const Pt& nxt = poly[(i + 1) % n];
+            const bool ci = inside(cur), ni = inside(nxt);
+            if (ci && ni) {
+                tmp[m++] = nxt;
+            } else if (ci && !ni) {
+                tmp[m++] = intersect(cur, nxt, b.value, b.vertical);
+            } else if (!ci && ni) {
+                tmp[m++] = intersect(cur, nxt, b.value, b.vertical);
+                tmp[m++] = nxt;
+            }
+        }
+        for (int i = 0; i < m; i++) poly[i] = tmp[i];
+        n = m;
+    }
+    int clean = 0;
+    for (int i = 0; i < n; i++) {
+        if (clean == 0 || poly[clean - 1] != poly[i]) {
+            poly[clean++] = poly[i];
+        }
+    }
+    while (clean > 1 && poly[0] == poly[clean - 1]) {
+        clean--;
+    }
+    return clean;
 }
 
 // Tile bounding box of the pixels whose centre can lie inside the vertex bounding box.
@@ -219,11 +269,9 @@ void setup_frame(const Frame& frame, SetupResult& res, SetupWorkspace& ws) {
         }
 
         // Planes come from the original (unclipped) snapped vertices and are shared by all pieces.
-        Plane depth = fit_plane(s, tri.v[0].z, tri.v[1].z, tri.v[2].z);
+        const PlaneBasis pb = make_plane_basis(s);
+        const Plane depth = fit_plane_basis(pb, tri.v[0].z, tri.v[1].z, tri.v[2].z);
         Plane color[4];
-        for (int ch = 0; ch < 4; ch++) {
-            color[ch] = fit_plane(s, tri.v[0].color[ch], tri.v[1].color[ch], tri.v[2].color[ch]);
-        }
         Plane inv_w;
         const bool shaded = tri.shader != 0;
         const bool flat = tri.flat && !shaded;
@@ -240,22 +288,24 @@ void setup_frame(const Frame& frame, SetupResult& res, SetupWorkspace& ws) {
             for (uint32_t k = 0; k < n; k++) {
                 const double v0 = a[k], v1 = a[n + k], v2 = a[2 * n + k];
                 res.attr_planes[plane_base + k] = perspective
-                    ? fit_plane(s, v0 * tri.v[0].rhw, v1 * tri.v[1].rhw, v2 * tri.v[2].rhw)
-                    : fit_plane(s, v0, v1, v2);
+                    ? fit_plane_basis(pb, v0 * tri.v[0].rhw, v1 * tri.v[1].rhw, v2 * tri.v[2].rhw)
+                    : fit_plane_basis(pb, v0, v1, v2);
             }
-            inv_w = fit_plane(s, tri.v[0].rhw, tri.v[1].rhw, tri.v[2].rhw);   // gl_FragCoord.w, and the perspective divisor
-        }
-        if (perspective && !shaded) {
-            for (int ch = 0; ch < 4; ch++) {
-                color[ch] = fit_plane(s, static_cast<double>(tri.v[0].color[ch]) * tri.v[0].rhw,
-                                      static_cast<double>(tri.v[1].color[ch]) * tri.v[1].rhw,
-                                      static_cast<double>(tri.v[2].color[ch]) * tri.v[2].rhw);
-            }
-            inv_w = fit_plane(s, tri.v[0].rhw, tri.v[1].rhw, tri.v[2].rhw);
-        }
-        if (flat) {
+            inv_w = fit_plane_basis(pb, tri.v[0].rhw, tri.v[1].rhw, tri.v[2].rhw);   // gl_FragCoord.w, and the perspective divisor
+        } else if (flat) {
             for (int ch = 0; ch < 4; ch++) {
                 color[ch] = Plane{tri.v[0].color[ch], 0.0, 0.0};
+            }
+        } else if (perspective) {
+            for (int ch = 0; ch < 4; ch++) {
+                color[ch] = fit_plane_basis(pb, static_cast<double>(tri.v[0].color[ch]) * tri.v[0].rhw,
+                                            static_cast<double>(tri.v[1].color[ch]) * tri.v[1].rhw,
+                                            static_cast<double>(tri.v[2].color[ch]) * tri.v[2].rhw);
+            }
+            inv_w = fit_plane_basis(pb, tri.v[0].rhw, tri.v[1].rhw, tri.v[2].rhw);
+        } else {
+            for (int ch = 0; ch < 4; ch++) {
+                color[ch] = fit_plane_basis(pb, tri.v[0].color[ch], tri.v[1].color[ch], tri.v[2].color[ch]);
             }
         }
 
@@ -286,20 +336,20 @@ void setup_frame(const Frame& frame, SetupResult& res, SetupWorkspace& ws) {
             outside_guard |= p[0] < guard.x0 || p[0] > guard.x1 || p[1] < guard.y0 || p[1] > guard.y1;
         }
 
-        // Reused per thread: a heap allocation per input triangle would dominate this stage.
-        thread_local std::vector<std::array<Pt, 3>> pieces;
-        pieces.clear();
+        std::array<Pt, 3> pieces[14];
+        int n_pieces = 0;
         if (!outside_guard) {
-            pieces.push_back(g);
+            pieces[n_pieces++] = g;
         } else {
-            std::vector<Pt> poly = clip_polygon({g[0], g[1], g[2]}, guard);
-            for (size_t k = 1; k + 1 < poly.size(); k++) {
-                pieces.push_back({poly[0], poly[k], poly[k + 1]});
+            Pt poly[16] = {g[0], g[1], g[2]};
+            const int np = clip_polygon_stack(poly, 3, guard);
+            for (int k = 1; k + 1 < np; k++) {
+                pieces[n_pieces++] = {poly[0], poly[k], poly[k + 1]};
             }
         }
 
         uint32_t made = 0;
-        for (size_t k = 0; k < pieces.size(); k++) {
+        for (int k = 0; k < n_pieces; k++) {
             SetupTriangle t;
             t.source = src;
             t.piece = static_cast<uint32_t>(k);

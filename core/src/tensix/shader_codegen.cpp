@@ -27,18 +27,29 @@ struct Writer {
 };
 
 // `sfpi::vFloat <name> = operand;` with the modifiers (absolute value first, then negate). `local` is the name of the local variable
-// that holds the register's value, or empty: then it is read from its Dest row (compile-time address).
-void operand(Writer& w, const char* name, uint32_t word, const std::string& local) {
+// that holds the register's value (or hoisted constant), or empty: then it is read from its Dest row or cached scalar constant.
+void operand(Writer& w, const char* name, uint32_t word, const std::string& local, const std::string& const_local) {
     const uint32_t idx = word & kSrcIndexMask;
-    std::string base;
+    const bool has_mod = (word & (kSrcAbs | kSrcNeg)) != 0;
     if (word & kSrcConst) {
-        base = "s.consts[" + std::to_string(idx) + "]";
+        if (!const_local.empty()) {
+            if (!has_mod) {
+                w.line("        const sfpi::vFloat& %s = %s;", name, const_local.c_str());
+                return;
+            }
+            w.line("        sfpi::vFloat %s = %s;", name, const_local.c_str());
+        } else {
+            w.line("        sfpi::vFloat %s = cf%u;", name, idx);
+        }
     } else if (!local.empty()) {
-        base = local;
+        if (!has_mod) {
+            w.line("        const sfpi::vFloat& %s = %s;", name, local.c_str());
+            return;
+        }
+        w.line("        sfpi::vFloat %s = %s;", name, local.c_str());
     } else {
-        base = "sfpi::dst_reg[kRegBase + " + std::to_string(idx) + "]";
+        w.line("        sfpi::vFloat %s = sfpi::dst_reg[kRegBase + %u];", name, idx);
     }
-    w.line("        sfpi::vFloat %s = %s;", name, base.c_str());
     if (word & kSrcAbs) w.line("        %s = sfpi::abs(%s);", name, name);
     if (word & kSrcNeg) w.line("        %s = -%s;", name, name);
 }
@@ -52,11 +63,16 @@ uint32_t temporaries(uint32_t op) {
     switch (op) {
         case kOpMin: case kOpMax: case kOpCmp: case kOpSel: case kOpKill: return 2;   // a predicated block copies values
         case kOpSlt: case kOpSge: case kOpSeq: case kOpSne: return 3;
-        case kOpFrc: case kOpFlr: case kOpRcp: case kOpRsq: case kOpSin: case kOpCos: return 4;
+        case kOpFrc: case kOpFlr: return 3;
+        case kOpRcp: case kOpRsq: case kOpSin: case kOpCos: return 4;
         case kOpSqrt: case kOpEx2: return 5;
         case kOpLg2: return 6;
         default: return 0;
     }
+}
+
+bool needs_zero_init(uint32_t op) {
+    return op == kOpSlt || op == kOpSge || op == kOpSeq || op == kOpSne;
 }
 
 constexpr uint32_t kLocalRegisters = 7;   // of the 8, one is kept free for the compiler
@@ -70,7 +86,7 @@ const char* body(uint32_t op) {
         case kOpMad: return "d = a * b + c;";
         case kOpMin: return "d = a; v_if (b < a) { d = b; } v_endif;";
         case kOpMax: return "d = a; v_if (b > a) { d = b; } v_endif;";
-        case kOpFrc: return "d = a - sh_floor_any(a);";
+        case kOpFrc: return "d = sh_frc_any(a);";
         case kOpFlr: return "d = sh_floor_any(a);";
         case kOpRcp: return "d = sh_rcp(a);";
         case kOpRsq: return "d = sh_rsq(sfpi::abs(a));";
@@ -108,11 +124,24 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level) 
     // reference rounds the product first (that is what the instruction means), and the interpreter cannot fuse because the product goes
     // through Dest in between. Through Dest it stays here too.
     std::vector<bool> fusible(n_instr, false);
+    // Track constant usage (first use, last use, count) so frequently reused constants can stay in SFPU LREGs
+    // (avoiding repeated runtime SFPLOADI builds on RISC-V) and all constants are read non-volatile once.
+    const size_t n_consts = p.consts.size();
+    std::vector<int32_t> c_first(n_consts, -1), c_last(n_consts, -1);
+    std::vector<uint32_t> c_uses(n_consts, 0);
     for (size_t n = 0; n < n_instr; n++) {
         const uint32_t* in = p.code[n].w;
         const uint32_t op = instr_op(in[0]);
         for (uint32_t k = 0; k < op_sources(op); k++) {
-            if (in[1 + k] & kSrcConst) continue;
+            if (in[1 + k] & kSrcConst) {
+                const uint32_t ci = in[1 + k] & kSrcIndexMask;
+                if (ci < n_consts) {
+                    if (c_first[ci] < 0) c_first[ci] = static_cast<int32_t>(n);
+                    c_last[ci] = static_cast<int32_t>(n);
+                    c_uses[ci]++;
+                }
+                continue;
+            }
             const uint32_t r = in[1 + k] & kSrcIndexMask;
             reaching[n][k] = r < def_of.size() ? def_of[r] : -1;
             if (reaching[n][k] >= 0) last_use[static_cast<size_t>(reaching[n][k])] = static_cast<int32_t>(n);
@@ -124,6 +153,7 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level) 
         if (p.out_reg + c < def_of.size() && def_of[p.out_reg + c] >= 0) live_out[static_cast<size_t>(def_of[p.out_reg + c])] = true;
     }
     std::vector<bool> local(n_instr, false);
+    std::vector<bool> const_local(n_consts, false);
     if (level >= 2) {
         // Registers free for values that are live across instruction n: what is left after its own needs.
         std::vector<int32_t> room(n_instr), across(n_instr, 0);
@@ -145,24 +175,52 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level) 
             local[d] = true;
             for (int32_t n = static_cast<int32_t>(d) + 1; n < last_use[d]; n++) across[n]++;
         }
+        // Hoist frequently used constants into SFPU LREGs when spare registers remain across their live span.
+        std::vector<size_t> c_order;
+        for (size_t ci = 0; ci < n_consts; ci++) {
+            if (c_uses[ci] >= 2 && c_first[ci] < c_last[ci]) c_order.push_back(ci);
+        }
+        std::stable_sort(c_order.begin(), c_order.end(), [&](size_t a, size_t b) { return c_uses[a] > c_uses[b]; });
+        for (size_t ci : c_order) {
+            bool fits = true;
+            for (int32_t n = c_first[ci]; n <= c_last[ci] && fits; n++) fits = across[n] + 1 <= room[n];
+            if (!fits) continue;
+            const_local[ci] = true;
+            for (int32_t n = c_first[ci]; n <= c_last[ci]; n++) across[n]++;
+        }
     }
 
     // ---- Emit ---------------------------------------------------------------------------------------------------------
+    for (size_t ci = 0; ci < n_consts; ci++) {
+        if (c_uses[ci] > 0 && !const_local[ci]) {
+            w.line("    const float cf%zu = s.consts[%zu];", ci, ci);
+        }
+    }
     for (size_t n = 0; n < n_instr; n++) {
+        for (size_t ci = 0; ci < n_consts; ci++) {
+            if (const_local[ci] && c_first[ci] == static_cast<int32_t>(n)) {
+                w.line("    sfpi::vFloat kc%zu = s.consts[%zu];", ci, ci);
+            }
+        }
         const uint32_t* in = p.code[n].w;
         const uint32_t op = instr_op(in[0]);
         const uint32_t sources = op_sources(op);
         w.line("    // %zu", n);
         const std::string dname = "d" + std::to_string(n);
-        if (op_writes(op)) w.line("    sfpi::vFloat %s = 0.0f;", dname.c_str());
+        if (op_writes(op)) {
+            if (needs_zero_init(op)) w.line("    sfpi::vFloat %s = 0.0f;", dname.c_str());
+            else w.line("    sfpi::vFloat %s;", dname.c_str());
+        }
         w.line("    {");
         if (op_writes(op)) w.line("        sfpi::vFloat& d = %s;", dname.c_str());
         const char* names[3] = {"a", "b", "c"};
         for (uint32_t k = 0; k < sources; k++) {
             const int32_t from = reaching[n][k];
+            const uint32_t ci = in[1 + k] & kSrcIndexMask;
+            const std::string cloc = (in[1 + k] & kSrcConst) && ci < n_consts && const_local[ci] ? "kc" + std::to_string(ci) : std::string();
             // A result that stayed local is read from its variable, anything else from Dest. An instruction that reads the same
             // register as two operands is fine: the variable is copied.
-            operand(w, names[k], in[1 + k], from >= 0 && local[static_cast<size_t>(from)] ? "d" + std::to_string(from) : std::string());
+            operand(w, names[k], in[1 + k], from >= 0 && local[static_cast<size_t>(from)] ? "d" + std::to_string(from) : std::string(), cloc);
         }
         w.line("        %s", body(op));
         if (op_writes(op) && (instr_flags(in[0]) & kFlagSat)) w.line("        d = sh_sat(d);");

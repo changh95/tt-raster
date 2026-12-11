@@ -138,7 +138,8 @@ struct lp_tensix {
    bool own_state;
    bool batch_open;         /* triangles of the current draw are in `verts`; the batch keeps the state it was opened with */
    ttr_state batch_state;
-   bool batch_own_state, batch_shaded, batch_flat, batch_perspective;
+   bool batch_own_state, batch_shaded, batch_flat, batch_perspective, batch_rhw_varies;
+   bool any_depth_written;  /* any submitted batch in the open frame had depth writes enabled */
    uint32_t batch_shader_id;
    ttr_vertex *verts;
    size_t nverts, cap;
@@ -596,18 +597,57 @@ wait_rasterizer(struct lp_tensix *t)
 static void
 submit_batch(struct lp_tensix *t)
 {
+   const bool persp = t->batch_perspective && t->batch_rhw_varies;
+   if (t->nverts && t->zbuf && (!t->batch_own_state || t->batch_state.depth_write))
+      t->any_depth_written = true;
    if (t->nverts && t->batch_shaded) {
-      if (t->api.frame_triangles_shaded(t->ctx, t->verts, (uint32_t)(t->nverts / 3), t->batch_shader_id, t->attrs, t->batch_perspective, 0,
+      if (t->api.frame_triangles_shaded(t->ctx, t->verts, (uint32_t)(t->nverts / 3), t->batch_shader_id, t->attrs, persp, 0,
                                         t->batch_own_state ? &t->batch_state : NULL) != 0)
          fprintf(stderr, "tensix: frame_triangles_shaded failed: %s\n", t->api.last_error());
    } else if (t->nverts &&
               t->api.frame_triangles(t->ctx, t->verts, (uint32_t)(t->nverts / 3),
-                                     t->batch_flat ? TTR_SHADE_FLAT : t->batch_perspective ? TTR_SHADE_PERSPECTIVE : TTR_SHADE_LINEAR, 0,
+                                     t->batch_flat ? TTR_SHADE_FLAT : persp ? TTR_SHADE_PERSPECTIVE : TTR_SHADE_LINEAR, 0,
                                      t->batch_own_state ? &t->batch_state : NULL) != 0) {
       fprintf(stderr, "tensix: frame_triangles failed: %s\n", t->api.last_error());
    }
    t->nverts = 0;
    t->batch_open = false;
+}
+
+/* Fill a depth surface with a constant clear depth (matches ttr_frame_end_depth's format conversion bit-for-bit,
+ * preserving stencil bits on combined Z24S8/S8Z24 formats) so frames with no depth writes skip depth read-back. */
+static void
+fill_depth_clear(uint8_t *dst, uint32_t stride, uint32_t width, uint32_t height, int dfmt, float clear_depth)
+{
+   const double z = clear_depth < 0.0f ? 0.0 : clear_depth > 1.0f ? 1.0 : (double)clear_depth;
+   uint32_t w32 = 0;
+   uint16_t w16 = 0;
+   switch (dfmt) {
+   case TTR_DEPTH_F32: memcpy(&w32, &clear_depth, 4); break;
+   case TTR_DEPTH_U32: w32 = (uint32_t)(z * 4294967295.0 + 0.5); break;
+   case TTR_DEPTH_U16: w16 = (uint16_t)(z * 65535.0 + 0.5); break;
+   case TTR_DEPTH_U24_LOW:
+   case TTR_DEPTH_U24_LOW_X: w32 = (uint32_t)(z * 16777215.0 + 0.5); break;
+   case TTR_DEPTH_U24_HIGH:
+   case TTR_DEPTH_U24_HIGH_X: w32 = (uint32_t)(z * 16777215.0 + 0.5) << 8; break;
+   default: return;
+   }
+   for (uint32_t y = 0; y < height; y++) {
+      uint8_t *row = dst + (size_t)y * stride;
+      if (dfmt == TTR_DEPTH_U16) {
+         uint16_t *p = (uint16_t *)row;
+         for (uint32_t x = 0; x < width; x++) p[x] = w16;
+      } else if (dfmt == TTR_DEPTH_U24_LOW) {
+         uint32_t *p = (uint32_t *)row;
+         for (uint32_t x = 0; x < width; x++) p[x] = (p[x] & 0xff000000u) | w32;
+      } else if (dfmt == TTR_DEPTH_U24_HIGH) {
+         uint32_t *p = (uint32_t *)row;
+         for (uint32_t x = 0; x < width; x++) p[x] = (p[x] & 0xffu) | w32;
+      } else {
+         uint32_t *p = (uint32_t *)row;
+         for (uint32_t x = 0; x < width; x++) p[x] = w32;
+      }
+   }
 }
 
 /* The frame was opened by a clear that llvmpipe did not do, and nothing was drawn into it (the next draw is refused, or the frame is
@@ -650,14 +690,22 @@ flush_frame(struct lp_tensix *t)
       return;
    }
    wait_rasterizer(t);
+   const bool need_device_depth = t->zbuf != NULL && t->any_depth_written;
+   const bool need_clear_depth = t->zbuf != NULL && !t->any_depth_written && !t->loaded;
    uint8_t *dst = llvmpipe_resource_map(t->cbuf, t->clevel, t->cfirst, LP_TEX_USAGE_WRITE_ALL);
-   uint8_t *zdst = t->zbuf ? llvmpipe_resource_map(t->zbuf, t->zlevel, t->zfirst, LP_TEX_USAGE_READ_WRITE) : NULL;
-   if (dst && (zdst || !t->zbuf)) {
+   uint8_t *zdst = (need_device_depth || need_clear_depth)
+                      ? llvmpipe_resource_map(t->zbuf, t->zlevel, t->zfirst, LP_TEX_USAGE_READ_WRITE)
+                      : NULL;
+   if (dst && (zdst || (!need_device_depth && !need_clear_depth))) {
       const uint32_t flags = (rs != 0 ? TTR_OUT_SWAP_RB : 0) | (has_alpha ? 0 : TTR_OUT_OPAQUE);
-      const ttr_depth_target zt = {zdst, t->zbuf ? llvmpipe_resource_stride(t->zbuf, t->zlevel) : 0, dfmt};
-      if (t->api.frame_end_depth(t->ctx, dst, llvmpipe_resource_stride(t->cbuf, t->clevel), flags, zdst ? &zt : NULL, 0) != 0)
+      const uint32_t zstride = t->zbuf ? llvmpipe_resource_stride(t->zbuf, t->zlevel) : 0;
+      const ttr_depth_target zt = {zdst, zstride, dfmt};
+      if (t->api.frame_end_depth(t->ctx, dst, llvmpipe_resource_stride(t->cbuf, t->clevel), flags,
+                                 need_device_depth ? &zt : NULL, 0) != 0)
          fprintf(stderr, "tensix: frame failed: %s\n", t->api.last_error());
       else {
+         if (need_clear_depth)
+            fill_depth_clear(zdst, zstride, t->width, t->height, dfmt, t->clear_depth);
          t->frames++;
          DBG(t, "frame rendered (%s)", t->api.context_report(t->ctx));
       }
@@ -678,6 +726,7 @@ begin_frame_state(struct lp_tensix *t, const float color[4], float depth, bool l
    t->state = FRAME_CLEARED;
    t->loaded = loaded;
    t->batch_open = false;
+   t->any_depth_written = false;
    t->nverts = 0;
    for (int i = 0; i < 4; i++)
       t->clear_color[i] = color[i];
@@ -974,6 +1023,7 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
       t->batch_shaded = t->shaded;
       t->batch_flat = t->flat;
       t->batch_perspective = t->perspective;
+      t->batch_rhw_varies = false;
       t->batch_shader_id = t->shader_id;
       t->draws_fast++;
    }
@@ -984,6 +1034,8 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
       refuse(t, "vertex at or behind the eye plane");
       return false;
    }
+   if (in[0][0][3] != in[1][0][3] || in[0][0][3] != in[2][0][3])
+      t->batch_rhw_varies = true;
    if (t->nverts + 3 > t->cap) {
       const size_t old_cap = t->cap;
       t->cap = t->cap ? t->cap * 2 : 3 * 1024;

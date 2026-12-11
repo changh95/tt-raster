@@ -98,29 +98,49 @@ std::vector<uint32_t> build_program_table(const Frame& frame) {
 // carries its depth and blend state in the flags and the kernel's shader path draws it.
 void encode_record(
     std::vector<uint32_t>& w, size_t at, const Frame& frame, const SetupResult& setup, const SetupTriangle& tri,
-    const TileParams& p, TileCoverage cov, int tx, int ty, DepthFunc frame_depth, bool shaded, uint64_t* vec_counts = nullptr) {
+    TileCoverage cov, int tx, int ty, DepthFunc frame_depth, bool shaded, uint32_t plane_mask, uint64_t* vec_counts = nullptr) {
     using namespace layout;
     for (int e = 0; e < 3; e++) {
-        put_float(w, at + kEdge + 3 * e + 0, p.edge[e].a);
-        put_float(w, at + kEdge + 3 * e + 1, p.edge[e].b);
-        put_float(w, at + kEdge + 3 * e + 2, p.edge[e].c);
+        const TileEdge te = make_tile_edge(tri.edge[e], tx, ty);
+        put_float(w, at + kEdge + 3 * e + 0, te.a);
+        put_float(w, at + kEdge + 3 * e + 1, te.b);
+        put_float(w, at + kEdge + 3 * e + 2, te.c);
     }
-    put_float(w, at + kDepth + 0, p.depth_c);
-    put_float(w, at + kDepth + 1, p.depth_gx);
-    put_float(w, at + kDepth + 2, p.depth_gy);
-    for (int ch = 0; ch < 4; ch++) {
-        put_float(w, at + kColor + 3 * ch + 0, p.color_c[ch]);
-        put_float(w, at + kColor + 3 * ch + 1, p.color_gx[ch]);
-        put_float(w, at + kColor + 3 * ch + 2, p.color_gy[ch]);
+    const TilePlane dp = make_tile_plane(tri.depth, tx, ty);
+    put_float(w, at + kDepth + 0, dp.c);
+    put_float(w, at + kDepth + 1, dp.gx);
+    put_float(w, at + kDepth + 2, dp.gy);
+
+    const bool want_color = (plane_mask & 1u) != 0;
+    if (tri.shader == 0 && want_color) {
+        if (tri.flat) {
+            float flat_c[4];
+            for (int ch = 0; ch < 4; ch++) {
+                flat_c[ch] = static_cast<float>(tri.color[ch].c);
+                put_float(w, at + kColor + 3 * ch + 0, flat_c[ch]);
+                w[at + kColor + 3 * ch + 1] = 0u;
+                w[at + kColor + 3 * ch + 2] = 0u;
+            }
+            w[at + kFlatPacked] = pack_rgba8(flat_c);
+        } else {
+            for (int ch = 0; ch < 4; ch++) {
+                const TilePlane cp = make_tile_plane(tri.color[ch], tx, ty);
+                put_float(w, at + kColor + 3 * ch + 0, cp.c);
+                put_float(w, at + kColor + 3 * ch + 1, cp.gx);
+                put_float(w, at + kColor + 3 * ch + 2, cp.gy);
+            }
+            if (tri.perspective) {
+                const TilePlane wp = make_tile_plane(tri.inv_w, tx, ty);
+                put_float(w, at + kWPlane + 0, wp.c);
+                put_float(w, at + kWPlane + 1, wp.gx);
+                put_float(w, at + kWPlane + 2, wp.gy);
+            }
+        }
     }
-    if (p.perspective) {
-        put_float(w, at + kWPlane + 0, p.w_c);
-        put_float(w, at + kWPlane + 1, p.w_gx);
-        put_float(w, at + kWPlane + 2, p.w_gy);
+    if (plane_mask & 4u) {
+        put_float(w, at + kId, static_cast<float>(tri.source + 1));
     }
-    put_float(w, at + kId, static_cast<float>(tri.source + 1));
-    w[at + kFlatPacked] = pack_rgba8(p.color_c);  // meaningful for flat triangles (gradients are zero)
-    uint32_t flags = (tri.flat ? kFlagFlat : 0u) | (cov == TileCoverage::Full ? kFlagFull : 0u) | (p.perspective ? kFlagPersp : 0u);
+    uint32_t flags = (tri.flat ? kFlagFlat : 0u) | (cov == TileCoverage::Full ? kFlagFull : 0u) | (tri.perspective ? kFlagPersp : 0u);
     if (tri.shader != 0) {
         // Varyings: the first four planes where the colour planes are, the rest in the extension slots; the rhw plane
         // (always: gl_FragCoord.w and the perspective divisor) in its usual place.
@@ -149,11 +169,10 @@ void encode_record(
     w[at + kVecClass + 0] = vc.word[0];
     w[at + kVecClass + 1] = vc.word[1];
     if (vec_counts != nullptr) {
-        for (int v = 0; v < kVectorsPerTile; v++) {
-            const TileCoverage k = vector_class(vc, v);
-            vec_counts[0] += k == TileCoverage::Partial;
-            vec_counts[1] += k == TileCoverage::Full;
-        }
+        vec_counts[0] += static_cast<uint64_t>(__builtin_popcount(vc.word[0] & 0x55555555u) +
+                                               __builtin_popcount(vc.word[1] & 0x55555555u));
+        vec_counts[1] += static_cast<uint64_t>(__builtin_popcount(vc.word[0] & 0xAAAAAAAAu) +
+                                               __builtin_popcount(vc.word[1] & 0xAAAAAAAAu));
     }
 }
 
@@ -561,6 +580,7 @@ DeviceFrame TensixRenderer::render_impl(
     std::copy(table.begin(), table.end(), words.begin());
     // The specialized kernel path compares with LESS, or LESS_EQUAL when the frame says so (RASTER_LESS_EQUAL);
     // a triangle with any other depth function takes the general path.
+    const uint32_t mask = effective_plane_mask(opt);
     const DepthFunc kernel_depth = frame.depth_func == DepthFunc::LessEqual ? DepthFunc::LessEqual : DepthFunc::Less;
     struct CoreCounts {
         uint64_t records = 0, vec_partial = 0, vec_full = 0;
@@ -582,10 +602,9 @@ DeviceFrame TensixRenderer::render_impl(
             put_float(words, base + kHdrCy, static_cast<float>(ty * kTileSize + kTileSize / 2));
             for (size_t i = 0; i < entries.size(); i++) {
                 const SetupTriangle& tri = setup.tris[entries[i].tri];
-                const TileParams p = make_tile_params(tri, tx, ty);
                 uint64_t vc[2] = {0, 0};
                 const size_t at = shaded ? base + static_cast<size_t>(position[i]) * kRecordWords : base + (i + 1) * kRecordWords;
-                encode_record(words, at, frame, setup, tri, p, entries[i].coverage, tx, ty, kernel_depth, shaded, vc);
+                encode_record(words, at, frame, setup, tri, entries[i].coverage, tx, ty, kernel_depth, shaded, mask, vc);
                 if (shaded) {
                     // The next record starts on the next page: mark the unused tail of this one.
                     const uint32_t slot_end = position[i] % kRecordsPerPage + record_slots(frame, tri);
@@ -612,7 +631,6 @@ DeviceFrame TensixRenderer::render_impl(
     }
     out.times.build_ms = ms_since(t0);
 
-    const uint32_t mask = effective_plane_mask(opt);
     const uint32_t planes = static_cast<uint32_t>(__builtin_popcount(mask));
     std::vector<uint32_t>& raw = raw_[opt.slot];
     {   // The chip serves one frame at a time; persistent buffers and cached workloads stay warm across frames.

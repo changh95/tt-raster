@@ -451,3 +451,26 @@ Host A, 1 × p150a (110 worker cores, Gen5 x8), 1280 × 720, median of warm fram
 
 Breakdown with `TTR_TIMING_BARRIERS=1`: trained roadway `.ply` 13.9 ms (sort 2.0, bin 2.1, encode 1.3, upload 2.5, device 3.2, readback 0.4 ms); demo 200k 27.2 ms (sort 2.1, bin 4.5, encode 2.4, upload 4.8, device 12.0, readback 0.3 ms); demo 800k 115.5 ms (sort 7.2, bin 24.3, encode 13.7, upload 13.9, device 48.3, readback 0.5 ms). One p150a now outperforms the 32-thread desktop CPU by **5.5–16.9×** on 3DGS with near-exact FP32 accuracy (99–104 dB PSNR, max 1 LSB).
 
+### Host A optimization pass 2 (2026-12-11): 120-core ETH dispatch, triangle-major SFPU rasterizer, shader compiler + `sh_floor_any`/`sh_frc_any`, `lp_tensix` & Track I host pipeline
+
+All verified bit-identical across the full 1-chip acceptance suite (`scripts/test.sh` 17/17, `scripts/test_device.sh`, `scripts/test_python.sh`, `scripts/test_serverd.sh`, `scripts/test_pool.sh`, `ttr_shader_ops`, `ttr_shader_fuzz --compiled`, and Mesa 26.3.0 `vk_offscreen` pixel diff):
+1. **120-core ETH dispatch (`multichip.cpp`, `gs_tensix.cpp`, `probe_device.cpp`):** `DispatchCoreType::ETH` moves fast dispatch onto idle Ethernet cores on standalone single-chip hosts (`GetNumAvailableDevices() == 1`, override via `TTR_DISPATCH_CORE=eth|worker`), unlocking all **12 × 10 = 120 worker cores** on p150a (+9.1% compute cores vs 11 × 10 = 110). (`experimental::PinnedMemory` was checked via `GetMemoryPinningParameters` and requires `IOMMU: enabled`, so it is unavailable on Host A.)
+2. **Triangle-major channel-pass SFPU rasterizer (`ckernel_sfpu_raster.h`):** when `kSlotId` is not requested as an output plane (`!(RASTER_PLANE_MASK & 4)`), slot 7 holds the per-vector edge/depth pass flag and `math::clear_dst_reg_addr()` (`TTI_SETRWC`) resets `dst_reg` between edge, depth, and colour passes, keeping every plane's 3 scalars hoisted in SFPU LREGs across all touched vectors (eliminating per-vector runtime `SFPLOADI` reloads, plus constant-channel fast path and skipping unused `kSlotId`/colour clears).
+3. **SFPU shader compiler + `sh_floor_any`/`sh_frc_any` (`shader_codegen.cpp`, `ckernel_sfpu_shader.h`):** replaced `sh_floor_any` with a 3-LREG `setsgn` + `8388608.0f` + `exexp` + `copysgn` implementation (0.00 ULP error across all `ttr_shader_ops` `Frc`/`Flr` tests) plus a dedicated `sh_frc_any`, eliminated redundant `= 0.0f` initializers for non-compare ops, hoisted multi-use shader constants into SFPU LREGs (and non-volatile `const float`s otherwise), freed the `z` LREG across `sh_dispatch`, and skipped dead `z`/`wv`/`kSlotId` work.
+4. **Mesa `lp_tensix` (`api/gl/llvmpipe_tensix/lp_tensix.c`):** skip device depth read-back when no draw in the frame writes depth (filling clear depth directly if uninitialized), and disable perspective reciprocal when all vertices in a batch share equal `rhw` (orthographic/2D quads).
+5. **Host setup, binning/encoding, thread pool & Track I (`setup.cpp`, `tile.cpp`, `tensix_renderer.cpp`, `parallel.cpp`, `scene.cpp`):** stack-allocated `clip_polygon_stack`, skipped wasted `fit_plane` calls on flat/shaded/perspective triangles, precomputed plane basis `inv_det`, O(1) bbox/edge `classify_vectors`, plane-mask-aware `encode_record`, chunked single-credit `parallel_for`, precomputed `R_ic` 3×3 matrices + cached `ray_scale` LUT + row `memcpy` + skipped unused normals/shading in `scene.cpp`.
+
+| Workload (Host A, 1 × p150a) | Host A baseline | Pass 1 | Pass 2 (now) | Total speedup |
+| --- | --- | --- | --- | --- |
+| Core 1080p `one_triangle` (`ttr_multichip`) | 1.45 ms | 0.72 ms | **0.64–0.78 ms** | **1.9–2.3×** |
+| Core 1080p `fan` | 3.26 ms | — | **1.22 ms** | **2.67×** |
+| Core 1080p `interpenetrating` / `state` / `tiny_10k` | 2.83 / 3.39 / 4.68 ms | 1.58 / — / 2.96 ms | **1.51 / 1.69 / 2.66 ms** | **1.87× / 2.01× / 1.76×** |
+| Core 1080p `random_10k` (frame / device) | 8.48 ms (dev 2.69 ms) | 7.55 ms | **5.84–6.03 ms (dev 1.60 ms)** | **1.45× frame / 1.68× dev** |
+| Direct `libttraster` 1080p: 1k / 20k / 100k tris (`bench_vk_ttr.py`) | 5.34 / 7.98 / 18.33 ms | — / 5.16 / 14.99 ms | **2.87 / 5.40 / 13.89 ms** | **1.86× / 1.48× / 1.32×** |
+| Direct `libttraster` 1080p ALU (compiled L2): 4 / 8 / 16 / 32 layers | 8.12 / 13.79 / 22.11 / 39.64 ms | — | **6.09 / 9.92 / 16.28 / 27.61 ms** (2.24× vs 32T lavapipe) | **1.33–1.44×** |
+| Mesa 26.3.0 `lavapipe` + p150a 1080p ALU: 4 / 8 / 16 / 32 layers | 14.02 / 20.02 / 30.44 / 52.31 ms | 12.54 / 17.71 / 29.61 / 51.74 ms | **12.56 / 15.05 / 22.96 / 38.59–40.65 ms** (beats 32T Mesa 26.3.0 lavapipe from 8 layers, 1.5–1.57× at 32L) | **1.12–1.36×** |
+| Track I 1,024 × 96 × 96 `depth` | 34.6 ms (29,608 img/s) | 27.3 ms (37,555 img/s) | **23.2–24.5 ms** (41,832–44,077 img/s) | **1.41–1.49×** |
+| Track I 1,024 × 96 × 96 `rgb + depth` | 44.7 ms (22,887 img/s) | 35.5 ms (28,885 img/s) | **33.3 ms** (30,786 img/s) | **1.34×** |
+| Track I 1,024 × 96 × 96 `depth, shape, rgb, normal` | 104.3 ms | — | **95.8 ms** | **1.09×** |
+| Track S 3DGS trained roadway `.ply` (228k, 1280 × 720, excl. proj) | 204.2 ms (56.4 dB) | 196.3 ms | **12.4–13.7 ms** (104.10 dB; 15–17× vs 32T CPU) | **14.9–16.5×** |
+

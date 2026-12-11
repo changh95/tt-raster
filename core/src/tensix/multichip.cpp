@@ -28,7 +28,13 @@ MultiChipRenderer::MultiChipRenderer(size_t n_chips) {
     for (size_t i = 0; i < n_chips; i++) {
         ids.push_back(static_cast<int>(i));
     }
-    auto opened = distributed::MeshDevice::create_unit_meshes(ids);
+    const char* disp = std::getenv("TTR_DISPATCH_CORE");
+    const bool use_eth = disp != nullptr ? (std::strcmp(disp, "eth") == 0)
+                                         : (n_chips == 1 && GetNumAvailableDevices() == 1);
+    const DispatchCoreConfig dcfg =
+        use_eth ? DispatchCoreConfig{DispatchCoreType::ETH} : DispatchCoreConfig{DispatchCoreType::WORKER};
+    auto opened = distributed::MeshDevice::create_unit_meshes(
+        ids, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dcfg);
     for (int id : ids) {
         meshes_.push_back(opened.at(id));
         renderers_.push_back(std::make_unique<TensixRenderer>(meshes_.back()));

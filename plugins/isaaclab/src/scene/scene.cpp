@@ -34,20 +34,37 @@ V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 V3 operator*(V3 a, double s) { return {a.x * s, a.y * s, a.z * s}; }
 double dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-V3 cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
 V3 normalize(V3 a) {
     const double l = std::sqrt(dot(a, a));
     return l > 0 ? a * (1.0 / l) : V3{0, 0, 1};
 }
 
-// Rotate v by the unit quaternion q (xyzw).
-V3 rotate(const double q[4], V3 v) {
-    const V3 u{q[0], q[1], q[2]};
-    const V3 t = cross(u, v) * 2.0;
-    return v + t * q[3] + cross(u, t);
-}
 void conjugate(const double q[4], double out[4]) {
     out[0] = -q[0]; out[1] = -q[1]; out[2] = -q[2]; out[3] = q[3];
+}
+
+void quat_to_mat3(const double q[4], double R[3][3]) {
+    const double x = q[0], y = q[1], z = q[2], w = q[3];
+    const double xx = x * x, yy = y * y, zz = z * z;
+    const double xy = x * y, xz = x * z, yz = y * z;
+    const double xw = x * w, yw = y * w, zw = z * w;
+    R[0][0] = 1.0 - 2.0 * (yy + zz); R[0][1] = 2.0 * (xy - zw);       R[0][2] = 2.0 * (xz + yw);
+    R[1][0] = 2.0 * (xy + zw);       R[1][1] = 1.0 - 2.0 * (xx + zz); R[1][2] = 2.0 * (yz - xw);
+    R[2][0] = 2.0 * (xz - yw);       R[2][1] = 2.0 * (yz + xw);       R[2][2] = 1.0 - 2.0 * (xx + yy);
+}
+
+inline V3 mat3_mul(const double R[3][3], V3 v) {
+    return {R[0][0] * v.x + R[0][1] * v.y + R[0][2] * v.z,
+            R[1][0] * v.x + R[1][1] * v.y + R[1][2] * v.z,
+            R[2][0] * v.x + R[2][1] * v.y + R[2][2] * v.z};
+}
+
+void mat3_mul_mat3(const double A[3][3], const double B[3][3], double C[3][3]) {
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            C[i][j] = A[i][0] * B[0][j] + A[i][1] * B[1][j] + A[i][2] * B[2][j];
+        }
+    }
 }
 
 void push_vertex(Mesh& m, V3 p, V3 n) {
@@ -305,14 +322,22 @@ void Scene::render_impl(
     }
 
     // ---- Vertex stage, per world in parallel -----------------------------------------------------
-    std::vector<std::vector<uint32_t>> by_world(worlds_);
+    auto& by_world = rs.by_world;
+    by_world.resize(worlds_);
+    for (auto& bw : by_world) bw.clear();
     for (uint32_t i = 0; i < instances.size(); i++) {
         by_world[instances[i].world].push_back(i);
     }
     const double near_d = cam.near_clip, far_d = cam.far_clip;
     const double fx = cam.focal_length / cam.horizontal_aperture * cam.width;   // pixels per unit of x / depth
     const double fy = cam.focal_length / cam.vertical_aperture * cam.height;
+    const double inv_far_minus_near = 1.0 / (far_d - near_d);
     const V3 L = normalize(V3{-light.direction[0], -light.direction[1], -light.direction[2]});
+    const bool need_normals = (mask & (kRgb | kNormal)) != 0;
+    const bool need_lit = (mask & kRgb) != 0 && !light.per_pixel;
+    const bool need_albedo = (mask & kAlbedo) != 0;
+    const bool need_rhw = (mask & kRgb) != 0 && light.per_pixel;
+    const bool want_shape = (mask & kShape) != 0;
 
     std::vector<std::vector<detail::ScreenTri>>& per_world = rs.per_world;   // kept between frames (storage reuse)
     per_world.resize(worlds_);
@@ -321,27 +346,38 @@ void Scene::render_impl(
         const double cq[4] = {pose.rotation[0], pose.rotation[1], pose.rotation[2], pose.rotation[3]};
         double cqi[4];
         conjugate(cq, cqi);
+        double Rc[3][3];
+        quat_to_mat3(cqi, Rc);
         const V3 cpos{pose.position[0], pose.position[1], pose.position[2]};
         const Viewport& vp = base.viewports[w];
+        const double vcx = vp.x + vp.width * 0.5;
+        const double vcy = vp.y + vp.height * 0.5;
         std::vector<detail::ScreenTri>& tris = per_world[w];
         tris.clear();
         for (uint32_t ii : by_world[w]) {
             const Instance& inst = instances[ii];
             const Mesh& mesh = meshes_[inst.mesh];
             const double iq[4] = {inst.rotation[0], inst.rotation[1], inst.rotation[2], inst.rotation[3]};
+            double Ri[3][3], Ric[3][3];
+            quat_to_mat3(iq, Ri);
+            mat3_mul_mat3(Rc, Ri, Ric);
             const V3 ipos{inst.position[0], inst.position[1], inst.position[2]};
-            float alb_lin[3];
-            for (int c = 0; c < 3; c++) alb_lin[c] = srgb_to_linear(inst.albedo[c]);
+            const V3 tic = mat3_mul(Rc, ipos - cpos);
+            float alb_lin[3] = {0, 0, 0};
+            if (need_lit || need_rhw) {
+                for (int c = 0; c < 3; c++) alb_lin[c] = srgb_to_linear(inst.albedo[c]);
+            }
 
             const size_t nv = mesh.position.size() / 3;
             thread_local std::vector<CV> cv;
             cv.resize(nv);
             for (size_t v = 0; v < nv; v++) {
-                const V3 pw = rotate(iq, V3{mesh.position[3 * v], mesh.position[3 * v + 1], mesh.position[3 * v + 2]}) + ipos;
-                const V3 nw = normalize(rotate(iq, V3{mesh.normal[3 * v], mesh.normal[3 * v + 1], mesh.normal[3 * v + 2]}));
-                cv[v].pc = rotate(cqi, pw - cpos);
+                const V3 p{mesh.position[3 * v], mesh.position[3 * v + 1], mesh.position[3 * v + 2]};
+                cv[v].pc = mat3_mul(Ric, p) + tic;
+                if (!need_normals) continue;
+                const V3 nw = normalize(mat3_mul(Ri, V3{mesh.normal[3 * v], mesh.normal[3 * v + 1], mesh.normal[3 * v + 2]}));
                 cv[v].n[0] = static_cast<float>(nw.x); cv[v].n[1] = static_cast<float>(nw.y); cv[v].n[2] = static_cast<float>(nw.z);
-                if (light.per_pixel) continue;   // lit per pixel by a shader instead
+                if (!need_lit) continue;
                 // Per-vertex shading (reference: Newton Warp): albedo * (ambient + n.L), linear, then sRGB.
                 const double h = 0.5 * (nw.z + 1.0);
                 const double amb[3] = {(0.4 * h + 0.1 * (1 - h)) * 0.5, (0.4 * h + 0.1 * (1 - h)) * 0.5, (0.45 * h + 0.12 * (1 - h)) * 0.5};
@@ -349,40 +385,70 @@ void Scene::render_impl(
                 for (int c = 0; c < 3; c++) cv[v].lit[c] = linear_to_srgb(static_cast<float>(alb_lin[c] * (amb[c] + ndl)));
             }
             for (size_t t = 0; t + 2 < mesh.index.size(); t += 3) {
+                const CV& v0 = cv[mesh.index[t]];
+                const CV& v1 = cv[mesh.index[t + 1]];
+                const CV& v2 = cv[mesh.index[t + 2]];
+                const double d0 = -v0.pc.z, d1 = -v1.pc.z, d2 = -v2.pc.z;
+                if (d0 >= near_d && d0 <= far_d && d1 >= near_d && d1 <= far_d && d2 >= near_d && d2 <= far_d) {
+                    const CV* vs[3] = {&v0, &v1, &v2};
+                    const double ds[3] = {d0, d1, d2};
+                    tris.emplace_back();
+                    detail::ScreenTri& st = tris.back();
+                    for (int c = 0; c < 3; c++) {
+                        const double inv_d = 1.0 / ds[c];
+                        st.x[c] = static_cast<float>(vcx + vs[c]->pc.x * inv_d * fx);
+                        st.y[c] = static_cast<float>(vcy - vs[c]->pc.y * inv_d * fy);
+                        st.z[c] = static_cast<float>(far_d * (ds[c] - near_d) * inv_d * inv_far_minus_near);
+                        if (need_rhw) st.rhw[c] = static_cast<float>(inv_d);
+                        if (need_lit) {
+                            for (int a = 0; a < 3; a++) st.lit[c][a] = vs[c]->lit[a];
+                        }
+                        if (need_normals && !need_lit) {
+                            for (int a = 0; a < 3; a++) st.normal[c][a] = vs[c]->n[a];
+                        } else if ((mask & kNormal) != 0) {
+                            for (int a = 0; a < 3; a++) st.normal[c][a] = vs[c]->n[a];
+                        }
+                    }
+                    if (need_albedo) for (int a = 0; a < 3; a++) st.albedo[a] = inst.albedo[a];
+                    if (need_rhw) for (int a = 0; a < 3; a++) st.albedo_lin[a] = alb_lin[a];
+                    if (want_shape) st.shape = inst.shape_id;
+                    continue;
+                }
                 CV poly[8];
-                poly[0] = cv[mesh.index[t]];
-                poly[1] = cv[mesh.index[t + 1]];
-                poly[2] = cv[mesh.index[t + 2]];
-                int np = 3;
-                const bool all_in = (-poly[0].pc.z >= near_d && -poly[0].pc.z <= far_d) &&
-                                    (-poly[1].pc.z >= near_d && -poly[1].pc.z <= far_d) &&
-                                    (-poly[2].pc.z >= near_d && -poly[2].pc.z <= far_d);
-                if (!all_in) np = clip_depth(poly, 3, near_d, far_d);
+                poly[0] = v0;
+                poly[1] = v1;
+                poly[2] = v2;
+                const int np = clip_depth(poly, 3, near_d, far_d);
                 if (np < 3) continue;
                 // Project, then fan.
                 struct P { float x, y, z, rhw; const CV* v; };
                 P pr[8];
                 for (int k = 0; k < np; k++) {
                     const double d = -poly[k].pc.z;
-                    pr[k].x = static_cast<float>(vp.x + vp.width * 0.5 + poly[k].pc.x / d * fx);
-                    pr[k].y = static_cast<float>(vp.y + vp.height * 0.5 - poly[k].pc.y / d * fy);
-                    pr[k].z = static_cast<float>(far_d * (d - near_d) / (d * (far_d - near_d)));
-                    pr[k].rhw = static_cast<float>(1.0 / d);
+                    const double inv_d = 1.0 / d;
+                    pr[k].x = static_cast<float>(vcx + poly[k].pc.x * inv_d * fx);
+                    pr[k].y = static_cast<float>(vcy - poly[k].pc.y * inv_d * fy);
+                    pr[k].z = static_cast<float>(far_d * (d - near_d) * inv_d * inv_far_minus_near);
+                    pr[k].rhw = static_cast<float>(inv_d);
                     pr[k].v = &poly[k];
                 }
                 for (int k = 1; k + 1 < np; k++) {
                     const P* tri[3] = {&pr[0], &pr[k], &pr[k + 1]};
-                    detail::ScreenTri st;
+                    tris.emplace_back();
+                    detail::ScreenTri& st = tris.back();
                     for (int c = 0; c < 3; c++) {
-                        st.x[c] = tri[c]->x; st.y[c] = tri[c]->y; st.z[c] = tri[c]->z; st.rhw[c] = tri[c]->rhw;
-                        for (int a = 0; a < 3; a++) {
-                            st.lit[c][a] = tri[c]->v->lit[a];
-                            st.normal[c][a] = tri[c]->v->n[a];
+                        st.x[c] = tri[c]->x; st.y[c] = tri[c]->y; st.z[c] = tri[c]->z;
+                        if (need_rhw) st.rhw[c] = tri[c]->rhw;
+                        if (need_lit) {
+                            for (int a = 0; a < 3; a++) st.lit[c][a] = tri[c]->v->lit[a];
+                        }
+                        if (need_normals) {
+                            for (int a = 0; a < 3; a++) st.normal[c][a] = tri[c]->v->n[a];
                         }
                     }
-                    for (int a = 0; a < 3; a++) { st.albedo[a] = inst.albedo[a]; st.albedo_lin[a] = alb_lin[a]; }
-                    st.shape = inst.shape_id;
-                    tris.push_back(st);
+                    if (need_albedo) for (int a = 0; a < 3; a++) st.albedo[a] = inst.albedo[a];
+                    if (need_rhw) for (int a = 0; a < 3; a++) st.albedo_lin[a] = alb_lin[a];
+                    if (want_shape) st.shape = inst.shape_id;
                 }
             }
         }
@@ -394,8 +460,7 @@ void Scene::render_impl(
     // ---- Passes ------------------------------------------------------------------------------------
     // Every pass draws the same triangles with a different colour payload; depth and triangle id come
     // with each. Pass 1 is the first one requested.
-    enum Payload { kPAlbedo, kPLit, kPNormal };
-    const bool want_shape = (mask & kShape) != 0;
+    enum Payload { kPDepthOnly, kPAlbedo, kPLit, kPNormal };
     std::vector<uint32_t>& shape_of = rs.shape_cache;   // per triangle of the frame: shape id (same for all passes)
     // Triangles of the frame in world order; shape ids per triangle are only needed when kShape is requested.
     std::vector<size_t> first_tri(worlds_ + 1, 0);
@@ -438,18 +503,31 @@ void Scene::render_impl(
             for (const detail::ScreenTri& st : per_world[w]) {
                 Triangle& t = f.triangles[o];
                 t.viewport = w;
-                t.flat = payload == kPAlbedo;
+                t.flat = payload == kPAlbedo || payload == kPDepthOnly;
                 t.perspective = shaded;
                 t.shader = shaded ? 1 : 0;
                 t.attr_offset = shaded ? static_cast<uint32_t>(o * kAttrsPerTriangle) : 0;
+                t.own_state = false;
                 for (int c = 0; c < 3; c++) {
                     Vertex& v = t.v[c];
-                    v.x = st.x[c]; v.y = st.y[c]; v.z = st.z[c]; v.rhw = shaded ? st.rhw[c] : 1.0f;
-                    for (int a = 0; a < 3; a++) {
-                        v.color[a] = payload == kPAlbedo ? st.albedo[a] : payload == kPLit ? st.lit[c][a] : st.normal[c][a];
+                    v.x = st.x[c]; v.y = st.y[c]; v.z = st.z[c];
+                    if (shaded) v.rhw = st.rhw[c];
+                }
+                if (payload == kPAlbedo) {
+                    for (int a = 0; a < 3; a++) t.v[0].color[a] = st.albedo[a];
+                    t.v[0].color[3] = 1.0f;
+                } else if (payload == kPLit && !shaded) {
+                    for (int c = 0; c < 3; c++) {
+                        for (int a = 0; a < 3; a++) t.v[c].color[a] = st.lit[c][a];
+                        t.v[c].color[3] = 1.0f;
                     }
-                    v.color[3] = 1.0f;
-                    if (shaded) {
+                } else if (payload == kPNormal) {
+                    for (int c = 0; c < 3; c++) {
+                        for (int a = 0; a < 3; a++) t.v[c].color[a] = st.normal[c][a];
+                        t.v[c].color[3] = 1.0f;
+                    }
+                } else if (shaded) {
+                    for (int c = 0; c < 3; c++) {
                         float* at = &f.attrs[o * kAttrsPerTriangle + 6 * static_cast<size_t>(c)];
                         for (int a = 0; a < 3; a++) { at[a] = st.normal[c][a]; at[3 + a] = st.albedo_lin[a]; }
                     }
@@ -478,54 +556,84 @@ void Scene::render_impl(
     };
 
     const double inv_fx = 1.0 / fx, inv_fy = 1.0 / fy;
+    const size_t img = static_cast<size_t>(cam.width) * cam.height;
+    if (out.depth && (rs.ray_w != cam.width || rs.ray_h != cam.height || rs.ray_fx != fx || rs.ray_fy != fy)) {
+        rs.ray_scale.resize(img);
+        for (uint32_t y = 0; y < cam.height; y++) {
+            const double yn = (cam.height * 0.5 - y - 0.5) * inv_fy;
+            const double yn2 = 1.0 + yn * yn;
+            for (uint32_t x = 0; x < cam.width; x++) {
+                const double xn = (x + 0.5 - cam.width * 0.5) * inv_fx;
+                rs.ray_scale[static_cast<size_t>(y) * cam.width + x] = static_cast<float>(std::sqrt(yn2 + xn * xn));
+            }
+        }
+        rs.ray_w = cam.width; rs.ray_h = cam.height; rs.ray_fx = fx; rs.ray_fy = fy;
+    }
     bool have_geometry = false;
     auto slot_index = [&](const Framebuffer& fb, uint32_t w, uint32_t x, uint32_t y) {
         const Viewport& vp = base.viewports[w];
         return fb.index(static_cast<uint32_t>(vp.x) + x, static_cast<uint32_t>(vp.y) + y);
     };
-    const size_t img = static_cast<size_t>(cam.width) * cam.height;
     auto geometry_from = [&](const Framebuffer& fb) {
         if (have_geometry || !(mask & (kDepth | kForwardDepth | kShape))) return;
         have_geometry = true;
         const bool has_id = !fb.id.empty();
+        const float fn = static_cast<float>(far_d * near_d);
+        const float f_far = static_cast<float>(far_d);
+        const float f_diff = static_cast<float>(far_d - near_d);
+        const float* ray = rs.ray_scale.data();
+        const uint32_t W = cam.width, H = cam.height;
         const auto a0 = Clock::now();
         parallel_for(worlds_, threads, [&](uint32_t w) {
-            for (uint32_t y = 0; y < cam.height; y++) {
-                for (uint32_t x = 0; x < cam.width; x++) {
-                    const size_t i = slot_index(fb, w, x, y), o = w * img + static_cast<size_t>(y) * cam.width + x;
-                    // Under DepthFunc::Less with clear_depth == 1.0f, every rasterized fragment has depth < 1.0f,
-                    // so depth-only passes skip the id plane (halving device DRAM writes and PCIe read-back).
-                    const uint32_t id = has_id ? fb.id[i] : 0u;
-                    const bool hit = has_id ? (id != 0) : (fb.depth[i] < 1.0f);
+            const Viewport& vp = base.viewports[w];
+            const size_t o_world = static_cast<size_t>(w) * img;
+            if (!has_id && out.depth && !out.forward_depth && !out.shape) {
+                for (uint32_t y = 0; y < H; y++) {
+                    const float* d_in = &fb.depth[fb.index(static_cast<uint32_t>(vp.x), static_cast<uint32_t>(vp.y) + y)];
+                    const float* r_in = ray + static_cast<size_t>(y) * W;
+                    float* d_out = out.depth + o_world + static_cast<size_t>(y) * W;
+                    for (uint32_t x = 0; x < W; x++) {
+                        const float z = d_in[x];
+                        d_out[x] = z < 1.0f ? (fn / (f_far - z * f_diff)) * r_in[x] : 0.0f;
+                    }
+                }
+                return;
+            }
+            for (uint32_t y = 0; y < H; y++) {
+                const size_t row_fb = fb.index(static_cast<uint32_t>(vp.x), static_cast<uint32_t>(vp.y) + y);
+                const float* d_in = &fb.depth[row_fb];
+                const uint32_t* id_in = has_id ? &fb.id[row_fb] : nullptr;
+                const float* r_in = out.depth ? (ray + static_cast<size_t>(y) * W) : nullptr;
+                const size_t row_o = o_world + static_cast<size_t>(y) * W;
+                for (uint32_t x = 0; x < W; x++) {
+                    const uint32_t id = has_id ? id_in[x] : 0u;
+                    const float z = d_in[x];
+                    const bool hit = has_id ? (id != 0) : (z < 1.0f);
                     if (!hit) {
-                        if (out.depth) out.depth[o] = 0.0f;
-                        if (out.forward_depth) out.forward_depth[o] = 0.0f;
-                        if (out.shape) out.shape[o] = 0xFFFFFFFFu;
+                        if (out.depth) out.depth[row_o + x] = 0.0f;
+                        if (out.forward_depth) out.forward_depth[row_o + x] = 0.0f;
+                        if (out.shape) out.shape[row_o + x] = 0xFFFFFFFFu;
                         continue;
                     }
-                    const double z = fb.depth[i];
-                    const double d = far_d * near_d / (far_d - z * (far_d - near_d));   // distance along the axis
-                    if (out.forward_depth) out.forward_depth[o] = static_cast<float>(d);
-                    if (out.depth) {
-                        const double xn = (x + 0.5 - cam.width * 0.5) * inv_fx, yn = (cam.height * 0.5 - y - 0.5) * inv_fy;
-                        out.depth[o] = static_cast<float>(d * std::sqrt(1.0 + xn * xn + yn * yn));
-                    }
-                    if (out.shape) out.shape[o] = shape_of[id - 1];
+                    const float d = fn / (f_far - z * f_diff);   // distance along the axis
+                    if (out.forward_depth) out.forward_depth[row_o + x] = d;
+                    if (out.depth) out.depth[row_o + x] = d * r_in[x];
+                    if (out.shape) out.shape[row_o + x] = shape_of[id - 1];
                 }
             }
         });
         local.assemble_ms += std::chrono::duration<double, std::milli>(Clock::now() - a0).count();
     };
     auto colour_from = [&](const Framebuffer& fb, uint8_t* dst) {
+        const uint32_t W = cam.width, H = cam.height;
         const auto a0 = Clock::now();
         parallel_for(worlds_, threads, [&](uint32_t w) {
-            for (uint32_t y = 0; y < cam.height; y++)
-                for (uint32_t x = 0; x < cam.width; x++) {
-                    const uint32_t c = fb.color[slot_index(fb, w, x, y)];
-                    uint8_t* p = dst + (w * img + static_cast<size_t>(y) * cam.width + x) * 4;
-                    p[0] = static_cast<uint8_t>(c); p[1] = static_cast<uint8_t>(c >> 8);
-                    p[2] = static_cast<uint8_t>(c >> 16); p[3] = static_cast<uint8_t>(c >> 24);
-                }
+            const Viewport& vp = base.viewports[w];
+            const size_t o_world = static_cast<size_t>(w) * img;
+            for (uint32_t y = 0; y < H; y++) {
+                const uint32_t* src = &fb.color[fb.index(static_cast<uint32_t>(vp.x), static_cast<uint32_t>(vp.y) + y)];
+                std::memcpy(dst + (o_world + static_cast<size_t>(y) * W) * 4, src, static_cast<size_t>(W) * 4);
+            }
         });
         local.assemble_ms += std::chrono::duration<double, std::milli>(Clock::now() - a0).count();
     };
@@ -563,7 +671,7 @@ void Scene::render_impl(
         geometry_from(fb);
     }
     if (!have_geometry && (mask & (kDepth | kForwardDepth | kShape))) {
-        const Frame& f = timed_build(kPAlbedo);
+        const Frame& f = timed_build(kPDepthOnly);
         geometry_from(timed_render(f, geom_planes));
     }
     local.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

@@ -40,6 +40,7 @@ inline void raster_clear_tile(float clear_depth, float cr, float cg, float cb, f
         sfpi::dst_reg[kSlotDx * kVectors + v] = col * 16.0f - 248.0f;
         sfpi::dst_reg[kSlotDy * kVectors + v] = row * 16.0f - 248.0f;
         sfpi::dst_reg[kSlotZ * kVectors + v] = clear_depth;
+#if (RASTER_PLANE_MASK & 1)
 #ifdef RASTER_PACKED_COLOUR
         sfpi::dst_reg[kSlotR * kVectors + v] = sfpi::vUInt(clear_packed);
         (void)cr; (void)cg; (void)cb; (void)ca;
@@ -50,7 +51,12 @@ inline void raster_clear_tile(float clear_depth, float cr, float cg, float cb, f
         sfpi::dst_reg[kSlotA * kVectors + v] = ca;
         (void)clear_packed;
 #endif
+#else
+        (void)cr; (void)cg; (void)cb; (void)ca; (void)clear_packed;
+#endif
+#if (RASTER_PLANE_MASK & 4) || defined(RASTER_COVER_COUNT)
         sfpi::dst_reg[kSlotId * kVectors + v] = 0.0f;
+#endif
     }
 }
 
@@ -165,14 +171,18 @@ __attribute__((always_inline)) inline void shade_vector(const TriScalars& s, sfp
         if constexpr (LESS_EQUAL) {
             v_if (z <= zo) {
                 sfpi::dst_reg[kSlotZ * kVectors] = z;
+#if (RASTER_PLANE_MASK & 4)
                 sfpi::dst_reg[kSlotId * kVectors] = s.id;
+#endif
                 write_colour<FLAT, PERSP>(s, dx, dy);
             }
             v_endif;
         } else {
             v_if (z < zo) {
                 sfpi::dst_reg[kSlotZ * kVectors] = z;
+#if (RASTER_PLANE_MASK & 4)
                 sfpi::dst_reg[kSlotId * kVectors] = s.id;
+#endif
                 write_colour<FLAT, PERSP>(s, dx, dy);
             }
             v_endif;
@@ -206,6 +216,75 @@ __attribute__((always_inline)) inline void draw_vector(const TriScalars& s) {
     }
 }
 
+#if !(RASTER_PLANE_MASK & 4) && !defined(RASTER_PACKED_COLOUR) && !defined(RASTER_EXP_FORCE_CLASS)
+// Triangle-major channel pass helpers (when kSlotId is not requested as an output plane, slot 7 holds
+// the per-vector edge/depth pass flag so every plane's 3 scalars stay hoisted in SFPU LREGs across
+// all touched vectors instead of reloading via runtime SFPLOADI per vector — Spike B's 3.5x win).
+__attribute__((always_inline)) inline void edge_pass_init(uint32_t mask, float a, float b, float c) {
+    sfpi::vFloat va = a, vb = b, vc = c;
+    while (mask != 0u) {
+        if (mask & 1u) {
+            sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
+            sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
+            sfpi::dst_reg[kSlotId * kVectors] = va * dx + (vb * dy + vc);
+        }
+        mask >>= 1;
+        sfpi::dst_reg++;
+    }
+    ckernel::math::clear_dst_reg_addr();
+}
+
+__attribute__((always_inline)) inline void edge_pass_next(uint32_t mask, float a, float b, float c) {
+    sfpi::vFloat va = a, vb = b, vc = c;
+    while (mask != 0u) {
+        if (mask & 1u) {
+            sfpi::vFloat e = sfpi::dst_reg[kSlotId * kVectors];
+            v_if (e >= 0.0f) {
+                sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
+                sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
+                sfpi::dst_reg[kSlotId * kVectors] = va * dx + (vb * dy + vc);
+            }
+            v_endif;
+        }
+        mask >>= 1;
+        sfpi::dst_reg++;
+    }
+    ckernel::math::clear_dst_reg_addr();
+}
+
+template <uint32_t SLOT>
+__attribute__((always_inline)) inline void colour_channel_pass(uint32_t mask, float gx, float gy, float c) {
+    ckernel::math::clear_dst_reg_addr();
+    if (gx == 0.0f && gy == 0.0f) {
+        sfpi::vFloat vc = c;
+        while (mask != 0u) {
+            if (mask & 1u) {
+                sfpi::vFloat pass = sfpi::dst_reg[kSlotId * kVectors];
+                v_if (pass >= 0.0f) { sfpi::dst_reg[SLOT * kVectors] = vc; }
+                v_endif;
+            }
+            mask >>= 1;
+            sfpi::dst_reg++;
+        }
+        return;
+    }
+    sfpi::vFloat vx = gx, vy = gy, vc = c;
+    while (mask != 0u) {
+        if (mask & 1u) {
+            sfpi::vFloat pass = sfpi::dst_reg[kSlotId * kVectors];
+            v_if (pass >= 0.0f) {
+                sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
+                sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
+                sfpi::dst_reg[SLOT * kVectors] = vx * dx + (vy * dy + vc);
+            }
+            v_endif;
+        }
+        mask >>= 1;
+        sfpi::dst_reg++;
+    }
+}
+#endif
+
 // Draw one triangle record (see raster_layout.h) into the tile. The destination counter advances
 // one vector per iteration (dst_reg++), so every SFPU instruction word is a compile-time constant
 // (no runtime index arithmetic on the RISC-V core, which is the bottleneck). The record's
@@ -215,6 +294,116 @@ template <bool FLAT, bool PERSP, bool LESS_EQUAL, bool COVER>
 inline void raster_triangle_impl(const volatile float* rec) {
     const TriScalars s = load_scalars<FLAT, PERSP>(rec);
     const volatile uint32_t* classes = reinterpret_cast<const volatile uint32_t*>(rec) + ttr::layout::kVecClass;
+#if !(RASTER_PLANE_MASK & 4) && !defined(RASTER_PACKED_COLOUR) && !defined(RASTER_EXP_FORCE_CLASS)
+    if constexpr (!COVER && !PERSP) {
+        const uint32_t c0 = classes[0], c1 = classes[1];
+        uint32_t partial_mask = 0u, active_mask = 0u;
+        for (uint32_t i = 0; i < 16; i++) {
+            const uint32_t k0 = (c0 >> (2 * i)) & 3u;
+            if (k0 != 0u) {
+                active_mask |= (1u << i);
+                if (k0 == 1u) partial_mask |= (1u << i);
+            }
+            const uint32_t k1 = (c1 >> (2 * i)) & 3u;
+            if (k1 != 0u) {
+                active_mask |= (1u << (i + 16));
+                if (k1 == 1u) partial_mask |= (1u << (i + 16));
+            }
+        }
+        const uint32_t n_active = static_cast<uint32_t>(__builtin_popcount(active_mask));
+        if (n_active == 0u) return;
+        if (n_active >= 3u) {
+            if (partial_mask != 0u) {
+                edge_pass_init(partial_mask, s.a0, s.b0, s.c0);
+                edge_pass_next(partial_mask, s.a1, s.b1, s.c1);
+                edge_pass_next(partial_mask, s.a2, s.b2, s.c2);
+            }
+            // Depth pass with hoisted depth-plane scalars (updates kSlotZ and writes pass flag to kSlotId).
+            {
+                sfpi::vFloat vzx = s.zx, vzy = s.zy, vzc = s.zc;
+                uint32_t m = active_mask, pm = partial_mask;
+                while (m != 0u) {
+                    if (m & 1u) {
+                        sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
+                        sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
+                        sfpi::vFloat z = vzx * dx + (vzy * dy + vzc);
+                        sfpi::vFloat zo = sfpi::dst_reg[kSlotZ * kVectors];
+                        if (pm & 1u) {
+                            sfpi::vFloat e = sfpi::dst_reg[kSlotId * kVectors];
+#if !defined(RASTER_EXP_NO_COLOUR) && (RASTER_PLANE_MASK & 1)
+                            sfpi::vFloat pass = -1.0f;
+                            v_if (e >= 0.0f) {
+                                if constexpr (LESS_EQUAL) {
+                                    v_if (z <= zo) { sfpi::dst_reg[kSlotZ * kVectors] = z; pass = 1.0f; } v_endif;
+                                } else {
+                                    v_if (z < zo) { sfpi::dst_reg[kSlotZ * kVectors] = z; pass = 1.0f; } v_endif;
+                                }
+                            }
+                            v_endif;
+                            sfpi::dst_reg[kSlotId * kVectors] = pass;
+#else
+                            v_if (e >= 0.0f) {
+                                if constexpr (LESS_EQUAL) {
+                                    v_if (z <= zo) { sfpi::dst_reg[kSlotZ * kVectors] = z; } v_endif;
+                                } else {
+                                    v_if (z < zo) { sfpi::dst_reg[kSlotZ * kVectors] = z; } v_endif;
+                                }
+                            }
+                            v_endif;
+#endif
+                        } else {
+#if !defined(RASTER_EXP_NO_COLOUR) && (RASTER_PLANE_MASK & 1)
+                            sfpi::vFloat pass = -1.0f;
+                            if constexpr (LESS_EQUAL) {
+                                v_if (z <= zo) { sfpi::dst_reg[kSlotZ * kVectors] = z; pass = 1.0f; } v_endif;
+                            } else {
+                                v_if (z < zo) { sfpi::dst_reg[kSlotZ * kVectors] = z; pass = 1.0f; } v_endif;
+                            }
+                            sfpi::dst_reg[kSlotId * kVectors] = pass;
+#else
+                            if constexpr (LESS_EQUAL) {
+                                v_if (z <= zo) { sfpi::dst_reg[kSlotZ * kVectors] = z; } v_endif;
+                            } else {
+                                v_if (z < zo) { sfpi::dst_reg[kSlotZ * kVectors] = z; } v_endif;
+                            }
+#endif
+                        }
+                    }
+                    m >>= 1;
+                    pm >>= 1;
+                    sfpi::dst_reg++;
+                }
+            }
+#if !defined(RASTER_EXP_NO_COLOUR) && (RASTER_PLANE_MASK & 1)
+            if constexpr (FLAT) {
+                ckernel::math::clear_dst_reg_addr();
+                sfpi::vFloat vr = s.rc, vg = s.gc, vb = s.bc, va = s.ac;
+                uint32_t m = active_mask;
+                while (m != 0u) {
+                    if (m & 1u) {
+                        sfpi::vFloat pass = sfpi::dst_reg[kSlotId * kVectors];
+                        v_if (pass >= 0.0f) {
+                            sfpi::dst_reg[kSlotR * kVectors] = vr;
+                            sfpi::dst_reg[kSlotG * kVectors] = vg;
+                            sfpi::dst_reg[kSlotB * kVectors] = vb;
+                            sfpi::dst_reg[kSlotA * kVectors] = va;
+                        }
+                        v_endif;
+                    }
+                    m >>= 1;
+                    sfpi::dst_reg++;
+                }
+            } else {
+                colour_channel_pass<kSlotR>(active_mask, s.rx, s.ry, s.rc);
+                colour_channel_pass<kSlotG>(active_mask, s.gx, s.gy, s.gc);
+                colour_channel_pass<kSlotB>(active_mask, s.bx, s.by, s.bc);
+                colour_channel_pass<kSlotA>(active_mask, s.ax, s.ay, s.ac);
+            }
+#endif
+            return;
+        }
+    }
+#endif
     for (uint32_t half = 0; half < 2; half++) {
         uint32_t bits = classes[half];
         for (uint32_t i = 0; i < 16; i++) {
@@ -313,14 +502,18 @@ __attribute__((always_inline)) inline void shade_vector_state(const TriScalars& 
     if constexpr (LEQ) {
         v_if (z <= zo) {
             if (s.depth_write) { sfpi::dst_reg[kSlotZ * kVectors] = z; }
+#if (RASTER_PLANE_MASK & 4)
             sfpi::dst_reg[kSlotId * kVectors] = s.id;
+#endif
             if (s.blend) { write_colour_blend<FLAT, PERSP>(s, dx, dy); } else { write_colour<FLAT, PERSP>(s, dx, dy); }
         }
         v_endif;
     } else {
         v_if (z < zo) {
             if (s.depth_write) { sfpi::dst_reg[kSlotZ * kVectors] = z; }
+#if (RASTER_PLANE_MASK & 4)
             sfpi::dst_reg[kSlotId * kVectors] = s.id;
+#endif
             if (s.blend) { write_colour_blend<FLAT, PERSP>(s, dx, dy); } else { write_colour<FLAT, PERSP>(s, dx, dy); }
         }
         v_endif;

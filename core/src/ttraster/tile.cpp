@@ -94,10 +94,63 @@ TileCoverage classify_vector(const SetupTriangle& t, int tx, int ty, int v) {
 }
 
 VectorClasses classify_vectors(const SetupTriangle& t, int tx, int ty, TileCoverage tile_class) {
+    if (tile_class == TileCoverage::Full) {
+        return VectorClasses{{0xAAAAAAAAu, 0xAAAAAAAAu}};
+    }
+    const int64_t min_x = std::min({t.x[0], t.x[1], t.x[2]}), max_x = std::max({t.x[0], t.x[1], t.x[2]});
+    const int64_t min_y = std::min({t.y[0], t.y[1], t.y[2]}), max_y = std::max({t.y[0], t.y[1], t.y[2]});
+    const int64_t tx_px = static_cast<int64_t>(tx) * kTileSize;
+    const int64_t ty_px = static_cast<int64_t>(ty) * kTileSize;
+
+    // 4 x-slots: (face_x in {0, 1}) * 2 + (parity in {0, 1}), spanning [col0, col0 + 14].
+    int64_t x_lo[4], x_hi[4];
+    bool x_ok[4];
+    for (int xs = 0; xs < 4; xs++) {
+        const int64_t col0 = tx_px + 16 * (xs >> 1) + (xs & 1);
+        x_lo[xs] = centre(col0);
+        x_hi[xs] = centre(col0 + 14);
+        x_ok[xs] = !(x_hi[xs] < min_x || x_lo[xs] > max_x);
+    }
+    // 8 y-slots: (face_y in {0, 1}) * 4 + (row_band in {0..3}), spanning [row0, row0 + 3].
+    int64_t y_lo[8], y_hi[8];
+    bool y_ok[8];
+    for (int ys = 0; ys < 8; ys++) {
+        const int64_t row0 = ty_px + 16 * (ys >> 2) + 4 * (ys & 3);
+        y_lo[ys] = centre(row0);
+        y_hi[ys] = centre(row0 + 3);
+        y_ok[ys] = !(y_hi[ys] < min_y || y_lo[ys] > max_y);
+    }
+
+    int64_t ex_min[3][4], ex_max[3][4], ey_min[3][8], ey_max[3][8];
+    for (int i = 0; i < 3; i++) {
+        const Edge& e = t.edge[i];
+        const int64_t c_bias = e.c - (e.top_left ? 0 : 1);
+        for (int xs = 0; xs < 4; xs++) {
+            const int64_t a0 = e.a * x_lo[xs], a1 = e.a * x_hi[xs];
+            ex_min[i][xs] = (e.a >= 0 ? a0 : a1) + c_bias;
+            ex_max[i][xs] = (e.a >= 0 ? a1 : a0) + c_bias;
+        }
+        for (int ys = 0; ys < 8; ys++) {
+            const int64_t b0 = e.b * y_lo[ys], b1 = e.b * y_hi[ys];
+            ey_min[i][ys] = e.b >= 0 ? b0 : b1;
+            ey_max[i][ys] = e.b >= 0 ? b1 : b0;
+        }
+    }
+
     VectorClasses c{{0, 0}};
     for (int v = 0; v < kVectorsPerTile; v++) {
-        const TileCoverage k = tile_class == TileCoverage::Full ? TileCoverage::Full : classify_vector(t, tx, ty, v);
-        c.word[v / 16] |= static_cast<uint32_t>(k) << (2 * (v % 16));
+        const int face = v >> 3, vv = v & 7;
+        const int xs = ((face & 1) << 1) | (vv & 1);
+        const int ys = ((face >> 1) << 2) | (vv >> 1);
+        if (!x_ok[xs] || !y_ok[ys]) continue;
+        if (ex_max[0][xs] + ey_max[0][ys] < 0 || ex_max[1][xs] + ey_max[1][ys] < 0 ||
+            ex_max[2][xs] + ey_max[2][ys] < 0) {
+            continue;
+        }
+        const bool full = (ex_min[0][xs] + ey_min[0][ys] >= 0) && (ex_min[1][xs] + ey_min[1][ys] >= 0) &&
+                          (ex_min[2][xs] + ey_min[2][ys] >= 0);
+        const uint32_t k = full ? static_cast<uint32_t>(TileCoverage::Full) : static_cast<uint32_t>(TileCoverage::Partial);
+        c.word[v >> 4] |= k << (2 * (v & 15));
     }
     return c;
 }

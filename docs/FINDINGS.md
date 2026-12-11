@@ -349,8 +349,8 @@ Programs that produce a NaN, an infinity or a subnormal on sampled inputs are di
 | Host CPU | 16-core / 32-thread x86_64 desktop CPU | `lscpu` |
 | GPU | NVIDIA GeForce RTX 5090 (170 SMs, SM 12.0, 31 GiB, CUDA 13.0, Vulkan 1.4.312) | `nvidia-smi`, `nvcc`, `vk_offscreen` |
 | Tenstorrent card | 1 × Blackhole p150a, firmware `19.15.0`, KMD `2.12.0`, 8 × 4080 MiB DRAM, 1536 KiB L1/core | `probe_device`, `tt-smi` |
-| Worker grid (`compute_with_storage_grid_size`) | Logical 12 × 10, worker grid **11 × 10 = 110 worker cores** (vs 12 × 10 = 120 on the Galaxy chips; queried at runtime, never hardcoded) | `probe_device` |
-| PCIe link (p150a) | Capable of Gen5 x16 (`32.0 GT/s × 16`), currently negotiated at **Gen5 x8** (`32.0 GT/s × 8`, shared x8/x8 bifurcation with the RTX 5090) | sysfs `current_link_*` / `max_link_*`, `tt-smi` |
+| Worker grid (`compute_with_storage_grid_size`) | Logical 12 × 10; worker grid **11 × 10 = 110 worker cores** with `WORKER` dispatch, **12 × 10 = 120 worker cores** with `ETH` dispatch (`DispatchCoreType::ETH`, now enabled automatically on standalone 1-chip hosts; override via `TTR_DISPATCH_CORE=eth|worker`) | `probe_device --eth` |
+| PCIe link (p150a) | Capable of Gen5 x16 (`32.0 GT/s × 16`), currently negotiated at **Gen5 x8** (`32.0 GT/s × 8`, shared x8/x8 bifurcation with the RTX 5090); `IOMMU: disabled` (so `tt-metal` `experimental::PinnedMemory` returns `max_pins = 0` via `GetMemoryPinningParameters`) | sysfs `current_link_*` / `max_link_*`, `tt-smi` |
 | Host ↔ p150a bandwidth (Spike E, 256 MiB) | **9.33 GB/s write, 8.58 GB/s read** | `spike_e unit` |
 | `tt-metal` | Built `v0.80.0-dev` checkout (clang-20 Release); all 102 host/device targets build and pass 1-chip acceptance (`scripts/test_device.sh`, `scripts/test_python.sh`, `scripts/test_serverd.sh`, `scripts/test_pool.sh`) | `scripts/build.sh` |
 
