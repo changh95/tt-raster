@@ -436,3 +436,18 @@ Four low-risk optimizations implemented and verified bit-identical across all 17
 | Track I 1,024 × 96 × 96 `rgb + depth` | 44.7 ms (22,887 img/s) | **35.5 ms** (28,885 img/s) | **1.26×** |
 | Track S trained roadway `.ply` (228k, 1280 × 720, excl. proj) | 204.2 ms | **196.3 ms** | **1.04×** |
 
+### Dedicated FP32 Dest 3DGS kernel (`plugins/gaussian/src/tensix`, 2026-12-11)
+
+Replaced the two-triangle + RGBA8 fragment-shader 3DGS path (`--backend tensix-tri`) with a dedicated front-to-back FP32 Dest SFPU kernel (`TensixGsRenderer`, default for `--backend tensix`): 64-byte splat records (64/page), 3-pass 11-bit LSD radix sort, parallel row-band tile binning with exact 32-bit per-vector AABB submasks, LPT greedy load balancing across chips × worker cores, FP32 R/G/B/T accumulation in Dest with sign-bit (`-T`) early termination (`next_T < 1e-4`), and background blend + opaque RGBA8 pack at tile finalize.
+
+Host A, 1 × p150a (110 worker cores, Gen5 x8), 1280 × 720, median of warm frames (excluding projection, which is identical across all CPU/p150a backends):
+
+| Scene (1280 × 720) | 32T CPU float ref (bin + raster) | p150a shader-triangle (`tensix-tri`) | p150a dedicated FP32 (`tensix`) | Speedup (vs old p150a / vs 32T CPU) | PSNR & max err (old → new) |
+| --- | --- | --- | --- | --- | --- |
+| Trained roadway `.ply` (228k, SH0) | 209.2 ms (21.1 + 188.1) | 196.3 ms | **12.4–13.7 ms** (73–80 FPS; dev 3.2 ms) | **14.3–15.8× / 15.3–16.9×** | 56.40 dB (5) → **104.10 dB (1)** |
+| Demo 200k (SH1) | 148.5 ms (42.8 + 105.7) | 340.3 ms | **27.2–28.1 ms** (36–37 FPS; dev 12.0 ms) | **12.1–12.5× / 5.3–5.5×** | 51.09 dB (15) → **102.13 dB (1)** |
+| Demo 800k (SH1) | 748.5 ms (273.1 + 475.4) | 1,513.8 ms | **115.5 ms** (dev 48.3 ms) | **13.1× / 6.5×** | 41.40 dB (28) → **99.76 dB (1)** |
+| Synthetic 20k (SH3, `test_gaussian.py`) | — | 50.88 dB | **98.75 dB** | — | 50.88 dB → **98.75 dB** |
+
+Breakdown with `TTR_TIMING_BARRIERS=1`: trained roadway `.ply` 13.9 ms (sort 2.0, bin 2.1, encode 1.3, upload 2.5, device 3.2, readback 0.4 ms); demo 200k 27.2 ms (sort 2.1, bin 4.5, encode 2.4, upload 4.8, device 12.0, readback 0.3 ms); demo 800k 115.5 ms (sort 7.2, bin 24.3, encode 13.7, upload 13.9, device 48.3, readback 0.5 ms). One p150a now outperforms the 32-thread desktop CPU by **5.5–16.9×** on 3DGS with near-exact FP32 accuracy (99–104 dB PSNR, max 1 LSB).
+

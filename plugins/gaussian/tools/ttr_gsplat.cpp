@@ -24,6 +24,7 @@
 #include "gs/render.h"
 #include "ttraster/remote.h"
 #ifdef TT_RASTER_WITH_TENSIX
+#include "tensix/gs_tensix.h"
 #include "tensix/tensix_backend.h"
 #endif
 
@@ -114,10 +115,40 @@ int main(int argc, char** argv) {
         if (!out_prefix.empty()) write_png(out_prefix + "_ref.png", ref_img);
     }
     if (!backend_name.empty()) {
+        if (backend_name == "tensix") {
+#ifdef TT_RASTER_WITH_TENSIX
+            TensixGsRenderer gs_dev(chips);
+            TensixGsStats st;
+            Image img = gs_dev.render(splats, cam, bg, &st);   // warm-up (kernel build + persistent buffers)
+            std::vector<double> total;
+            for (int r = 0; r < runs; r++) {
+                t0 = Clock::now();
+                img = gs_dev.render(splats, cam, bg, &st);
+                total.push_back(ms_since(t0));
+            }
+            std::sort(total.begin(), total.end());
+            if (!total.empty()) {
+                std::printf("tensix (dedicated FP32, %zu chip(s)): frame median %.1f ms | %zu records, %zu active tiles | "
+                            "sort %.1f bin %.1f encode %.1f upload %.1f device %.1f readback %.1f ms\n",
+                            chips, total[total.size() / 2], st.tile_records, st.active_tiles, st.sort_ms, st.bin_ms,
+                            st.encode_ms, st.upload_ms, st.device_ms, st.readback_ms);
+            }
+            if (!out_prefix.empty()) write_png(out_prefix + "_tensix.png", img);
+            if (!no_ref) {
+                uint32_t maxerr = 0;
+                const double p = psnr_rgb(ref_img, img, &maxerr);
+                std::printf("against the float reference: PSNR %.2f dB, max error %u levels\n", p, maxerr);
+            }
+            return 0;
+#else
+            std::fprintf(stderr, "ttr_gsplat: built without Tensix support\n");
+            return 2;
+#endif
+        }
         std::unique_ptr<Backend> backend;
         if (backend_name == "reference") backend = std::make_unique<ReferenceBackend>();
         else if (backend_name == "remote") backend = std::make_unique<RemoteBackend>();
-        else if (backend_name == "tensix") {
+        else if (backend_name == "tensix-tri") {
 #ifdef TT_RASTER_WITH_TENSIX
             backend = make_tensix_backend(chips);
 #else

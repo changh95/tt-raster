@@ -12,6 +12,7 @@
 #include "gs/render.h"
 #include "ttraster/remote.h"
 #ifdef TT_RASTER_WITH_TENSIX
+#include "tensix/gs_tensix.h"
 #include "tensix/tensix_backend.h"
 #endif
 
@@ -26,7 +27,10 @@ struct ttr_gs_scene {
 };
 
 struct ttr_gs_renderer {
-    std::unique_ptr<ttr::Backend> backend;   // null: the float CPU reference
+    std::unique_ptr<ttr::Backend> backend;   // null: the float CPU reference (or tensix_gs)
+#ifdef TT_RASTER_WITH_TENSIX
+    std::unique_ptr<ttr::gs::TensixGsRenderer> tensix_gs;
+#endif
 };
 
 extern "C" {
@@ -109,6 +113,13 @@ ttr_gs_renderer* ttr_gs_renderer_create(const char* backend, uint32_t n_chips) {
             r->backend = std::make_unique<ttr::RemoteBackend>();
         } else if (b == "tensix") {
 #ifdef TT_RASTER_WITH_TENSIX
+            r->tensix_gs = std::make_unique<ttr::gs::TensixGsRenderer>(n_chips == 0 ? 1 : n_chips);
+#else
+            g_error = "this libttraster_gaussian was built without Tensix support";
+            return nullptr;
+#endif
+        } else if (b == "tensix-tri") {
+#ifdef TT_RASTER_WITH_TENSIX
             r->backend = ttr::make_tensix_backend(n_chips == 0 ? 1 : n_chips);
 #else
             g_error = "this libttraster_gaussian was built without Tensix support";
@@ -138,6 +149,10 @@ int ttr_gs_render(ttr_gs_renderer* renderer, const ttr_gs_scene* scene, const tt
         const double project_ms = ms_since(t0);
         t0 = Clock::now();
         ttr::Image img;
+#ifdef TT_RASTER_WITH_TENSIX
+        if (renderer->tensix_gs) img = renderer->tensix_gs->render(splats, cam, background);
+        else
+#endif
         if (renderer->backend == nullptr) img = ttr::gs::to_image(ttr::gs::render_reference(splats, cam, background));
         else img = ttr::gs::render_backend(splats, cam, background, *renderer->backend);
         std::memcpy(rgba, img.rgba.data(), img.rgba.size());
