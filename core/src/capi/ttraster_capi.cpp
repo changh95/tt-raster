@@ -358,8 +358,8 @@ uint32_t ttr_frame_texture_mips(ttr_context* ctx, const ttr_texture_desc* desc, 
             return UINT32_MAX;
         }
         if (desc == nullptr || desc->width == 0 || desc->height == 0 ||
-            desc->width > static_cast<uint32_t>(ttr::kMaxTargetSize) || desc->height > static_cast<uint32_t>(ttr::kMaxTargetSize)) {
-            g_error = "texture size must be 1 to 2048 pixels in each direction";
+            desc->width > 4096u || desc->height > 4096u) {
+            g_error = "texture size must be 1 to 4096 pixels in each direction";
             return UINT32_MAX;
         }
         if (ctx->frame.textures.size() >= ttr::shader::kMaxTextures) {
@@ -387,6 +387,9 @@ uint32_t ttr_frame_texture_mips(ttr_context* ctx, const ttr_texture_desc* desc, 
         tex.wrap_t = desc->wrap_t;
         tex.filter = desc->filter;
         tex.srgb = (desc->flags & TTR_TEX_SRGB) != 0;
+        tex.is_array = (desc->flags & TTR_TEX_ARRAY) != 0;
+        tex.is_shadow = (desc->flags & TTR_TEX_SHADOW) != 0;
+        tex.shadow_func = static_cast<uint8_t>((desc->flags >> TTR_TEX_COMPARE_SHIFT) & 7u);
         tex.cache_key = desc->cache_key;
         if ((desc->flags & TTR_TEX_BORROW) != 0 && base_stride == desc->width * 4u &&
             (reinterpret_cast<uintptr_t>(base_rgba) & 3u) == 0u) {
@@ -411,8 +414,10 @@ uint32_t ttr_frame_texture_mips(ttr_context* ctx, const ttr_texture_desc* desc, 
             tex.mips.resize(nl - 1u);
             uint32_t mw = desc->width, mh = desc->height;
             for (uint32_t l = 1; l < nl; l++) {
-                mw = std::max(1u, mw >> 1);
-                mh = std::max(1u, mh >> 1);
+                if (!tex.is_array) {
+                    mw = std::max(1u, mw >> 1);
+                    mh = std::max(1u, mh >> 1);
+                }
                 const uint8_t* lptr = mips->level_rgba[l];
                 if (lptr == nullptr) {
                     g_error = "null mip level pointer";

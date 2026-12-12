@@ -134,8 +134,11 @@ enum { TTR_WRAP_REPEAT = 0, TTR_WRAP_CLAMP = 1, TTR_WRAP_MIRROR = 2 };
 enum { TTR_FILTER_NEAREST = 0, TTR_FILTER_LINEAR = 1 };
 enum { TTR_MIP_NONE = 0, TTR_MIP_NEAREST = 1, TTR_MIP_LINEAR = 2 };
 enum {
-    TTR_TEX_BORROW = 1, /* caller guarantees `rgba` (tightly packed, 4-byte aligned) stays valid until ttr_frame_end */
-    TTR_TEX_SRGB = 2    /* decode RGB channels from sRGB to linear before filtering (alpha stays linear) */
+    TTR_TEX_BORROW = 1,         /* caller guarantees `rgba` (tightly packed, 4-byte aligned) stays valid until ttr_frame_end */
+    TTR_TEX_SRGB = 2,           /* decode RGB channels from sRGB to linear before filtering (alpha stays linear) */
+    TTR_TEX_ARRAY = 4,          /* mip levels hold equal-size 2D array layers (0..n_levels-1) selected by TXL lod */
+    TTR_TEX_SHADOW = 8,         /* low 16 bits of each texel hold 16-bit UNORM depth for TTR_FLAG_TEX_SHADOW compare */
+    TTR_TEX_COMPARE_SHIFT = 4   /* bits 4..6: TTR_DEPTH_* compare func for TTR_TEX_SHADOW */
 };
 typedef struct {
     uint32_t width, height;

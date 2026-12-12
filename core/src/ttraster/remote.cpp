@@ -110,7 +110,9 @@ std::vector<uint8_t> encode_frame(const Frame& f) {
         w.put<uint32_t>(tex.wrap_s);
         w.put<uint32_t>(tex.wrap_t);
         const uint32_t extra_mips = static_cast<uint32_t>(std::min<size_t>(tex.mips.size(), shader::kMaxMipLevels - 1u));
-        w.put<uint32_t>(tex.filter | (tex.srgb ? 0x10000u : 0u) | ((tex.mip_filter & 3u) << 17) | (extra_mips << 20));
+        w.put<uint32_t>(tex.filter | (tex.srgb ? 0x10000u : 0u) | ((tex.mip_filter & 3u) << 17) | (extra_mips << 20) |
+                        (tex.is_array ? 0x1000000u : 0u) | (tex.is_shadow ? 0x2000000u : 0u) |
+                        ((static_cast<uint32_t>(tex.shadow_func) & 7u) << 26));
         w.put<uint64_t>(tex.cache_key);
         w.put<uint64_t>(tex.pixel_count());
         w.put_array(tex.data(), tex.pixel_count());
@@ -237,10 +239,13 @@ bool decode_frame(const uint8_t* data, size_t size, Frame* out, std::string* err
             tex.srgb = (filt_raw & 0x10000u) != 0u;
             tex.mip_filter = (filt_raw >> 17) & 3u;
             const uint32_t extra_mips = (filt_raw >> 20) & 0xFu;
+            tex.is_array = (filt_raw & 0x1000000u) != 0u;
+            tex.is_shadow = (filt_raw & 0x2000000u) != 0u;
+            tex.shadow_func = static_cast<uint8_t>((filt_raw >> 26) & 7u);
             tex.cache_key = r.get<uint64_t>();
             const uint64_t np = r.count(4);
-            if (!r.ok || tex.width == 0 || tex.height == 0 || tex.width > static_cast<uint32_t>(kMaxTargetSize) ||
-                tex.height > static_cast<uint32_t>(kMaxTargetSize) || tex.wrap_s > shader::kWrapMirror ||
+            if (!r.ok || tex.width == 0 || tex.height == 0 || tex.width > 4096u ||
+                tex.height > 4096u || tex.wrap_s > shader::kWrapMirror ||
                 tex.wrap_t > shader::kWrapMirror || tex.filter > shader::kFilterLinear ||
                 tex.mip_filter > shader::kMipLinear || extra_mips >= shader::kMaxMipLevels ||
                 np != static_cast<uint64_t>(tex.width) * tex.height) {
@@ -258,8 +263,8 @@ bool decode_frame(const uint8_t* data, size_t size, Frame* out, std::string* err
                     tex.mips[m].height = r.get<uint32_t>();
                     const uint64_t mnp = r.count(4);
                     if (!r.ok || tex.mips[m].width == 0 || tex.mips[m].height == 0 ||
-                        tex.mips[m].width > static_cast<uint32_t>(kMaxTargetSize) ||
-                        tex.mips[m].height > static_cast<uint32_t>(kMaxTargetSize) ||
+                        tex.mips[m].width > 4096u ||
+                        tex.mips[m].height > 4096u ||
                         mnp != static_cast<uint64_t>(tex.mips[m].width) * tex.mips[m].height) {
                         return fail("bad texture mip");
                     }

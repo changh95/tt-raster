@@ -67,7 +67,7 @@ uint32_t temporaries(uint32_t op) {
         case kOpRcp: case kOpRsq: case kOpSin: case kOpCos: return 4;
         case kOpSqrt: case kOpEx2: return 5;
         case kOpLg2: return 6;
-        case kOpTex: return 7;   // flushes all live LREGs to Dest across sh_tex2d
+        case kOpTex: case kOpDdx: case kOpDdy: return 7;   // flushes all live LREGs to Dest across helper
         default: return 0;
     }
 }
@@ -150,7 +150,7 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level) 
         }
         if (op == kOpTex) {
             const uint32_t fl = instr_flags(in[0]);
-            if (fl & (kFlagTexLod | kFlagTexBias)) {
+            if (fl & (kFlagTexLod | kFlagTexBias | kFlagTexShadow)) {
                 const uint32_t lw = in[3] >> 4;
                 if (lw & kSrcConst) {
                     const uint32_t ci = lw & kSrcIndexMask;
@@ -229,9 +229,24 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level) 
         const uint32_t op = instr_op(in[0]);
         const uint32_t sources = op_sources(op);
         w.line("    // %zu", n);
+        if (op == kOpDdx || op == kOpDdy) {
+            w.line("    {");
+            const int32_t from = reaching[n][0];
+            const uint32_t ci = in[1] & kSrcIndexMask;
+            const std::string cloc = (in[1] & kSrcConst) && ci < n_consts && const_local[ci] ? "kc" + std::to_string(ci) : std::string();
+            operand(w, "a", in[1], from >= 0 && local[static_cast<size_t>(from)] ? "d" + std::to_string(from) : std::string(), cloc);
+            w.line("        sfpi::dst_reg[kRegBase + kTmpC] = a;");
+            w.line("        sh_deriv_vec(kRegBase + %uu, kRegBase + kTmpC, s.vec_idx, %uu);",
+                   instr_dst(in[0]), op == kOpDdy ? 1u : 0u);
+            if (instr_flags(in[0]) & kFlagSat) {
+                w.line("        sfpi::dst_reg[kRegBase + %uu] = sh_sat(sfpi::dst_reg[kRegBase + %uu]);", instr_dst(in[0]), instr_dst(in[0]));
+            }
+            w.line("    }");
+            continue;
+        }
         if (op == kOpTex) {
             const uint32_t fl = instr_flags(in[0]);
-            const uint32_t tex_mode = (fl & kFlagTexLod) ? 1u : (fl & kFlagTexBias) ? 2u : 0u;
+            const uint32_t tex_mode = (fl & kFlagTexShadow) ? 3u : (fl & kFlagTexLod) ? 1u : (fl & kFlagTexBias) ? 2u : 0u;
             w.line("    {");
             const char* names[2] = {"a", "b"};
             for (uint32_t k = 0; k < 2; k++) {

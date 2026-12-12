@@ -24,6 +24,14 @@ bool ShaderProgram::uses_textures() const {
     return false;
 }
 
+bool ShaderProgram::uses_derivatives() const {
+    for (const ShaderInstr& i : code) {
+        const uint32_t op = instr_op(i.w[0]);
+        if (op == kOpDdx || op == kOpDdy) return true;
+    }
+    return false;
+}
+
 std::string validate_shader(const ShaderProgram& p) {
     if (p.code.empty() || p.code.size() > kMaxInstructions) return "program length out of range";
     if (p.consts.size() > kMaxConsts) return "too many constants";
@@ -43,9 +51,10 @@ std::string validate_shader(const ShaderProgram& p) {
         const uint32_t op = instr_op(in.w[0]);
         if (op == kOpNop || op >= kOpCount) return where + "bad opcode";
         const uint32_t fl = instr_flags(in.w[0]);
-        const uint32_t allowed_fl = op == kOpTex ? (kFlagSat | kFlagTexLod | kFlagTexBias) : kFlagSat;
+        const uint32_t allowed_fl = op == kOpTex ? (kFlagSat | kFlagTexLod | kFlagTexBias | kFlagTexShadow) : kFlagSat;
         if (fl & ~allowed_fl) return where + "unknown flag";
-        if (op == kOpTex && (fl & kFlagTexLod) && (fl & kFlagTexBias)) return where + "cannot set both TXL and TXB";
+        const uint32_t tex_mode_bits = fl & (kFlagTexLod | kFlagTexBias | kFlagTexShadow);
+        if (op == kOpTex && (tex_mode_bits & (tex_mode_bits - 1u)) != 0u) return where + "mutually exclusive texture flags";
         const uint32_t ns = op_sources(op);
         for (uint32_t s = 0; s < 3; s++) {
             const uint32_t w = in.w[1 + s];
@@ -53,7 +62,7 @@ std::string validate_shader(const ShaderProgram& p) {
                 const uint32_t samp = w & 0xFu;
                 const uint32_t lod_op = w >> 4;
                 if (samp >= kMaxTextures) return where + "sampler index out of range";
-                if (fl & (kFlagTexLod | kFlagTexBias)) {
+                if (fl & (kFlagTexLod | kFlagTexBias | kFlagTexShadow)) {
                     if (lod_op & ~(kSrcIndexMask | kSrcConst | kSrcNeg | kSrcAbs)) return where + "reserved lod operand bits";
                     const uint32_t idx = lod_op & kSrcIndexMask;
                     if (lod_op & kSrcConst) {
@@ -214,6 +223,58 @@ inline void sample_tex2d_lod(
     for (int ch = 0; ch < 4; ch++) out[ch] = std::fmaf(c1[ch] - c0[ch], f, c0[ch]);
 }
 
+inline float shadow_cmp(float ref_z, float d, uint8_t func) {
+    switch (func) {
+        case 0: return ref_z < d ? 1.0f : 0.0f;
+        case 1: return ref_z <= d ? 1.0f : 0.0f;
+        case 2: return 1.0f;
+        case 3: return ref_z > d ? 1.0f : 0.0f;
+        case 4: return ref_z >= d ? 1.0f : 0.0f;
+        case 5: return ref_z == d ? 1.0f : 0.0f;
+        case 6: return ref_z != d ? 1.0f : 0.0f;
+        default: return 0.0f;
+    }
+}
+
+inline void sample_tex2d_shadow(
+    const Texture2D* textures, size_t n_textures, uint32_t sampler, float u, float v, float ref_z, float out[4]) {
+    if (textures == nullptr || sampler >= n_textures || textures[sampler].width == 0 || textures[sampler].height == 0 ||
+        textures[sampler].pixel_count() < static_cast<size_t>(textures[sampler].width) * textures[sampler].height) {
+        out[0] = out[1] = out[2] = out[3] = 1.0f;
+        return;
+    }
+    const Texture2D& tex = textures[sampler];
+    const float uw = wrap_coord_norm(u, tex.wrap_s);
+    const float vw = wrap_coord_norm(v, tex.wrap_t);
+    const int32_t W = static_cast<int32_t>(tex.width), H = static_cast<int32_t>(tex.height);
+    const uint32_t* px_data = tex.data();
+    const float kInv65535 = 1.0f / 65535.0f;
+    float res = 0.0f;
+    if (tex.filter == kFilterNearest) {
+        const int32_t ix = wrap_texel_idx(static_cast<int32_t>(std::floor(uw * static_cast<float>(W))), W, tex.wrap_s);
+        const int32_t iy = wrap_texel_idx(static_cast<int32_t>(std::floor(vw * static_cast<float>(H))), H, tex.wrap_t);
+        const float d = static_cast<float>(px_data[static_cast<size_t>(iy) * W + static_cast<size_t>(ix)] & 0xFFFFu) * kInv65535;
+        res = shadow_cmp(ref_z, d, tex.shadow_func);
+    } else {
+        const float fu = uw * static_cast<float>(W) - 0.5f;
+        const float fv = vw * static_cast<float>(H) - 0.5f;
+        const int32_t x0i = static_cast<int32_t>(std::floor(fu));
+        const int32_t y0i = static_cast<int32_t>(std::floor(fv));
+        const float fx = fu - static_cast<float>(x0i);
+        const float fy = fv - static_cast<float>(y0i);
+        const int32_t x0 = wrap_texel_idx(x0i, W, tex.wrap_s), x1 = wrap_texel_idx(x0i + 1, W, tex.wrap_s);
+        const int32_t y0 = wrap_texel_idx(y0i, H, tex.wrap_t), y1 = wrap_texel_idx(y0i + 1, H, tex.wrap_t);
+        const float c00 = shadow_cmp(ref_z, static_cast<float>(px_data[static_cast<size_t>(y0) * W + static_cast<size_t>(x0)] & 0xFFFFu) * kInv65535, tex.shadow_func);
+        const float c10 = shadow_cmp(ref_z, static_cast<float>(px_data[static_cast<size_t>(y0) * W + static_cast<size_t>(x1)] & 0xFFFFu) * kInv65535, tex.shadow_func);
+        const float c01 = shadow_cmp(ref_z, static_cast<float>(px_data[static_cast<size_t>(y1) * W + static_cast<size_t>(x0)] & 0xFFFFu) * kInv65535, tex.shadow_func);
+        const float c11 = shadow_cmp(ref_z, static_cast<float>(px_data[static_cast<size_t>(y1) * W + static_cast<size_t>(x1)] & 0xFFFFu) * kInv65535, tex.shadow_func);
+        const float top = std::fmaf(c10 - c00, fx, c00);
+        const float bot = std::fmaf(c11 - c01, fx, c01);
+        res = std::fmaf(bot - top, fy, top);
+    }
+    out[0] = out[1] = out[2] = out[3] = res;
+}
+
 inline float eval_src_val(uint32_t w, const ShaderProgram& p, const float* r) {
     float x = (w & kSrcConst) ? p.consts[w & kSrcIndexMask] : r[w & kSrcIndexMask];
     if (w & kSrcAbs) x = std::fabs(x);
@@ -247,9 +308,11 @@ ShaderResult run_shader(const ShaderProgram& p, const float* inputs, const float
             const uint32_t samp = in.w[3] & 0xFu;
             const bool is_txl = (fl & kFlagTexLod) != 0u;
             const bool is_txb = (fl & kFlagTexBias) != 0u;
-            const float lod_arg = (is_txl || is_txb) ? eval_src_val(in.w[3] >> 4, p, r) : 0.0f;
+            const bool is_shd = (fl & kFlagTexShadow) != 0u;
+            const float arg3 = (is_txl || is_txb || is_shd) ? eval_src_val(in.w[3] >> 4, p, r) : 0.0f;
             float rgba[4];
-            sample_tex2d_lod(textures, n_textures, samp, a, b, lod_arg, is_txl, rgba);
+            if (is_shd) sample_tex2d_shadow(textures, n_textures, samp, a, b, arg3, rgba);
+            else sample_tex2d_lod(textures, n_textures, samp, a, b, arg3, is_txl, rgba);
             const uint32_t dst = instr_dst(in.w[0]);
             const bool sat = (fl & kFlagSat) != 0;
             for (uint32_t ch = 0; ch < 4; ch++) {
@@ -283,6 +346,7 @@ ShaderResult run_shader(const ShaderProgram& p, const float* inputs, const float
             case kOpCmp: d = a < 0.0f ? b : c; break;
             case kOpSel: d = a != 0.0f ? b : c; break;
             case kOpKill: killed |= a < 0.0f; continue;
+            case kOpDdx: case kOpDdy: d = 0.0f; break;
             default: break;
         }
         if (instr_flags(in.w[0]) & kFlagSat) d = apply_sat(d);
@@ -312,17 +376,37 @@ void run_shader_quad(
     for (const ShaderInstr& in : p.code) {
         const uint32_t op = instr_op(in.w[0]);
         const uint32_t fl = instr_flags(in.w[0]);
+        if (op == kOpDdx || op == kOpDdy) {
+            const uint32_t dst = instr_dst(in.w[0]);
+            const bool sat = (fl & kFlagSat) != 0u;
+            float aq[4];
+            for (int q = 0; q < 4; q++) aq[q] = eval_src_val(in.w[1], p, rq[q]);
+            for (int q = 0; q < 4; q++) {
+                const float d = (op == kOpDdx) ? (aq[q | 1] - aq[q & ~1]) : (aq[q | 2] - aq[q & ~2]);
+                rq[q][dst] = sat ? apply_sat(d) : d;
+            }
+            continue;
+        }
         if (op == kOpTex) {
             const uint32_t samp = in.w[3] & 0xFu;
             const bool is_txl = (fl & kFlagTexLod) != 0u;
             const bool is_txb = (fl & kFlagTexBias) != 0u;
+            const bool is_shd = (fl & kFlagTexShadow) != 0u;
             const uint32_t dst = instr_dst(in.w[0]);
             const bool sat = (fl & kFlagSat) != 0u;
             float uq[4], vq[4], lod_arg[4];
             for (int q = 0; q < 4; q++) {
                 uq[q] = eval_src_val(in.w[1], p, rq[q]);
                 vq[q] = eval_src_val(in.w[2], p, rq[q]);
-                lod_arg[q] = (is_txl || is_txb) ? eval_src_val(in.w[3] >> 4, p, rq[q]) : 0.0f;
+                lod_arg[q] = (is_txl || is_txb || is_shd) ? eval_src_val(in.w[3] >> 4, p, rq[q]) : 0.0f;
+            }
+            if (is_shd) {
+                for (int q = 0; q < 4; q++) {
+                    float rgba[4];
+                    sample_tex2d_shadow(textures, n_textures, samp, uq[q], vq[q], lod_arg[q], rgba);
+                    for (uint32_t ch = 0; ch < 4; ch++) rq[q][dst + ch] = sat ? apply_sat(rgba[ch]) : rgba[ch];
+                }
+                continue;
             }
             const float fw = (textures != nullptr && samp < n_textures) ? static_cast<float>(textures[samp].width) : 1.0f;
             const float fh = (textures != nullptr && samp < n_textures) ? static_cast<float>(textures[samp].height) : 1.0f;

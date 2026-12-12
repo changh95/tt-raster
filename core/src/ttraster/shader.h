@@ -39,6 +39,9 @@ struct Texture2D {
     float max_lod = 1000.0f;
     float lod_bias = 0.0f;
     bool srgb = false;                 // decode RGB from sRGB to linear before filtering (alpha stays linear)
+    bool is_array = false;             // mips[] holds equal-size 2D array layers (selected via TXL)
+    bool is_shadow = false;            // low 16 bits of each texel hold 16-bit UNORM depth for shadow compare
+    uint8_t shadow_func = 0;           // DepthFunc (0..7) for shadow compare (ref_z op tex_z)
     uint64_t cache_key = 0;            // optional stable key so unchanged textures stay resident in device GDDR6
     std::vector<uint32_t> pixels;      // owned width * height packed RGBA8 words (if pixels_ptr == nullptr)
     const uint32_t* pixels_ptr = nullptr;  // optional borrowed view valid until frame end (zero-copy fast path)
@@ -69,6 +72,7 @@ struct ShaderProgram {
                                   // interpolated rhw
     bool uses_kill() const;
     bool uses_textures() const;
+    bool uses_derivatives() const;
 };
 
 // Empty string if the program is well formed, otherwise what is wrong: register and constant indices in range, only

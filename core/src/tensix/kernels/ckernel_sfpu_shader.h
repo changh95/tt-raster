@@ -427,10 +427,7 @@ __attribute__((always_inline)) inline sfpi::vFloat sh_f16_to_f32(sfpi::vUInt h) 
 }
 #endif
 
-#ifdef RASTER_TEXTURES
 // Direct Blackhole Dest MMIO read/write for one 32-lane SFPU vector at combined slot index `idx = slot_off + vec_idx`.
-// Requires TRISC1 (MathThreadId) configured with no_swizzle=1 (configure_dest_access<MathThreadId>(UInt32, false)).
-// Texels are pre-swizzled via tex_to_dest_raw() on upload; coords are unswizzled on NCRISC via tex_from_dest_raw().
 __attribute__((always_inline)) inline void sh_dest_read_vec32(uint32_t idx, uint32_t* __restrict__ out32) {
     const volatile uint32_t* dest = reinterpret_cast<const volatile uint32_t*>(0xFFBD8000u);
     const uint32_t base = ((idx & ~1u) << 5) | (idx & 1u);
@@ -452,6 +449,39 @@ __attribute__((always_inline)) inline void sh_dest_write_vec32(uint32_t idx, con
         row[8]  = src[4]; row[10] = src[5]; row[12] = src[6]; row[14] = src[7];
     }
 }
+
+// Screen-space coarse derivative (dFdx / dFdy) via raw Dest MMIO lane swizzle + hardware FP32 SFPU subtract.
+// Dispatched at CC depth 0; works identically regardless of Dest swizzle mode (raw words preserve exact bits).
+__attribute__((noinline)) inline void sh_deriv_vec(
+    uint32_t dst_row, uint32_t src_row, uint32_t vec_idx, uint32_t is_dy) {
+    uint32_t raw[32], lo[32], hi[32];
+    ckernel::tensix_sync();
+    sh_dest_read_vec32(src_row + vec_idx, raw);
+    if (is_dy == 0u) {
+        const bool odd_cols = (vec_idx & 1u) != 0u;
+        for (uint32_t r = 0; r < 4u; r++) {
+            const uint32_t base = r << 3;
+            for (uint32_t k = 0; k < 8u; k++) {
+                const uint32_t a = odd_cols ? (k > 0u ? k - 1u : 0u) : (k < 7u ? k : 6u);
+                lo[base + k] = raw[base + a];
+                hi[base + k] = raw[base + a + 1u];
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < 32u; i++) {
+            lo[i] = raw[i & ~8u];
+            hi[i] = raw[i | 8u];
+        }
+    }
+    sh_dest_write_vec32(kRegBase + kTmpA + vec_idx, lo);
+    sh_dest_write_vec32(kRegBase + kTmpB + vec_idx, hi);
+    ckernel::tensix_sync();
+    sfpi::vFloat diff = sfpi::vFloat(sfpi::dst_reg[kRegBase + kTmpB]) - sfpi::vFloat(sfpi::dst_reg[kRegBase + kTmpA]);
+    if (is_dy == 0u) diff = diff * 0.5f;
+    sfpi::dst_reg[dst_row] = diff;
+}
+
+#ifdef RASTER_TEXTURES
 
 // Scatter 32 contiguous 16-byte {c00, c10, c01, c11} bilinear quads into 4 consecutive Dest rows (idx..idx+3).
 // Temporarily enables TRISC1's 64B L0 data cache so each 16B quad is 1 L1 fill + 3x 2-cycle L0 hits.
@@ -519,6 +549,106 @@ __attribute__((always_inline)) inline float sh_u32_to_f32(uint32_t w) {
     union { uint32_t u; float f; } x;
     x.u = w;
     return x.f;
+}
+
+__attribute__((always_inline)) inline sfpi::vFloat sh_shadow_cmp_tap(
+    sfpi::vUInt packed, sfpi::vFloat ref_z, uint32_t cmp_func) {
+    sfpi::vUInt z16 = packed & 0xFFFFu;
+    sfpi::vFloat d = sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vInt>(z16), sfpi::RoundMode::Nearest) * (1.0f / 65535.0f);
+    sfpi::vFloat r = ref_z + 0.0f;
+    sfpi::vFloat out = 0.0f;
+    if (cmp_func == 0u) {
+        v_if (r < d) { out = 1.0f; } v_endif;
+    } else if (cmp_func == 1u) {
+        v_if (r <= d) { out = 1.0f; } v_endif;
+    } else if (cmp_func == 2u) {
+        out = 1.0f;
+    } else if (cmp_func == 3u) {
+        v_if (r > d) { out = 1.0f; } v_endif;
+    } else if (cmp_func == 4u) {
+        v_if (r >= d) { out = 1.0f; } v_endif;
+    } else if (cmp_func == 5u) {
+        v_if (r == d) { out = 1.0f; } v_endif;
+    } else if (cmp_func == 6u) {
+        v_if (r != d) { out = 1.0f; } v_endif;
+    }
+    return out;
+}
+
+// Hardware 2x2 PCF / Nearest shadow-map comparison into Dest rows d..d+3
+// (reads wrapped uw, vw from kTmpA, kTmpB and ref_z from kTmpC). Dispatched at CC stack depth 0.
+__attribute__((noinline)) inline void sh_tex_sample_shadow_core(
+    const ShTri& s, uint32_t d, uint32_t sampler, uint32_t filt, uint32_t cmp_func, uint32_t W, uint32_t H) {
+    using namespace ttr::layout;
+    using namespace ttr::shader;
+    volatile uint32_t* mbx = reinterpret_cast<volatile uint32_t*>(s.tex_mbx);
+    const float fw = static_cast<float>(W);
+    const float fh = static_cast<float>(H);
+    sfpi::vFloat uw = sfpi::dst_reg[kRegBase + kTmpA];
+    sfpi::vFloat vw = sfpi::dst_reg[kRegBase + kTmpB];
+    if (filt == kFilterNearest) {
+        sfpi::vFloat ux_f = sh_floor_any(uw * fw);
+        sfpi::vFloat vy_f = sh_floor_any(vw * fh);
+        v_if (ux_f < 0.0f) { ux_f = 0.0f; } v_endif;
+        v_if (vy_f < 0.0f) { vy_f = 0.0f; } v_endif;
+        sfpi::vUInt ux = sfpi::vUInt(sfpi::convert<sfpi::vUInt16>(ux_f, sfpi::RoundMode::Nearest));
+        sfpi::vUInt vy = sfpi::vUInt(sfpi::convert<sfpi::vUInt16>(vy_f, sfpi::RoundMode::Nearest));
+        sfpi::dst_reg[d] = (vy << 16) | ux;
+    } else {
+        sfpi::vFloat fu = uw * fw - 0.5f;
+        sfpi::vFloat x0f = sh_floor_any(fu);
+        sfpi::dst_reg[kRegBase + kTmpA] = fu - x0f;
+        sfpi::vFloat fv = vw * fh - 0.5f;
+        sfpi::vFloat y0f = sh_floor_any(fv);
+        sfpi::dst_reg[kRegBase + kTmpB] = fv - y0f;
+        sfpi::vFloat ix_f = x0f + 1.0f;
+        sfpi::vFloat iy_f = y0f + 1.0f;
+        v_if (ix_f < 0.0f) { ix_f = 0.0f; } v_endif;
+        v_if (iy_f < 0.0f) { iy_f = 0.0f; } v_endif;
+        sfpi::vUInt ux = sfpi::vUInt(sfpi::convert<sfpi::vUInt16>(ix_f, sfpi::RoundMode::Nearest));
+        sfpi::vUInt vy = sfpi::vUInt(sfpi::convert<sfpi::vUInt16>(iy_f, sfpi::RoundMode::Nearest));
+        sfpi::dst_reg[d] = (vy << 16) | ux;
+    }
+
+    ckernel::tensix_sync();
+    while (mbx[kTexMbxCmd] != 0u) {}
+    mbx[kTexMbxSampler] = sampler;
+    mbx[kTexMbxFilter] = filt;
+    mbx[kTexMbxMip] = 0u;
+    sh_dest_read_vec32(d + s.vec_idx, reinterpret_cast<uint32_t*>(s.tex_mbx + kTexMbxCoords * 4u));
+    asm volatile("fence" ::: "memory");
+    mbx[kTexMbxCmd] = 1u;
+    while (mbx[kTexMbxCmd] != 0u) {}
+    asm volatile("fence" ::: "memory");
+
+    const uint32_t* taps_ptr = reinterpret_cast<const uint32_t*>(s.tex_mbx + kTexMbxTaps * 4u);
+    if (filt == kFilterNearest) {
+        sh_dest_write_vec32(d + s.vec_idx, taps_ptr);
+        ckernel::tensix_sync();
+        sfpi::vFloat ref_z = sfpi::dst_reg[kRegBase + kTmpC];
+        sfpi::vFloat res = sh_shadow_cmp_tap(sfpi::vUInt(sfpi::dst_reg[d]), ref_z, cmp_func);
+        sfpi::dst_reg[d + 0] = res;
+        sfpi::dst_reg[d + 1] = res;
+        sfpi::dst_reg[d + 2] = res;
+        sfpi::dst_reg[d + 3] = res;
+    } else {
+        sh_dest_write_quad32(d + s.vec_idx, taps_ptr);
+        ckernel::tensix_sync();
+        sfpi::vFloat ref_z = sfpi::dst_reg[kRegBase + kTmpC];
+        sfpi::vFloat c00 = sh_shadow_cmp_tap(sfpi::vUInt(sfpi::dst_reg[d + 0]), ref_z, cmp_func);
+        sfpi::vFloat c10 = sh_shadow_cmp_tap(sfpi::vUInt(sfpi::dst_reg[d + 1]), ref_z, cmp_func);
+        sfpi::vFloat fx = sfpi::dst_reg[kRegBase + kTmpA];
+        sfpi::vFloat top = (c10 - c00) * fx + c00;
+        sfpi::vFloat c01 = sh_shadow_cmp_tap(sfpi::vUInt(sfpi::dst_reg[d + 2]), ref_z, cmp_func);
+        sfpi::vFloat c11 = sh_shadow_cmp_tap(sfpi::vUInt(sfpi::dst_reg[d + 3]), ref_z, cmp_func);
+        sfpi::vFloat bot = (c11 - c01) * fx + c01;
+        sfpi::vFloat fy = sfpi::dst_reg[kRegBase + kTmpB];
+        sfpi::vFloat res = (bot - top) * fy + top;
+        sfpi::dst_reg[d + 0] = res;
+        sfpi::dst_reg[d + 1] = res;
+        sfpi::dst_reg[d + 2] = res;
+        sfpi::dst_reg[d + 3] = res;
+    }
 }
 
 // Single-mip gather + unpack/sRGB/bilinear into Dest rows d..d+3 (reads wrapped uw, vw from kTmpA, kTmpB).
@@ -724,8 +854,8 @@ __attribute__((noinline)) inline void sh_tex2d_mip_slow(
 
     auto get_mip_wh = [&](uint32_t m, uint32_t& lw, uint32_t& lh) {
         const uint32_t packed_wh = mbx[kTexMbxMips + (sampler * kTexMaxMips + m) * 2u + 1u];
-        lw = packed_wh & 0xFFFu;
-        lh = (packed_wh >> 12) & 0xFFFu;
+        lw = (packed_wh & 0xFFFu) + 1u;
+        lh = ((packed_wh >> 12) & 0xFFFu) + 1u;
     };
 
     // 2. Nearest-mip sampling.
@@ -907,6 +1037,16 @@ __attribute__((always_inline)) inline void sh_tex2d(
     const uint32_t filt_word = td[kTdFilter];
     const uint32_t mip_filt = (filt_word >> 2) & 3u;
     const uint32_t max_mip = (filt_word >> 4) & 0xFu;
+    if (tex_mode == 3u) {
+        const uint32_t ws = td[kTdWrapS];
+        const uint32_t wt = td[kTdWrapT];
+        const uint32_t filt = filt_word & 3u;
+        const uint32_t cmp_func = (td[kTdFlags] >> 4) & 7u;
+        sfpi::dst_reg[kRegBase + kTmpA] = sh_tex_wrap_norm(u, ws);
+        sfpi::dst_reg[kRegBase + kTmpB] = sh_tex_wrap_norm(v, wt);
+        sh_tex_sample_shadow_core(s, d, sampler, filt, cmp_func, W, H);
+        return;
+    }
     if (max_mip > 0u && mip_filt != kMipNone) {
         sfpi::dst_reg[kRegBase + kTmpA] = u;
         sfpi::dst_reg[kRegBase + kTmpB] = v;
@@ -1009,11 +1149,21 @@ __attribute__((always_inline)) inline void sh_run(const ShTri& s) {
             case kOpTex: {
                 SH_A SH_B
                 const uint32_t fl = instr_flags(w0);
-                const uint32_t tex_mode = (fl & kFlagTexLod) ? 1u : (fl & kFlagTexBias) ? 2u : 0u;
+                const uint32_t tex_mode = (fl & kFlagTexShadow) ? 3u : (fl & kFlagTexLod) ? 1u : (fl & kFlagTexBias) ? 2u : 0u;
                 if (tex_mode != 0u) {
                     sfpi::dst_reg[kRegBase + kTmpC] = sh_src(in[3] >> 4, s.consts);
                 }
                 sh_tex2d(s, instr_dst(w0), a, b, in[3] & 0xFu, (fl & kFlagSat) != 0u, tex_mode);
+                continue;
+            }
+            case kOpDdx:
+            case kOpDdy: {
+                SH_A
+                sfpi::dst_reg[kRegBase + kTmpC] = a;
+                sh_deriv_vec(kRegBase + instr_dst(w0), kRegBase + kTmpC, s.vec_idx, op == kOpDdy ? 1u : 0u);
+                if (instr_flags(w0) & kFlagSat) {
+                    sfpi::dst_reg[kRegBase + instr_dst(w0)] = sh_sat(sfpi::dst_reg[kRegBase + instr_dst(w0)]);
+                }
                 continue;
             }
             default: break;
@@ -1068,6 +1218,8 @@ __attribute__((noinline)) inline void sh_jit_helper_dispatch(
             sh_tex2d(*s, dst_row, u, v, samp, (op_arg >> 16) != 0u, tex_mode);
             break;
         }
+        case 8u: sh_deriv_vec(dst_row, src_row, s->vec_idx, 0u); break;
+        case 9u: sh_deriv_vec(dst_row, src_row, s->vec_idx, 1u); break;
         default: break;
     }
 }

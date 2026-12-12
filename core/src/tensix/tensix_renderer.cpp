@@ -71,30 +71,24 @@ uint32_t layout_shader_block(const Frame& frame, const SetupResult& setup, const
     return page + 1;
 }
 
-// The program table of a frame (raster_layout.h): directory, code and constants of every program,
-// followed by optional native Blackhole binary JIT machine code (x1 and x2 lockstep) compiled in < 0.1 ms.
+// The program table of a frame (raster_layout.h): directory, optional bytecode/constants for shaders without JIT,
+// and native Blackhole binary JIT machine code (x1 and x2 lockstep) compiled in < 0.1 ms.
 std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
     using namespace layout;
     const size_t n = frame.shaders.size();
+    const size_t max_words = static_cast<size_t>(kMaxTablePages) * kTileWords;
     std::vector<uint32_t> t(kTabDirectory + n * kTabEntryWords, 0);
     t[0] = static_cast<uint32_t>(n);
-    for (size_t k = 0; k < n; k++) {
-        const ShaderProgram& p = frame.shaders[k];
-        const size_t dir = kTabDirectory + k * kTabEntryWords;
-        t[dir + 0] = static_cast<uint32_t>(t.size());
-        t[dir + 1] = static_cast<uint32_t>(p.code.size());
-        for (const ShaderInstr& in : p.code) {
-            for (uint32_t w : in.w) t.push_back(w);
+
+    // Compile x1 native JIT first so JIT-compiled shaders do not waste cb_prog space on unused interpreter bytecode/consts.
+    std::vector<std::vector<uint32_t>> jit_x1(n);
+    if (enable_jit) {
+        for (size_t k = 0; k < n; k++) {
+            jit_x1[k] = jit_compile_shader(frame.shaders[k], false);
         }
-        t[dir + 2] = static_cast<uint32_t>(t.size());
-        for (float c : p.consts) t.push_back(float_bits(c));
-        t[dir + 3] = p.num_inputs;
-        t[dir + 4] = static_cast<uint32_t>(p.fragcoord_reg + 1);
-        t[dir + 5] = p.out_reg;
-        t[dir + 6] = p.uses_kill() ? 1u : 0u;
-        t[dir + 7] = 0u;
     }
-    // Custom separate RGB/Alpha blend descriptors (BlendDesc, 6 words each) stored in cb_prog; word offset in t[0] hi16.
+
+    // Reserve space for custom BlendDesc table first (small, must always fit).
     if (!frame.blends.empty()) {
         const uint32_t btab = static_cast<uint32_t>(t.size());
         t[0] |= (btab << 16);
@@ -106,23 +100,42 @@ std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
             for (int c = 0; c < 4; c++) t.push_back(float_bits(b.const_color[c]));
         }
     }
-    if (enable_jit) {
-        const size_t max_words = static_cast<size_t>(kMaxTablePages) * kTileWords;
-        for (size_t k = 0; k < n; k++) {
-            const ShaderProgram& p = frame.shaders[k];
-            const size_t dir = kTabDirectory + k * kTabEntryWords;
-            uint32_t j1_off = 0u, j2_off = 0u;
-            const std::vector<uint32_t> c1 = jit_compile_shader(p, false);
-            if (!c1.empty() && t.size() + c1.size() <= max_words && t.size() <= 0xFFFFu) {
-                j1_off = static_cast<uint32_t>(t.size());
-                t.insert(t.end(), c1.begin(), c1.end());
+
+    std::vector<uint32_t> j1_offs(n, 0u);
+    for (size_t k = 0; k < n; k++) {
+        const ShaderProgram& p = frame.shaders[k];
+        const size_t dir = kTabDirectory + k * kTabEntryWords;
+        t[dir + 3] = p.num_inputs;
+        t[dir + 4] = static_cast<uint32_t>(p.fragcoord_reg + 1);
+        t[dir + 5] = p.out_reg;
+        t[dir + 6] = p.uses_kill() ? 1u : 0u;
+        t[dir + 7] = 0u;
+        if (!jit_x1[k].empty() && t.size() + jit_x1[k].size() <= max_words && t.size() <= 0xFFFFu) {
+            j1_offs[k] = static_cast<uint32_t>(t.size());
+            t.insert(t.end(), jit_x1[k].begin(), jit_x1[k].end());
+            t[dir + 0] = 0u;
+            t[dir + 1] = 0u;
+            t[dir + 2] = 0u;
+        } else {
+            t[dir + 0] = static_cast<uint32_t>(t.size());
+            t[dir + 1] = static_cast<uint32_t>(p.code.size());
+            for (const ShaderInstr& in : p.code) {
+                for (uint32_t w : in.w) t.push_back(w);
             }
-            const std::vector<uint32_t> c2 = jit_compile_shader(p, true);
+            t[dir + 2] = static_cast<uint32_t>(t.size());
+            for (float c : p.consts) t.push_back(float_bits(c));
+        }
+    }
+    if (enable_jit) {
+        for (size_t k = 0; k < n; k++) {
+            const size_t dir = kTabDirectory + k * kTabEntryWords;
+            uint32_t j2_off = 0u;
+            const std::vector<uint32_t> c2 = jit_compile_shader(frame.shaders[k], true);
             if (!c2.empty() && t.size() + c2.size() <= max_words && t.size() <= 0xFFFFu) {
                 j2_off = static_cast<uint32_t>(t.size());
                 t.insert(t.end(), c2.begin(), c2.end());
             }
-            t[dir + 7] = j1_off | (j2_off << 16);
+            t[dir + 7] = j1_offs[k] | (j2_off << 16);
         }
     }
     return t;
@@ -780,7 +793,8 @@ DeviceFrame TensixRenderer::render_impl(
             const Texture2D& tx = frame.textures[s];
             const uint32_t nl = tx.num_levels();
             mix(tx.width); mix(tx.height); mix(tx.wrap_s); mix(tx.wrap_t);
-            mix(tx.filter); mix(tx.mip_filter); mix(nl); mix(tx.srgb ? 1u : 0u);
+            mix(tx.filter); mix(tx.mip_filter); mix(nl);
+            mix((tx.srgb ? 1u : 0u) | (tx.is_array ? 2u : 0u) | (tx.is_shadow ? 4u : 0u) | (static_cast<uint32_t>(tx.shadow_func) << 3));
             mix(float_bits(tx.min_lod)); mix(float_bits(tx.max_lod)); mix(float_bits(tx.lod_bias));
             if (tx.cache_key != 0) {
                 mix(tx.cache_key);
@@ -825,7 +839,8 @@ DeviceFrame TensixRenderer::render_impl(
             tex_cache_valid_ = false;
         }
         if (!tex_cache_valid_ || sig != tex_cache_sig_) {
-            tex_upload_.assign(total_tex_pages * kTileWords, 0u);
+            tex_upload_.resize(total_tex_pages * kTileWords);
+            std::memset(tex_upload_.data(), 0, kPageBytes);
             uint32_t cur_page = 1u;
             for (size_t s = 0; s < n_tex; s++) {
                 const Texture2D& tx = frame.textures[s];
@@ -845,7 +860,9 @@ DeviceFrame TensixRenderer::render_impl(
                 tex_upload_[doff + kTdFlags] =
                     (((tx.width & (tx.width - 1u)) == 0u) ? 1u : 0u) |
                     (((tx.height & (tx.height - 1u)) == 0u) ? 2u : 0u) |
-                    (tx.srgb ? 4u : 0u);
+                    (tx.srgb ? 4u : 0u) |
+                    (tx.is_shadow ? 8u : 0u) |
+                    ((static_cast<uint32_t>(tx.shadow_func) & 7u) << 4);
                 const size_t loff = kTexPageLodParams + s * 3u;
                 tex_upload_[loff + 0] = float_bits(tx.lod_bias);
                 tex_upload_[loff + 1] = float_bits(tx.min_lod);
@@ -858,7 +875,7 @@ DeviceFrame TensixRenderer::render_impl(
                     const uint32_t tx_y = (lh + 31u) / 32u;
                     const size_t moff = kTexPageMips + (s * kTexMaxMips + l) * 2u;
                     tex_upload_[moff + 0] = cur_page;
-                    tex_upload_[moff + 1] = (lw & 0xFFFu) | ((lh & 0xFFFu) << 12) | (tx_x << 24);
+                    tex_upload_[moff + 1] = ((lw - 1u) & 0xFFFu) | (((lh - 1u) & 0xFFFu) << 12) | (tx_x << 24);
                     const uint32_t base_pg = cur_page;
                     cur_page += tx_x * tx_y;
                     parallel_for(static_cast<size_t>(tx_y) * tx_x, opt.host_threads, [&](size_t ti) {
@@ -867,6 +884,7 @@ DeviceFrame TensixRenderer::render_impl(
                         const uint32_t y0 = ty * 32u, x0 = tx_i * 32u;
                         const uint32_t h_max = std::min(32u, lh - y0);
                         const uint32_t w_max = std::min(32u, lw - x0);
+                        if (h_max < 32u || w_max < 32u) std::memset(dst_pg, 0, kPageBytes);
                         for (uint32_t ly = 0; ly < h_max; ly++) {
                             const uint32_t* src_row = &px_data[static_cast<size_t>(y0 + ly) * lw + x0];
                             for (uint32_t lx = 0; lx < w_max; lx++) {

@@ -39,12 +39,15 @@ enum {
     TTR_OP_SEL,   /* d = a != 0 ? b : c */
     TTR_OP_KILL,  /* the fragment is discarded if a < 0 (no destination) */
     TTR_OP_TEX,   /* r[d..d+3] = sample2D(sampler=c, u=a, v=b) in RGBA [0, 1] */
+    TTR_OP_DDX,   /* d = dFdxCoarse(a) (screen-space horizontal derivative) */
+    TTR_OP_DDY,   /* d = dFdyCoarse(a) (screen-space vertical derivative) */
     TTR_OP_COUNT
 };
 
 #define TTR_FLAG_SAT 1u        /* clamp the result to [0, 1] (NaN gives 0) */
 #define TTR_FLAG_TEX_LOD 2u    /* TTR_OP_TEX: w[3] = sampler | (lod_operand << 4) (TXL) */
 #define TTR_FLAG_TEX_BIAS 4u   /* TTR_OP_TEX: w[3] = sampler | (bias_operand << 4) (TXB) */
+#define TTR_FLAG_TEX_SHADOW 8u /* TTR_OP_TEX: w[3] = sampler | (ref_z_operand << 4) (SHADOW2D PCF compare) */
 #define TTR_SRC_INDEX_MASK 0xFFFu
 #define TTR_SRC_CONST (1u << 12)
 #define TTR_SRC_NEG (1u << 13)
@@ -52,7 +55,7 @@ enum {
 
 #define TTR_MAX_REGS 61
 #define TTR_MAX_CONSTS 1024
-#define TTR_MAX_INSTRUCTIONS 1024
+#define TTR_MAX_INSTRUCTIONS 2048
 #define TTR_MAX_INPUTS 32
 #define TTR_MAX_TEXTURES 16
 #define TTR_MAX_MIP_LEVELS 12

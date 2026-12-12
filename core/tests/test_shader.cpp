@@ -30,9 +30,11 @@ static_assert(static_cast<uint32_t>(TTR_OP_NOP) == kOpNop && static_cast<uint32_
               static_cast<uint32_t>(TTR_OP_SEQ) == kOpSeq && static_cast<uint32_t>(TTR_OP_SNE) == kOpSne &&
               static_cast<uint32_t>(TTR_OP_CMP) == kOpCmp && static_cast<uint32_t>(TTR_OP_SEL) == kOpSel &&
               static_cast<uint32_t>(TTR_OP_KILL) == kOpKill && static_cast<uint32_t>(TTR_OP_TEX) == kOpTex &&
+              static_cast<uint32_t>(TTR_OP_DDX) == kOpDdx && static_cast<uint32_t>(TTR_OP_DDY) == kOpDdy &&
               static_cast<uint32_t>(TTR_OP_COUNT) == kOpCount);
-static_assert(TTR_FLAG_SAT == kFlagSat && TTR_SRC_INDEX_MASK == kSrcIndexMask && TTR_SRC_CONST == kSrcConst && TTR_SRC_NEG == kSrcNeg &&
-              TTR_SRC_ABS == kSrcAbs && TTR_MAX_REGS == kMaxRegs && TTR_MAX_CONSTS == kMaxConsts &&
+static_assert(TTR_FLAG_SAT == kFlagSat && TTR_FLAG_TEX_LOD == kFlagTexLod && TTR_FLAG_TEX_BIAS == kFlagTexBias &&
+              TTR_FLAG_TEX_SHADOW == kFlagTexShadow && TTR_SRC_INDEX_MASK == kSrcIndexMask && TTR_SRC_CONST == kSrcConst &&
+              TTR_SRC_NEG == kSrcNeg && TTR_SRC_ABS == kSrcAbs && TTR_MAX_REGS == kMaxRegs && TTR_MAX_CONSTS == kMaxConsts &&
               TTR_MAX_INSTRUCTIONS == kMaxInstructions && TTR_MAX_INPUTS == kMaxInputs && TTR_MAX_TEXTURES == kMaxTextures &&
               TTR_INSTR_WORDS == kInstrWords);
 
@@ -386,6 +388,84 @@ int main() {
         CHECK(a.color == b.color && a.depth == b.depth && a.id == b.id);
         CHECK(a.color[a.index(0, 10)] != a.color[a.index(63, 10)]);
         CHECK(a.color[a.index(2, 50)] != a.color[a.index(60, 50)]);
+    }
+
+    // ---- Tier 2C: screen-space derivatives (DDX/DDY), sampler2DShadow (PCF & Nearest), sampler2DArray ----------
+    {   // DDX / DDY on linear varying (u = x/64, v = y/64) -> dFdx(u*32) = 0.5, dFdy(v*16) = 0.25
+        Scene s;
+        ShaderBuilder sb(2);
+        const uint32_t out = sb.alloc4();
+        const uint32_t su = sb.emit(kOpMul, sb.in(0), sb.constant(32.0f));
+        const uint32_t sv = sb.emit(kOpMul, sb.in(1), sb.constant(16.0f));
+        sb.emit_to(kOpDdx, out + 0, sb.reg(su));
+        sb.emit_to(kOpDdy, out + 1, sb.reg(sv));
+        sb.emit_to(kOpDdx, out + 2, sb.reg(sv));   // 0
+        sb.emit_to(kOpMov, out + 3, sb.constant(1.0f));
+        const ShaderProgram p = sb.finish(out);
+        CHECK(validate_shader(p).empty() && p.uses_derivatives());
+        s.f.shaders.push_back(p);
+        s.rect(1, 0, 0, 64, 64, 0.5f, {0, 0, 1, 0, 1, 1, 0, 1}, 2);
+        const Framebuffer fb = render_reference(s.f);
+        CHECK(fb.color[fb.index(20, 20)] == pack(0.5f, 0.25f, 0.0f, 1.0f));
+        CHECK(fb.color[fb.index(45, 33)] == pack(0.5f, 0.25f, 0.0f, 1.0f));
+    }
+    {   // sampler2DShadow 2x2 PCF: left half depth=0.25, right half depth=0.75; ref_z=0.5 with LESS -> left=0, right=1, seam=0.5
+        Scene s;
+        Texture2D sh;
+        sh.width = 4; sh.height = 4;
+        sh.wrap_s = sh.wrap_t = kWrapClamp;
+        sh.filter = kFilterLinear;
+        sh.is_shadow = true;
+        sh.shadow_func = static_cast<uint8_t>(DepthFunc::Less);
+        sh.pixels.resize(16);
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                sh.pixels[y * 4 + x] = (x < 2) ? 16384u : 49152u;
+            }
+        }
+        s.f.textures.push_back(sh);
+        ShaderProgram p;
+        p.num_inputs = 2; p.num_regs = 6; p.out_reg = 2;
+        p.consts = {0.5f};
+        p.code.push_back(ShaderInstr{{make_word0(kOpTex, kFlagTexShadow, 2), 0u, 1u, 0u | ((kSrcConst | 0u) << 4)}});
+        CHECK(validate_shader(p).empty());
+        s.f.shaders.push_back(p);
+        s.rect(1, 0, 0, 64, 64, 0.5f, {0, 0, 1, 0, 1, 1, 0, 1}, 2);
+        const Framebuffer fb = render_reference(s.f);
+        CHECK((fb.color[fb.index(4, 32)] & 0xFFu) == 0u);       // u ~ 0.07 -> depth 0.25 < 0.5 -> 0
+        CHECK((fb.color[fb.index(60, 32)] & 0xFFu) == 255u);    // u ~ 0.94 -> depth 0.75 > 0.5 -> 1
+        const uint32_t mid = fb.color[fb.index(32, 32)] & 0xFFu;
+        CHECK(mid > 64u && mid < 200u);                         // PCF transition at u = 0.5
+    }
+    {   // sampler2DArray via MipTable + MipNearest: 4 equal-size 8x8 layers selected by varying layer
+        Scene s;
+        Texture2D arr;
+        arr.width = 8; arr.height = 8;
+        arr.wrap_s = arr.wrap_t = kWrapClamp;
+        arr.filter = kFilterNearest;
+        arr.mip_filter = kMipNearest;
+        arr.is_array = true;
+        arr.max_lod = 3.0f;
+        const uint32_t cols[4] = {pack(1, 0, 0, 1), pack(0, 1, 0, 1), pack(0, 0, 1, 1), pack(1, 1, 0, 1)};
+        arr.pixels.assign(64, cols[0]);
+        for (int l = 1; l < 4; l++) {
+            arr.mips.push_back(TexMip{8, 8, std::vector<uint32_t>(64, cols[l]), nullptr});
+        }
+        s.f.textures.push_back(arr);
+        ShaderProgram p;
+        p.num_inputs = 2; p.num_regs = 7; p.out_reg = 2;
+        p.consts = {3.99f};
+        p.code.push_back(ShaderInstr{{make_word0(kOpMul, 0, 6), 0u, kSrcConst | 0u, 0u}});
+        p.code.push_back(ShaderInstr{{make_word0(kOpFlr, 0, 6), 6u, 0u, 0u}});
+        p.code.push_back(ShaderInstr{{make_word0(kOpTex, kFlagTexLod, 2), 0u, 1u, 0u | (6u << 4)}});
+        CHECK(validate_shader(p).empty());
+        s.f.shaders.push_back(p);
+        s.rect(1, 0, 0, 64, 64, 0.5f, {0, 0, 1, 0, 1, 1, 0, 1}, 2);
+        const Framebuffer fb = render_reference(s.f);
+        CHECK(fb.color[fb.index(8, 32)] == cols[0]);
+        CHECK(fb.color[fb.index(24, 32)] == cols[1]);
+        CHECK(fb.color[fb.index(40, 32)] == cols[2]);
+        CHECK(fb.color[fb.index(56, 32)] == cols[3]);
     }
 
     // ---- bad frames are rejected --------------------------------------------------------------------------------

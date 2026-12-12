@@ -144,8 +144,8 @@ void kernel_main() {
                     const uint32_t mo = kTexMbxMips + (samp * kTexMaxMips + mip) * 2u;
                     base_pg = mbx[mo + 0];
                     const uint32_t packed_wh = mbx[mo + 1];
-                    W = static_cast<int32_t>(packed_wh & 0xFFFu);
-                    H = static_cast<int32_t>((packed_wh >> 12) & 0xFFFu);
+                    W = static_cast<int32_t>((packed_wh & 0xFFFu) + 1u);
+                    H = static_cast<int32_t>(((packed_wh >> 12) & 0xFFFu) + 1u);
                     tx_stride = packed_wh >> 24;
                 }
                 const uint32_t ws = td.wrap_s;

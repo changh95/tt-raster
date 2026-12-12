@@ -44,7 +44,7 @@ namespace ttr::shader {
 constexpr uint32_t kMaxRegs = 61;          // vector registers: rows of the three scratch Dest tiles; the device keeps a kill flag
                                            // and two blend coefficients above them (ckernel_sfpu_shader.h)
 constexpr uint32_t kMaxConsts = 1024;      // scalars in the constant table
-constexpr uint32_t kMaxInstructions = 1024;
+constexpr uint32_t kMaxInstructions = 2048;
 constexpr uint32_t kMaxInputs = 32;        // varying components (eight vec4)
 constexpr uint32_t kMaxTextures = 16;      // 2D RGBA8 texture samplers per frame
 constexpr uint32_t kMaxMipLevels = 12;     // mip levels 0..11 (up to 2048 -> 1)
@@ -92,12 +92,15 @@ enum Op : uint32_t {
     kOpSel,
     kOpKill,
     kOpTex,   // r[dst..dst+3] = sample2D(sampler=c, u=a, v=b) in RGBA [0, 1]
+    kOpDdx,   // d = dFdxCoarse(a)
+    kOpDdy,   // d = dFdyCoarse(a)
     kOpCount,
 };
 
 constexpr uint32_t kFlagSat = 1u;
-constexpr uint32_t kFlagTexLod = 2u;   // kOpTex: w[3] = sampler | (lod_operand << 4) (explicit LOD / TXL)
-constexpr uint32_t kFlagTexBias = 4u;  // kOpTex: w[3] = sampler | (bias_operand << 4) (LOD bias / TXB)
+constexpr uint32_t kFlagTexLod = 2u;     // kOpTex: w[3] = sampler | (lod_operand << 4) (explicit LOD / TXL)
+constexpr uint32_t kFlagTexBias = 4u;    // kOpTex: w[3] = sampler | (bias_operand << 4) (LOD bias / TXB)
+constexpr uint32_t kFlagTexShadow = 8u;  // kOpTex: w[3] = sampler | (ref_z_operand << 4) (SHADOW2D PCF compare)
 
 constexpr uint32_t kSrcIndexMask = 0xFFFu;
 constexpr uint32_t kSrcConst = 1u << 12;
@@ -109,7 +112,7 @@ constexpr uint32_t kSrcAbs = 1u << 14;
 constexpr uint32_t op_sources(uint32_t op) {
     switch (op) {
         case kOpMov: case kOpFrc: case kOpFlr: case kOpRcp: case kOpRsq: case kOpSqrt: case kOpEx2: case kOpLg2:
-        case kOpSin: case kOpCos: case kOpKill: return 1;
+        case kOpSin: case kOpCos: case kOpKill: case kOpDdx: case kOpDdy: return 1;
         case kOpAdd: case kOpMul: case kOpMin: case kOpMax: case kOpSlt: case kOpSge: case kOpSeq: case kOpSne:
         case kOpTex: return 2;
         case kOpMad: case kOpCmp: case kOpSel: return 3;

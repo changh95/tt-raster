@@ -136,7 +136,7 @@ Framebuffer render_reference(
                 const SetupTriangle& tri = setup.tris[entry.tri];
                 const TileParams p = make_tile_params(tri, static_cast<int>(tx), static_cast<int>(ty));
                 const ShaderProgram* shader = tri.shader != 0 ? &frame.shaders[tri.shader - 1] : nullptr;
-                const bool use_quad = shader != nullptr && any_mipmapped && shader->uses_textures();
+                const bool use_quad = shader != nullptr && ((any_mipmapped && shader->uses_textures()) || shader->uses_derivatives());
                 if (shader != nullptr) {
                     sh_planes.resize(shader->num_inputs);
                     for (uint32_t k = 0; k < shader->num_inputs; k++) {

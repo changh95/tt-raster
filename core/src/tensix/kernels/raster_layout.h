@@ -66,7 +66,7 @@ constexpr uint32_t ext_slots(uint32_t n_inputs) {
 //   code offset (words from the table start), instruction count, constants offset, inputs, fragcoord register + 1 (0: none),
 //   output register, uses kill, jit_offsets (lo16 = x1 native JIT word offset, hi16 = x2 lockstep JIT word offset; 0 = none).
 // Code, constants, and optional native Blackhole JIT machine code follow the directory.
-constexpr uint32_t kMaxTablePages = 32;   // 128 KiB of programs, constants, and native JIT code per frame
+constexpr uint32_t kMaxTablePages = 64;   // 256 KiB of programs, constants, and native JIT code per frame (fits 16-bit word offsets)
 constexpr uint32_t kTabDirectory = 1;
 constexpr uint32_t kTabEntryWords = 8;
 

@@ -7,10 +7,10 @@ Work is planned in `docs/PLAN.md` and `docs/FULL_COVERAGE_PLAN.md`; evidence and
 ## Highlights
 
 - **120-core Blackhole p150a tile-based rasterizer (TBDR):** runs across all 12 × 10 = 120 worker cores (`DispatchCoreType::ETH`), bit-exact against the CPU reference at 1080p (**0.58 ms** single triangle, **2.82 ms** 4k-tri watertight grid, **5.74 ms** 10k random triangles, **3.33 ms** shaded) with single-pass `DirectOutput` untile and 1–8 chip scaling.
-- **In-process native Blackhole Binary Shader JIT (`< 0.1 ms` compile):** compiles fragment shaders directly on the host into native 4-byte `.ttinsn` + RV32I machine code streamed into 128 KiB L1 (`cb_prog`) with 2-vector lockstep (`x2`) execution — zero GCC compile stall, **50–78× faster** than the SFPU interpreter (`Mul` 0.9 ns / ~3.9 TFLOPS), and **5.13× faster** than 32-thread Mesa `lavapipe` on 1080p 32-layer Vulkan shaders (**11.83 ms** vs 60.74 ms).
+- **In-process native Blackhole Binary Shader JIT (`< 0.1 ms` compile):** compiles fragment shaders directly on the host into native 4-byte `.ttinsn` + RV32I machine code streamed into 256 KiB L1 (`cb_prog`, omitting bytecode for JIT'd shaders) with 2-vector lockstep (`x2`) execution — zero GCC compile stall, **50–78× faster** than the SFPU interpreter (`Mul` 0.9 ns / ~3.9 TFLOPS), and **5.13× faster** than 32-thread Mesa `lavapipe` on 1080p 32-layer Vulkan shaders (**11.83 ms** vs 60.74 ms).
 - **In-L1 Visibility Buffer (Hybrid TBDR):** two-pass opaque occlusion culling using direct Blackhole Dest MMIO (`0xFFBD8000`) on `TRISC1`, shading only surviving visible fragments with seamless transparent/discard tails.
-- **End-to-end Software Texture Unit (`10.2–13.7 Gpix/s`):** 60 MiB chip-wide L0-cached 32×32 / 2×2 Morton L1 texture cache on `NCRISC` + lossless Dest MMIO bijection + exact FP32 SFPU bilinear/trilinear filtering. Supports full 12-level mipmaps (`TXL`, `TXB`, implicit screen-space `dFdx`/`dFdy`), sRGB, `R8`/`RG8`/`A8`/`L8`/`LA8`/`I8`/`R10G10B10A2`, and arbitrary `VkComponentMapping` swizzles. Beats 32-thread `lavapipe` by **1.75×** on 1080p 32-layer 2K linear-textured Vulkan (**11.02 ms** vs 19.31 ms).
-- **OpenGL 4.6 & Vulkan 1.4 Mesa 26.3.0 offload + Live Godot Engine 4.8:** supports all 8 depth functions (Reverse-Z), Z-prepass, sub-rect 4096×4096 shadow atlases, dynamic scissor, separate RGB/Alpha blend (all 15 factors + 5 ops), sRGB8, unclamped HDR `RGBA16F`, `R10G10B10A2` (with full In-L1 VisBuf TBDR), `Z32_FLOAT_S8X24`, stencil clears, Vulkan descriptor-set UBO/read-only SSBO lowering, `flat` `unpackHalf2x16`/bitmask unpacking, `gl_FrontFacing`, and uint32 uniform bitmask/shift compares. Runs real **Godot Engine 4.8** live on Blackhole p150a: **2D games 100% on-chip at 65.6 FPS (`max_diff = 0`, 0 CPU triangles)**, **3D Lit scenes 100% on-chip at 45.7 FPS (`max_diff = 0`)**, and full **3D+2D PBR + 4×2K directional shadow cascades** across Vulkan 1.4 Mobile & Forward+ (**70% of triangles / 799 draws offloaded**, `99.9999%` bit-exact) and OpenGL 4.6 Compatibility (`max_diff = 0`).
+- **End-to-end Software Texture Unit (`10.2–13.7 Gpix/s`):** 60 MiB chip-wide L0-cached 32×32 / 2×2 Morton L1 texture cache on `NCRISC` + lossless Dest MMIO bijection + exact FP32 SFPU bilinear/trilinear filtering. Supports textures up to **4096 × 4096**, full 12-level mipmaps (`TXL`, `TXB`, implicit & explicit screen-space `dFdx`/`dFdy`), **`sampler2DArray`** (sky radiance octahedron maps), hardware 2×2 PCF & Nearest **`sampler2DShadow`** depth comparison, sRGB, `R8`/`RG8`/`A8`/`L8`/`LA8`/`I8`/`R10G10B10A2`/`R11G11B10F`/`RGBA16F`, and arbitrary `VkComponentMapping` swizzles. Beats 32-thread `lavapipe` by **1.75×** on 1080p 32-layer 2K linear-textured Vulkan (**11.02 ms** vs 19.31 ms).
+- **OpenGL 4.6 & Vulkan 1.4 Mesa 26.3.0 offload + Live Godot Engine 4.8:** supports all 8 depth functions (Reverse-Z), Z-prepass, sub-rect 4096×4096 shadow atlases, dynamic scissor, separate RGB/Alpha blend (all 15 factors + 5 ops), sRGB8, unclamped HDR `RGBA16F`, `R10G10B10A2` (with full In-L1 VisBuf TBDR), `Z32_FLOAT_S8X24`, stencil clears, Vulkan descriptor-set UBO/read-only SSBO lowering, draw-time NIR control-uniform specialization & loop unrolling, structured-CFG TGSI liveness + 61-register SSA allocator, `flat` `unpackHalf2x16`/bitmask unpacking, `gl_FrontFacing`, and uint32 uniform bitmask/shift compares. Runs real **Godot Engine 4.8** live on Blackhole p150a: **2D games 100% on-chip at 65.6 FPS (`max_diff = 0`, 0 CPU triangles)**, **3D Lit scenes 100% on-chip at 48.3 FPS (`max_diff = 0`, beating 32T CPU `46.3 FPS`)**, and full **built-in `StandardMaterial3D` PBR + Procedural Sky IBL + 2 Omni Lights + 4×2K PCF Directional Shadows + Translucent Glass** in Vulkan 1.4 Mobile (**122 frames / 1,950 draws / >99% tris offloaded, 0 draws refused, 0 fallbacks, 46.22 dB PSNR** vs CPU `lavapipe`), plus Vulkan 1.4 Forward+ and OpenGL 4.6 Compatibility.
 - **Dedicated FP32 Dest 3D Gaussian Splatting (`15–17×` faster than 32T CPU):** renders a real trained 228k `.ply` scene at 1280×720 in **12.4–13.7 ms (73–80 FPS)** at **104.10 dB PSNR** (max 1 LSB vs float CPU reference).
 - **Batched-camera RL rendering (Track I — Isaac Lab / Newton Warp):** renders 1,024 × 96 × 96 depth frames in **23.2–24.5 ms** (**41.8–44.1k img/s**, ~54k img/s double-buffered) and per-pixel lit PBR RGB in **38.4 ms**.
 
@@ -52,25 +52,25 @@ scripts/build_mesa.sh --llvm                       # Mesa 26.3.0 (llvmpipe GL 4.
 
 Godot Engine 4.8 runs live on Blackhole p150a through our Mesa 26.3.0 Vulkan 1.4 (`lavapipe` + `lp_tensix`) and OpenGL 4.6 (`llvmpipe` + `lp_tensix`) offload with **0 mid-frame fallbacks**.
 
-**100% Blackhole p150a — Godot 4.8 3D Lit (`45.7 FPS`, `max_diff = 0`) & 2D (`65.6 FPS`, `0` CPU triangles, `max_diff = 0`):**
+**100% Blackhole p150a — Godot 4.8 3D Lit (`48.3 FPS`, `max_diff = 0`) & 2D (`65.6 FPS`, `0` CPU triangles, `max_diff = 0`):**
 
-![Godot Engine 4.8 3D Lit scene running 100% on Blackhole p150a at 45.7 FPS](docs/images/godot48_3d_lit_blackhole.gif)
+![Godot Engine 4.8 3D Lit scene running 100% on Blackhole p150a at 48.3 FPS](docs/images/godot48_3d_lit_blackhole.gif)
 
 ![Godot Engine 4.8 2D Sprites & Fonts running 100% on Blackhole p150a at 65.6 FPS](docs/images/godot48_2d_blackhole.gif)
 
-**Godot 4.8 Full PBR 3D + 2D + 4096×4096 4-Cascade Directional Shadows (Vulkan 1.4 Mobile & Forward+):**
+**Godot 4.8 Full Built-in `StandardMaterial3D` PBR + Procedural Sky IBL + 2 Omni Lights + 4×2K PCF Directional Shadows + Translucent Glass (Vulkan 1.4 Mobile — 0 refused draws, 0 fallbacks):**
 
-![Godot Engine 4.8 (Vulkan 1.4 Mobile) PBR + 4x2K shadows on Blackhole p150a](docs/images/godot48_blackhole.gif)
+![Godot Engine 4.8 StandardMaterial3D PBR + 4x2K PCF Shadows on Blackhole p150a](docs/images/godot48_blackhole.gif)
 
 | Godot 4.8 workload (`1280 × 720`, `vsync=0`) | Blackhole p150a offload & speed | Accuracy vs CPU `lavapipe` / `llvmpipe` |
 | --- | --- | --- |
-| **Godot 4.8 2D Game** (60 rotating sprites + TrueType fonts + UI, Vulkan Mobile) | **100% offloaded (21 frames, 1,011 draws, 0 CPU tris, 0 fallbacks) — 65.6 FPS** (`15.2 ms`) | **`max_diff = 0`** (921,600 / 921,600 px 100% bit-exact) |
-| **Godot 4.8 3D Lit** (Blinn-Phong + Rim + Mipmaps + Reverse-Z + `RGB10A2` VisBuf TBDR + Filmic Tonemap) | **100% steady-state offloaded (80/80 passes, 774 draws, 0 fallbacks) — 45.7 FPS** (`21.9 ms`, matches 32T CPU `46.3 FPS`) | **`max_diff = 0`** (921,600 / 921,600 px 100% bit-exact) |
-| **Godot 4.8 3D+2D StandardMaterial3D PBR** (Vulkan 1.4 Mobile, default 4096×4096 4-cascade shadows) | **61 frames / 799 draws / 69.7% tris offloaded** (all 4×2K shadow cascades + double-sided shadow culling + Tonemap/sRGB, 0 fallbacks) — **20.5 FPS** | **`921,599 / 921,600` px bit-exact** (`gt2 = 1` shadow edge px) |
-| **Godot 4.8 3D+2D StandardMaterial3D PBR** (Vulkan 1.4 Forward+) | **61 frames / 799 draws offloaded** (0 draws refused, 0 fallbacks) | **`gt2 = 1` px** (0.0001%) |
-| **Godot 4.8 3D+2D** (OpenGL 4.6 Compatibility) | **3 frames offloaded** (0 fallbacks) | **`max_diff = 0`** (100% bit-exact) |
+| **Godot 4.8 2D Game** (60 rotating sprites + TrueType fonts + UI, Vulkan Mobile) | **100% offloaded (53 frames, 3,199 draws, 0 CPU tris, 0 fallbacks) — 65.6 FPS** (`15.2 ms`) | **`max_diff = 0`** (921,600 / 921,600 px 100% bit-exact) |
+| **Godot 4.8 3D Lit** (Blinn-Phong + Rim + Mipmaps + Reverse-Z + `RGB10A2` VisBuf TBDR + Filmic Tonemap) | **100% steady-state offloaded (0 refused, 0 fallbacks) — 48.3 FPS** (`20.7 ms`, **beats 32T CPU `46.3 FPS`**) | **`max_diff = 0`** (921,600 / 921,600 px 100% bit-exact) |
+| **Godot 4.8 Built-in `StandardMaterial3D` PBR** (Vulkan 1.4 Mobile: Procedural Sky IBL, 4096×4096 4-cascade PCF shadows, 2 omni lights, metallic PBR, translucent glass) | **>99% tris offloaded (122 frames / 1,950 draws, 0 draws refused, 0 fallbacks)** — **6.2 FPS** (`64.7 ms` 3D PBR pass on Blackhole) | **`46.22 dB PSNR`** (`mean_abs = 0.55`, **99.97%** px within ±8 LSB) |
+| **Godot 4.8 3D+2D StandardMaterial3D PBR** (Vulkan 1.4 Forward+) | **33 frames / 405 draws offloaded** (Procedural Sky + 4×2K shadows + swapchain, 0 refused, 0 fallbacks) | **`gt2 = 1` px** (0.0001%) |
+| **Godot 4.8 3D+2D** (OpenGL 4.6 Compatibility) | **9 frames offloaded** (0 refused, 0 fallbacks) | **`max_diff = 0`** (100% bit-exact) |
 
-Active next work targets the remaining 30% of Godot's built-in `StandardMaterial3D` PBR shader: `sampler2DArray` (sky radiance octahedron maps), uniform-bounded loop unrolling (`directional_light_count` / `omni_light_count`), non-uniform `LOAD_OP_LOAD` overlays (2D HUD over 3D), and MRT (`nr_cbufs = 3` for Forward+).
+Active next work targets non-uniform `LOAD_OP_LOAD` overlays (eliminating the final ~106 CPU HUD tris/frame), MRT (`nr_cbufs = 3` for Forward+), and GPU-resident shadow atlas / zero-copy texture upload to accelerate built-in PBR from 6.2 FPS toward 15–20+ FPS.
 
 ## Core rasterizer: Blackhole p150a against the CPU reference
 
@@ -96,7 +96,7 @@ The `shader` scene (1920 × 1088, compiled on the fly by the `< 0.1 ms` Binary S
 ### Supported GPU pipeline features (Tier 1)
 - **Depth & raster state:** all 8 depth functions (including Reverse-Z `GREATER`/`GEQUAL`), Z-prepass (`colormask = 0` + `Kill`), depth-only shadow maps (`Z16`/`Z24`/`Z32`/`Z32F`/`Z32F_S8X24`), stencil clear preservation, per-draw dynamic scissor, perspective-correct & orthographic interpolation.
 - **Colour targets & blending:** `RGBA8`/`BGRA8`/`RGBX8`/`BGRX8`, `sRGB8` (linear-space blend + exact IEC 61966-2-1 SFPU curve), unclamped HDR `RGBA16F`, `R10G10B10A2_UNORM`, and full separate RGB/Alpha blending (all 15 factors, all 5 equations, `blendConstants`).
-- **Shaders & textures:** NIR/TGSI fragment shader translator (`USEQ`/`USNE`/`USGE`/`USLT` uint uniform compares, nested `IF`/`ELSE`, unrolled loops, `discard`, `gl_FragCoord`, multi-UBO/push-constant loads) compiled in `< 0.1 ms` by the Blackhole Binary Shader JIT; 2D textures up to 2048×2048 with full 12-level mipmaps (`TEX` implicit `dFdx`/`dFdy`, `TXL`, `TXB`, Nearest/Linear/Trilinear), sRGB decode, `R8`/`RG8`/`A8`/`L8`/`LA8`/`I8`/`R10G10B10A2`, and arbitrary swizzles.
+- **Shaders & textures:** NIR/TGSI fragment shader translator (`USEQ`/`USNE`/`USGE`/`USLT` uint uniform compares, draw-time NIR control-uniform specialization & loop unrolling, structured-CFG liveness + 61-reg SSA allocator, `DDX`/`DDY` derivatives, nested `IF`/`ELSE`, `discard`, `gl_FragCoord`, multi-UBO/SSBO loads) compiled in `< 0.1 ms` by the Blackhole Binary Shader JIT (up to 2,048 instructions, 256 KiB `cb_prog`); 2D / 2D-Array / 2D-Shadow textures up to **4096×4096** with full 12-level mipmaps (`TEX` implicit `dFdx`/`dFdy`, `TXL`, `TXB`, `SAMPLE_C` 2×2 PCF, Nearest/Linear/Trilinear), sRGB decode, `R8`/`RG8`/`A8`/`L8`/`LA8`/`I8`/`R10G10B10A2`/`R11G11B10F`/`RGBA16F`, and arbitrary swizzles.
 
 ### Measured Vulkan 1.4 & Texture throughput (1 × Blackhole p150a, 120 cores)
 
@@ -105,7 +105,7 @@ The `shader` scene (1920 × 1088, compiled on the fly by the `< 0.1 ms` Binary S
 | `vk_offscreen` ALU: 8 / 16 / **32 layers** | 15.94 / 30.96 / **60.74 ms** | **8.57 / 8.45 / 11.83 ms** (`0` differing bytes) | **1.86× / 3.66× / 5.13×** |
 | `vk_tex_test` 2K Linear textured: 16 / **32 layers** | 10.24 / **19.31 ms** | **9.76 / 11.02 ms** (max 1 LSB) | **1.05× / 1.75×** |
 | Direct `ttr_tex_bench` 2K 16L opaque (Nearest / Linear) | — | **5.62 ms (13.71 Gpix/s) / 6.14 ms (10.18 Gpix/s)** | — |
-| `ttr_wave1_test` & `ttr_wave2_test` + `vk_wave1/2a/2b` | — | **16/16 device tests PASS, 0 fallbacks** | bit-exact / ≤1 LSB |
+| `ttr_wave1_test` & `ttr_wave2_test` + `vk_wave1/2a/2b` | — | **20/20 device tests PASS, 0 fallbacks** | bit-exact / ≤1–2 LSB |
 
 **Conformance & multi-process sharing:** Khronos Vulkan CTS 1.4.7.1 (`scripts/cts_farm.py`) ran all 12 drawing groups (**168,980 cases** in 4.4 minutes on 8 chips) with no regressions over stock `lavapipe`. Multi-process chip sharing is supported via `TTR_DEVICE_POOL` (`scripts/test_pool.sh`) and the persistent device server `ttr_serverd` (`scripts/serverd.sh`, `scripts/test_serverd.sh`).
 

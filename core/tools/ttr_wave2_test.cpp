@@ -378,6 +378,102 @@ int main() {
             fails += compare_8bit(dev, "mip_txb_bias_trilinear", f, 1);
         }
 
+        // 9a. Tier 2C: Explicit screen-space derivatives (kOpDdx, kOpDdy) on linear varyings (bit-exact!)
+        {
+            Frame f;
+            f.width = f.height = 128;
+            ShaderProgram p;
+            p.num_inputs = 2; p.num_regs = 8; p.out_reg = 2;
+            p.consts = {64.0f, 32.0f, 1.0f};
+            p.code.push_back(instr(kOpMul, 6, r_op(0), c_op(0)));          // r6 = 64*u -> dFdx = 0.5
+            p.code.push_back(instr(kOpMul, 7, r_op(1), c_op(1)));          // r7 = 32*v -> dFdy = 0.25
+            p.code.push_back(instr(kOpDdx, 2, r_op(6)));
+            p.code.push_back(instr(kOpDdy, 3, r_op(7)));
+            p.code.push_back(instr(kOpDdx, 4, r_op(7)));                   // 0.0
+            p.code.push_back(instr(kOpMov, 5, c_op(2)));
+            f.shaders.push_back(p);
+            add_quad(f, 0, 0, 128, 128, 0.5f, dummy, DepthFunc::Less, true, BlendMode::None, 0, 1);
+            fails += compare_8bit(dev, "deriv_ddx_ddy_linear", f, 0);
+        }
+
+        // 9b. Tier 2C: Explicit screen-space derivatives on nonlinear varying 32*(u^2, v^2)
+        // (stride-2 single-vector X difference has <= 1 LSB interior, <= 2 LSB at 16px face edge)
+        {
+            Frame f;
+            f.width = f.height = 128;
+            ShaderProgram p;
+            p.num_inputs = 2; p.num_regs = 8; p.out_reg = 2;
+            p.consts = {32.0f, 1.0f};
+            p.code.push_back(instr(kOpMul, 6, r_op(0), r_op(0)));          // r6 = u^2
+            p.code.push_back(instr(kOpMul, 7, r_op(1), r_op(1)));          // r7 = v^2
+            p.code.push_back(instr(kOpMul, 6, r_op(6), c_op(0)));          // r6 = 32*u^2
+            p.code.push_back(instr(kOpMul, 7, r_op(7), c_op(0)));          // r7 = 32*v^2
+            p.code.push_back(instr(kOpDdx, 2, r_op(6)));                   // out.r = dFdx(32*u^2)
+            p.code.push_back(instr(kOpDdy, 3, r_op(7)));                   // out.g = dFdy(32*v^2)
+            p.code.push_back(instr(kOpAdd, 4, r_op(2), r_op(3)));          // out.b = r + g
+            p.code.push_back(instr(kOpMov, 5, c_op(1)));                   // out.a = 1
+            f.shaders.push_back(p);
+            add_quad(f, 0, 0, 128, 128, 0.5f, dummy, DepthFunc::Less, true, BlendMode::None, 0, 1);
+            fails += compare_8bit(dev, "deriv_ddx_ddy_nonlinear", f, 2);
+        }
+
+        // 10. Tier 2C: Hardware 2x2 PCF shadow-map comparison (sampler2DShadow, DepthFunc::LessEqual)
+        {
+            Frame f;
+            f.width = f.height = 128;
+            Texture2D sh;
+            sh.width = 16; sh.height = 16;
+            sh.wrap_s = sh.wrap_t = kWrapClamp;
+            sh.filter = kFilterLinear;
+            sh.is_shadow = true;
+            sh.shadow_func = static_cast<uint8_t>(DepthFunc::LessEqual);
+            sh.cache_key = 9014;
+            sh.pixels.resize(256);
+            for (int y = 0; y < 16; y++) {
+                for (int x = 0; x < 16; x++) {
+                    const float d = ((x + y) & 1) ? 0.25f : 0.75f;
+                    sh.pixels[y * 16 + x] = static_cast<uint32_t>(d * 65535.0f + 0.5f);
+                }
+            }
+            f.textures.push_back(sh);
+            ShaderProgram p;
+            p.num_inputs = 2; p.num_regs = 7; p.out_reg = 2;
+            p.code.push_back(instr(kOpMov, 6, r_op(0)));  // ref_z = u
+            p.code.push_back(ShaderInstr{{make_word0(kOpTex, kFlagTexShadow, 2), r_op(0), r_op(1), 0u | (r_op(6) << 4)}});
+            f.shaders.push_back(p);
+            add_quad(f, 0, 0, 128, 128, 0.5f, dummy, DepthFunc::Less, true, BlendMode::None, 0, 1);
+            fails += compare_8bit(dev, "shadow_2d_pcf_compare", f, 1);
+        }
+
+        // 11. Tier 2C: sampler2DArray multi-layer sampling via MipTable + MipNearest
+        {
+            Frame f;
+            f.width = f.height = 128;
+            Texture2D arr;
+            arr.width = 32; arr.height = 32;
+            arr.wrap_s = arr.wrap_t = kWrapClamp;
+            arr.filter = kFilterLinear;
+            arr.mip_filter = kMipNearest;
+            arr.is_array = true;
+            arr.max_lod = 3.0f;
+            arr.cache_key = 9015;
+            const uint32_t lcols[4] = {0xFF2020E0u, 0xFF20E020u, 0xFFE02020u, 0xFF20E0E0u};
+            arr.pixels.assign(32 * 32, lcols[0]);
+            for (int l = 1; l < 4; l++) {
+                arr.mips.push_back(TexMip{32, 32, std::vector<uint32_t>(32 * 32, lcols[l]), nullptr});
+            }
+            f.textures.push_back(arr);
+            ShaderProgram p;
+            p.num_inputs = 2; p.num_regs = 7; p.out_reg = 2;
+            p.consts = {3.99f};
+            p.code.push_back(instr(kOpMul, 6, r_op(0), c_op(0)));
+            p.code.push_back(instr(kOpFlr, 6, r_op(6)));
+            p.code.push_back(ShaderInstr{{make_word0(kOpTex, kFlagTexLod, 2), r_op(0), r_op(1), 0u | (r_op(6) << 4)}});
+            f.shaders.push_back(p);
+            add_quad(f, 0, 0, 128, 128, 0.5f, dummy, DepthFunc::Less, true, BlendMode::None, 0, 1);
+            fails += compare_8bit(dev, "tex2d_array_layers", f, 1);
+        }
+
         mesh->close();
     }
 

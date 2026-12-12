@@ -96,7 +96,7 @@ enum { TTR_TARGET_RGBA8 = 0, TTR_TARGET_SRGB8 = 1, TTR_TARGET_RGBA16F = 2 };
 enum { TTR_WRAP_REPEAT = 0, TTR_WRAP_CLAMP = 1, TTR_WRAP_MIRROR = 2 };
 enum { TTR_FILTER_NEAREST = 0, TTR_FILTER_LINEAR = 1 };
 enum { TTR_MIP_NONE = 0, TTR_MIP_NEAREST = 1, TTR_MIP_LINEAR = 2 };
-enum { TTR_TEX_BORROW = 1, TTR_TEX_SRGB = 2 };
+enum { TTR_TEX_BORROW = 1, TTR_TEX_SRGB = 2, TTR_TEX_ARRAY = 4, TTR_TEX_SHADOW = 8, TTR_TEX_COMPARE_SHIFT = 4 };
 typedef struct {
    uint32_t width, height, stride_bytes;
    uint32_t wrap_s, wrap_t, filter;
@@ -134,6 +134,7 @@ struct ttr_api {
 struct lp_vk_tex_loc {
    uint32_t tex_cbuf, tex_offset;
    uint32_t samp_cbuf, samp_offset;
+   bool is_array, is_shadow;
 };
 
 struct lp_vk_buf_loc {
@@ -150,12 +151,21 @@ struct lp_virt_in {
    uint32_t mask;        /* for LP_VIRT_BIT_NZ */
 };
 
+#define LP_MAX_SPEC_WORDS 128
+struct lp_spec_word {
+   uint8_t slot;         /* 0 = cbuf 0 / push const; 1..15 = vk_buf[slot - 1] (or GL cbuf[slot]) */
+   uint32_t word_off;    /* 32-bit word offset inside buffer */
+};
+
 struct lp_resolved_tex {
    const uint8_t *pixels;
    uint32_t width, height, stride;
-   uint8_t bpp;             /* 1, 2 or 4 bytes per texel */
+   uint8_t bpp;             /* 1, 2, 4 or special format sentinel (10=RGB10A2, 16=Z16, 24=Z24L, 25=Z24H, 32=Z32F, 33=Z32FS8, 110=R11G11B10F, 160=RGBA16F) */
    uint8_t eff_src[4];      /* per RGBA output channel: 0..3 = byte offset in texel, 4 = 0x00, 5 = 0xFF */
    bool srgb;
+   bool is_array;
+   bool is_shadow;
+   uint8_t shadow_func;
    uint32_t wrap_s, wrap_t, filter, mip_filter;
    float min_lod, max_lod, lod_bias;
    uint32_t n_levels;
@@ -170,6 +180,9 @@ struct lp_frame_tex_entry {
    uint8_t bpp;
    uint8_t eff_src[4];
    bool srgb;
+   bool is_array;
+   bool is_shadow;
+   uint8_t shadow_func;
    uint32_t wrap_s, wrap_t, filter, mip_filter;
    float min_lod, max_lod, lod_bias;
    uint32_t n_levels;
@@ -208,7 +221,7 @@ struct lp_tensix {
    bool load_blocked;       /* a load was wasted (the draw was refused): no more until llvmpipe flushes */
    unsigned load_attempts;  /* loads tried since llvmpipe last flushed */
 
-   /* Translated fragment shaders, by llvmpipe's shader number (and a hash of the tokens). */
+   /* Translated fragment shaders, by llvmpipe's shader number and specialized control uniform values. */
    struct {
       unsigned no;
       struct lp_ttr_prog *prog;   /* NULL: refused */
@@ -220,7 +233,10 @@ struct lp_tensix {
       unsigned n_virt_in;
       unsigned virt_base_in;
       struct lp_virt_in virt_in[LP_MAX_VIRT_IN];
-   } shaders[32];
+      unsigned n_spec;
+      struct lp_spec_word spec_loc[LP_MAX_SPEC_WORDS];
+      uint32_t spec_val[LP_MAX_SPEC_WORDS];
+   } shaders[64];
    unsigned n_shaders, next_shader;
 
    /* The draw in progress. */
@@ -591,31 +607,61 @@ lower_lvp_tex_handles(struct lp_tensix *t, nir_shader *nir, struct lp_vk_tex_loc
 {
    unsigned n_vk = 0;
    nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_tex)
                continue;
             nir_tex_instr *tex = nir_instr_as_tex(instr);
-            if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array || tex->is_shadow ||
-                (tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb)) {
+            const bool is_arr_ok = (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && tex->is_array && !tex->is_shadow &&
+                                    (tex->op == nir_texop_txl || tex->op == nir_texop_tex));
+            const bool is_shd_ok = (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array && tex->is_shadow &&
+                                    tex->op == nir_texop_tex);
+            const bool is_2d_ok = (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array && !tex->is_shadow &&
+                                   (tex->op == nir_texop_tex || tex->op == nir_texop_txl || tex->op == nir_texop_txb));
+            if (!is_2d_ok && !is_arr_ok && !is_shd_ok) {
                DBG(t, "tex op refused: dim=%u array=%u shadow=%u op=%u",
                    (unsigned)tex->sampler_dim, tex->is_array, tex->is_shadow, (unsigned)tex->op);
                return false;
             }
             int th = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
             int sh = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
-            if (th < 0 && sh < 0)
+            if (th < 0 && sh < 0) {
+               if (is_arr_ok) return false;   /* GL 2D array handled via classic sampler_views later */
                continue;   /* classic Gallium sampler index (OpenGL) */
+            }
             if (th < 0 || sh < 0)
                return false;
             struct lp_vk_tex_loc loc;
+            memset(&loc, 0, sizeof loc);
+            loc.is_array = is_arr_ok;
+            loc.is_shadow = is_shd_ok;
             if (!extract_lvp_desc_loc(tex->src[th].src.ssa, &loc.tex_cbuf, &loc.tex_offset) ||
                 !extract_lvp_desc_loc(tex->src[sh].src.ssa, &loc.samp_cbuf, &loc.samp_offset))
                return false;
+            if (is_arr_ok) {
+               int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+               if (ci < 0 || nir_src_num_components(tex->src[ci].src) < 3)
+                  return false;
+               b.cursor = nir_before_instr(instr);
+               nir_def *c3 = tex->src[ci].src.ssa;
+               nir_def *c2 = nir_trim_vector(&b, c3, 2);
+               nir_def *layer = nir_channel(&b, c3, 2);
+               nir_src_rewrite(&tex->src[ci].src, c2);
+               int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+               if (li >= 0)
+                  nir_src_rewrite(&tex->src[li].src, layer);
+               else
+                  nir_tex_instr_add_src(tex, nir_tex_src_lod, layer);
+               tex->coord_components = 2;
+               tex->is_array = false;
+               tex->op = nir_texop_txl;
+            }
             int slot = -1;
             for (unsigned k = 0; k < n_vk; k++) {
                if (vk_tex[k].tex_cbuf == loc.tex_cbuf && vk_tex[k].tex_offset == loc.tex_offset &&
-                   vk_tex[k].samp_cbuf == loc.samp_cbuf && vk_tex[k].samp_offset == loc.samp_offset) {
+                   vk_tex[k].samp_cbuf == loc.samp_cbuf && vk_tex[k].samp_offset == loc.samp_offset &&
+                   vk_tex[k].is_array == loc.is_array && vk_tex[k].is_shadow == loc.is_shadow) {
                   slot = (int)k;
                   break;
                }
@@ -626,7 +672,9 @@ lower_lvp_tex_handles(struct lp_tensix *t, nir_shader *nir, struct lp_vk_tex_loc
                slot = (int)n_vk++;
                vk_tex[slot] = loc;
             }
-            /* Remove higher index first so the lower index stays valid. */
+            /* Re-fetch indices after optional nir_tex_instr_add_src and remove higher index first. */
+            th = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+            sh = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
             if (th > sh) {
                nir_tex_instr_remove_src(tex, (unsigned)th);
                nir_tex_instr_remove_src(tex, (unsigned)sh);
@@ -645,8 +693,10 @@ lower_lvp_tex_handles(struct lp_tensix *t, nir_shader *nir, struct lp_vk_tex_loc
 }
 
 /* Rewrite lavapipe's descriptor-set UBO and read-only SSBO loads (`load_const_buf_base_addr_lvp(set+1) + offset`)
- * to classic constant buffer slots 1..15 so nir_to_tgsi emits standard TGSI `LOAD CONST[slot][0], offset`. */
-static bool
+ * to classic constant buffer slots 1..15 so nir_to_tgsi emits standard TGSI `LOAD CONST[slot][0], offset`.
+ * Best-effort: leaves unlowerable loads in place so control-uniform specialization can dead-code-eliminate
+ * unused uber-shader branches; shader_nir_refused() catches any surviving unlowered intrinsics afterwards. */
+static void
 lower_lvp_buf_handles(nir_shader *nir, struct lp_vk_buf_loc vk_buf[TTR_MAX_CBUFS], unsigned *out_n_vk_buf)
 {
    unsigned n_vk = 0;
@@ -662,14 +712,14 @@ lower_lvp_buf_handles(nir_shader *nir, struct lp_vk_buf_loc vk_buf[TTR_MAX_CBUFS
             if (nir_src_is_const(intr->src[0]))
                continue;   /* classic integer cbuf slot (push constants or OpenGL UBO) */
             if (intr->def.bit_size != 32)
-               return false;
+               continue;
             const bool is_ssbo = (intr->intrinsic == nir_intrinsic_load_ssbo);
             if (is_ssbo && nir->info.writes_memory)
-               return false;
+               continue;
             struct lp_vk_buf_loc loc;
             loc.is_ssbo = is_ssbo;
             if (!extract_lvp_desc_loc(intr->src[0].ssa, &loc.desc_cbuf, &loc.desc_offset))
-               return false;
+               continue;
             int slot = -1;
             for (unsigned k = 0; k < n_vk; k++) {
                if (vk_buf[k].desc_cbuf == loc.desc_cbuf && vk_buf[k].desc_offset == loc.desc_offset &&
@@ -680,7 +730,7 @@ lower_lvp_buf_handles(nir_shader *nir, struct lp_vk_buf_loc vk_buf[TTR_MAX_CBUFS
             }
             if (slot < 0) {
                if (n_vk >= TTR_MAX_CBUFS - 1)
-                  return false;
+                  continue;
                vk_buf[n_vk] = loc;
                slot = (int)(++n_vk);
             }
@@ -696,7 +746,6 @@ lower_lvp_buf_handles(nir_shader *nir, struct lp_vk_buf_loc vk_buf[TTR_MAX_CBUFS
       }
    }
    *out_n_vk_buf = n_vk;
-   return true;
 }
 
 /* Trace `(def, comp)` back through mov/vecN swizzles to a flat shader_in variable `(driver_location, comp)`. */
@@ -916,11 +965,493 @@ lower_flat_unpack_and_bitmask(nir_shader *nir, unsigned base_in,
    *out_n_virt = n_virt;
 }
 
+static const uint8_t *cbuf_ptr_checked(const struct llvmpipe_context *lp, unsigned cb_idx, uint32_t offset, size_t need_bytes);
 static const char *shader_nir_refused(struct lp_tensix *t, const nir_shader *nir);
 
-/* The translated program of a fragment shader (cached by llvmpipe's shader number; a refusal is cached too, with its reason). llvmpipe
- * keeps NIR only, so the shader goes through nir_to_tgsi first, as it does for softpipe, and then through the same translator. A shader
- * that only passes a colour through needs no program: *why is then "passthrough". */
+static void
+resolve_vk_bufs(const struct llvmpipe_context *lp, unsigned n_vk_buf, const struct lp_vk_buf_loc *vk_buf,
+                struct lp_ttr_prog_cbuf bufs[TTR_MAX_CBUFS])
+{
+   memset(bufs, 0, TTR_MAX_CBUFS * sizeof(bufs[0]));
+   if (n_vk_buf > 0) {
+      const struct pipe_constant_buffer *cb0 = &lp->constants[MESA_SHADER_FRAGMENT][0];
+      if (cb0->user_buffer) {
+         bufs[0].data = cb0->user_buffer;
+         bufs[0].bytes = cb0->buffer_size;
+      } else if (cb0->buffer) {
+         bufs[0].data = (const float *)((const uint8_t *)llvmpipe_resource_data(cb0->buffer) + cb0->buffer_offset);
+         bufs[0].bytes = cb0->buffer_size;
+      }
+      for (unsigned k = 0; k < n_vk_buf && k + 1 < TTR_MAX_CBUFS; k++) {
+         const struct lp_vk_buf_loc *loc = &vk_buf[k];
+         const struct lp_buffer_descriptor *bd = (const struct lp_buffer_descriptor *)
+            cbuf_ptr_checked(lp, loc->desc_cbuf, loc->desc_offset, sizeof(struct lp_buffer_descriptor));
+         if (bd && bd->jit.f) {
+            bufs[k + 1].data = bd->jit.f;
+            bufs[k + 1].bytes = loc->is_ssbo ? bd->jit.num_elements : (bd->jit.num_elements * 4u);
+         }
+      }
+   } else {
+      for (unsigned b = 0; b < TTR_MAX_CBUFS && b < PIPE_MAX_CONSTANT_BUFFERS; b++) {
+         const struct pipe_constant_buffer *cb = &lp->constants[MESA_SHADER_FRAGMENT][b];
+         if (cb->user_buffer) {
+            bufs[b].data = cb->user_buffer;
+            bufs[b].bytes = cb->buffer_size;
+         } else if (cb->buffer) {
+            bufs[b].data = (const float *)((const uint8_t *)llvmpipe_resource_data(cb->buffer) + cb->buffer_offset);
+            bufs[b].bytes = cb->buffer_size;
+         }
+      }
+   }
+}
+
+static bool
+spec_values_match(const struct llvmpipe_context *lp, unsigned n_vk_buf, const struct lp_vk_buf_loc *vk_buf,
+                  unsigned n_spec, const struct lp_spec_word *spec_loc, const uint32_t *spec_val)
+{
+   if (n_spec == 0)
+      return true;
+   struct lp_ttr_prog_cbuf bufs[TTR_MAX_CBUFS];
+   resolve_vk_bufs(lp, n_vk_buf, vk_buf, bufs);
+   for (unsigned k = 0; k < n_spec; k++) {
+      const unsigned s = spec_loc[k].slot;
+      const uint32_t woff = spec_loc[k].word_off;
+      if (s >= TTR_MAX_CBUFS || !bufs[s].data || (size_t)(woff + 1u) * 4u > bufs[s].bytes)
+         return false;
+      uint32_t cur;
+      memcpy(&cur, &bufs[s].data[woff], 4);
+      if (cur != spec_val[k])
+         return false;
+   }
+   return true;
+}
+
+static bool
+cf_list_needs_spec(const struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+      if (node->type == nir_cf_node_if) {
+         const nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_needs_spec(&nif->then_list) || cf_list_needs_spec(&nif->else_list))
+            return true;
+      } else if (node->type == nir_cf_node_block) {
+         const nir_block *blk = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_tex) {
+               const nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array || tex->is_shadow ||
+                   (tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb))
+                  return true;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_ubo && !nir_src_is_const(intr->src[1]))
+                  return true;
+               if (intr->intrinsic == nir_intrinsic_load_ssbo)
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+static void
+mark_control_roots_cf(const struct exec_list *cf_list, BITSET_WORD *mark, unsigned max_ssa)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         const nir_if *nif = nir_cf_node_as_if(node);
+         if (nif->condition.ssa->index < max_ssa)
+            BITSET_SET(mark, nif->condition.ssa->index);
+         mark_control_roots_cf(&nif->then_list, mark, max_ssa);
+         mark_control_roots_cf(&nif->else_list, mark, max_ssa);
+      } else if (node->type == nir_cf_node_loop) {
+         const nir_loop *nloop = nir_cf_node_as_loop(node);
+         mark_control_roots_cf(&nloop->body, mark, max_ssa);
+         mark_control_roots_cf(&nloop->continue_list, mark, max_ssa);
+      } else if (node->type == nir_cf_node_block) {
+         const nir_block *blk = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_ubo && !nir_src_is_const(intr->src[1]) &&
+                   intr->src[1].ssa->index < max_ssa)
+                  BITSET_SET(mark, intr->src[1].ssa->index);
+            }
+         }
+      }
+   }
+}
+
+static bool
+fold_unsigned_zero_cmp(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if ((alu->op != nir_op_uge && alu->op != nir_op_ult) || alu->def.num_components != 1)
+               continue;
+            if (!nir_src_is_const(alu->src[1].src))
+               continue;
+            if (nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[0]) != 0u)
+               continue;
+            b.cursor = nir_before_instr(instr);
+            nir_def *imm = (alu->op == nir_op_uge) ? nir_imm_true(&b) : nir_imm_false(&b);
+            nir_def_rewrite_uses(&alu->def, imm);
+            nir_instr_remove(instr);
+            progress = true;
+         }
+      }
+      if (progress)
+         nir_progress(true, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+static bool
+block_is_empty(const nir_block *blk)
+{
+   return exec_list_is_empty(&blk->instr_list);
+}
+
+static bool
+cf_list_is_single_empty_block(const struct exec_list *list)
+{
+   if (exec_list_length(list) != 1)
+      return false;
+   const nir_cf_node *n = exec_node_data(nir_cf_node, exec_list_get_head_const(list), node);
+   return n->type == nir_cf_node_block && block_is_empty(nir_cf_node_as_block(n));
+}
+
+static bool
+cf_list_has_no_jumps(const struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, n, node, list) {
+      if (n->type == nir_cf_node_block) {
+         if (nir_block_ends_in_jump(nir_cf_node_as_block(n)))
+            return false;
+      } else if (n->type == nir_cf_node_if) {
+         const nir_if *nif = nir_cf_node_as_if(n);
+         if (!cf_list_has_no_jumps(&nif->then_list) || !cf_list_has_no_jumps(&nif->else_list))
+            return false;
+      } else if (n->type == nir_cf_node_loop) {
+         return false;
+      }
+   }
+   return true;
+}
+
+/* Split Godot's packed-light loop guard:
+ *   if (!cmp_hi) { compute early_break; }
+ *   if (phi(early_break, undef) || cmp_hi) { break; }
+ * into two clean loop terminators:
+ *   if (cmp_hi) { break; }
+ *   compute early_break;
+ *   if (early_break) { break; }
+ * so Mesa's nir_opt_loop_unroll recognizes `cmp_hi` as an exact limiting terminator and unrolls the loop. */
+static bool
+split_loop_guard_cf(nir_function_impl *impl, struct exec_list *cf_list)
+{
+   bool progress = false;
+   foreach_list_typed_safe(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= split_loop_guard_cf(impl, &nif->then_list);
+         progress |= split_loop_guard_cf(impl, &nif->else_list);
+         continue;
+      }
+      if (node->type != nir_cf_node_loop)
+         continue;
+      nir_loop *loop = nir_cf_node_as_loop(node);
+      progress |= split_loop_guard_cf(impl, &loop->body);
+      if (nir_loop_has_continue_construct(loop))
+         continue;
+
+      /* Match: b_hdr -> nif1 -> b_join -> nif2 at start of loop->body. */
+      nir_cf_node *n0 = exec_node_data(nir_cf_node, exec_list_get_head(&loop->body), node);
+      if (!n0 || n0->type != nir_cf_node_block) continue;
+      nir_cf_node *n1 = nir_cf_node_next(n0);
+      if (!n1 || n1->type != nir_cf_node_if) continue;
+      nir_cf_node *n2 = nir_cf_node_next(n1);
+      if (!n2 || n2->type != nir_cf_node_block) continue;
+      nir_cf_node *n3 = nir_cf_node_next(n2);
+      if (!n3 || n3->type != nir_cf_node_if) continue;
+
+      nir_block *b_hdr = nir_cf_node_as_block(n0);
+      nir_if *nif1 = nir_cf_node_as_if(n1);
+      nir_block *b_join = nir_cf_node_as_block(n2);
+      nir_if *nif2 = nir_cf_node_as_if(n3);
+
+      if (!cf_list_is_single_empty_block(&nif1->else_list) || !cf_list_has_no_jumps(&nif1->then_list))
+         continue;
+      if (!cf_list_is_single_empty_block(&nif2->else_list))
+         continue;
+      if (exec_list_length(&nif2->then_list) != 1)
+         continue;
+      nir_cf_node *brk_node = exec_node_data(nir_cf_node, exec_list_get_head(&nif2->then_list), node);
+      if (brk_node->type != nir_cf_node_block) continue;
+      nir_block *b_brk = nir_cf_node_as_block(brk_node);
+      if (exec_list_length(&b_brk->instr_list) != 1 || !nir_block_ends_in_break(b_brk))
+         continue;
+
+      /* nif1->condition must be inot(cmp_hi) where cmp_hi is defined in b_hdr. */
+      nir_instr *c1_ins = nir_def_instr(nif1->condition.ssa);
+      if (c1_ins->type != nir_instr_type_alu) continue;
+      nir_alu_instr *c1_alu = nir_instr_as_alu(c1_ins);
+      if (c1_alu->op != nir_op_inot || c1_alu->def.bit_size != 1 || c1_alu->def.num_components != 1)
+         continue;
+      nir_def *cmp_hi = c1_alu->src[0].src.ssa;
+      if (cmp_hi->bit_size != 1 || cmp_hi->num_components != 1 || nir_def_block(cmp_hi) != b_hdr)
+         continue;
+
+      /* nif2->condition must be ior(other, cmp_hi) (either order) in b_join, with only pure ops in b_join. */
+      nir_instr *c2_ins = nir_def_instr(nif2->condition.ssa);
+      if (c2_ins->type != nir_instr_type_alu || c2_ins->block != b_join) continue;
+      nir_alu_instr *c2_alu = nir_instr_as_alu(c2_ins);
+      if (c2_alu->op != nir_op_ior || c2_alu->def.bit_size != 1 || c2_alu->def.num_components != 1)
+         continue;
+      nir_def *other_def = NULL;
+      if (c2_alu->src[0].src.ssa == cmp_hi) other_def = c2_alu->src[1].src.ssa;
+      else if (c2_alu->src[1].src.ssa == cmp_hi) other_def = c2_alu->src[0].src.ssa;
+      else continue;
+      if (other_def->bit_size != 1 || other_def->num_components != 1) continue;
+
+      bool join_pure = true;
+      nir_foreach_instr(ins, b_join) {
+         if (ins->type != nir_instr_type_phi && ins->type != nir_instr_type_alu &&
+             ins->type != nir_instr_type_load_const && ins->type != nir_instr_type_undef) {
+            join_pure = false;
+            break;
+         }
+      }
+      if (!join_pure) continue;
+
+      /* Check that any exit phis in b_exit only read values defined before nif1 (in b_hdr or outside loop). */
+      nir_block *b_exit = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+      bool exit_ok = true;
+      nir_foreach_phi(phi, b_exit) {
+         nir_foreach_phi_src(ps, phi) {
+            if (ps->pred == b_brk) {
+               nir_block *db = nir_def_block(ps->src.ssa);
+               if (db != b_hdr && db->cf_node.parent == &loop->cf_node)
+                  exit_ok = false;
+            }
+         }
+      }
+      if (!exit_ok) continue;
+
+      nir_builder b = nir_builder_create(impl);
+      b.cursor = nir_before_cf_node(&nif1->cf_node);
+      nir_if *guard = nir_push_if(&b, cmp_hi);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, guard);
+      nir_block *guard_then = nir_if_first_then_block(guard);
+
+      nir_foreach_phi(phi, b_exit) {
+         nir_foreach_phi_src(ps, phi) {
+            if (ps->pred == b_brk) {
+               nir_phi_instr_add_src(phi, guard_then, ps->src.ssa);
+               break;
+            }
+         }
+      }
+
+      b.cursor = nir_before_cf_node(&nif1->cf_node);
+      nir_src_rewrite(&nif1->condition, nir_imm_true(&b));
+      nir_src_rewrite(&nif2->condition, other_def);
+      progress = true;
+   }
+   return progress;
+}
+
+static bool
+split_loop_guard_break(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      if (split_loop_guard_cf(impl, &impl->body)) {
+         nir_progress(true, impl, nir_metadata_none);
+         progress = true;
+      }
+   }
+   return progress;
+}
+
+static void
+clear_dont_unroll_cf(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         clear_dont_unroll_cf(&nif->then_list);
+         clear_dont_unroll_cf(&nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (loop->control == nir_loop_control_dont_unroll)
+            loop->control = nir_loop_control_none;
+         clear_dont_unroll_cf(&loop->body);
+         clear_dont_unroll_cf(&loop->continue_list);
+      }
+   }
+}
+
+/* Specialize constant-offset UBO/SSBO control words (branch flags & loop trip counts) using their
+ * current draw-time values, then run Mesa's NIR constant folding, dead-CF elimination, and loop
+ * unrolling so uber-shaders (e.g. Godot Procedural Sky & StandardMaterial3D PBR) collapse to
+ * straight-line code. Every specialized word is recorded in spec_loc/spec_val for exact cache lookup. */
+static void
+specialize_nir_control_uniforms(struct lp_tensix *t, nir_shader *nir,
+                                unsigned n_vk_buf, const struct lp_vk_buf_loc *vk_buf,
+                                struct lp_spec_word spec_loc[LP_MAX_SPEC_WORDS],
+                                uint32_t spec_val[LP_MAX_SPEC_WORDS], unsigned *out_n_spec)
+{
+   unsigned n_spec = 0;
+   struct lp_ttr_prog_cbuf bufs[TTR_MAX_CBUFS];
+   resolve_vk_bufs(t->lp, n_vk_buf, vk_buf, bufs);
+
+   nir_foreach_function_impl(impl, nir) {
+      clear_dont_unroll_cf(&impl->body);
+   }
+
+   const struct nir_shader_compiler_options *orig_opts = nir->options;
+   struct nir_shader_compiler_options spec_opts = *orig_opts;
+   spec_opts.max_unroll_iterations = 512;
+   spec_opts.max_unroll_iterations_aggressive = 512;
+   nir->options = &spec_opts;
+
+   for (int round = 0; round < 8; round++) {
+      bool specialized_any = false;
+      nir_foreach_function_impl(impl, nir) {
+         nir_index_ssa_defs(impl);
+         const unsigned max_ssa = impl->ssa_alloc;
+         if (max_ssa == 0) continue;
+         BITSET_WORD *mark = CALLOC(BITSET_WORDS(max_ssa), sizeof(BITSET_WORD));
+         if (!mark) continue;
+         mark_control_roots_cf(&impl->body, mark, max_ssa);
+
+         /* Propagate control-relevance backward through ALU and phi instructions. */
+         for (int pass = 0; pass < 8; pass++) {
+            bool changed = false;
+            nir_foreach_block_reverse(block, impl) {
+               nir_foreach_instr_reverse(instr, block) {
+                  if (instr->type == nir_instr_type_alu) {
+                     nir_alu_instr *alu = nir_instr_as_alu(instr);
+                     if (alu->def.index < max_ssa && BITSET_TEST(mark, alu->def.index)) {
+                        const unsigned ns = nir_op_infos[alu->op].num_inputs;
+                        for (unsigned i = 0; i < ns; i++) {
+                           const unsigned si = alu->src[i].src.ssa->index;
+                           if (si < max_ssa && !BITSET_TEST(mark, si)) {
+                              BITSET_SET(mark, si);
+                              changed = true;
+                           }
+                        }
+                     }
+                  } else if (instr->type == nir_instr_type_phi) {
+                     nir_phi_instr *phi = nir_instr_as_phi(instr);
+                     if (phi->def.index < max_ssa && BITSET_TEST(mark, phi->def.index)) {
+                        nir_foreach_phi_src(ps, phi) {
+                           const unsigned si = ps->src.ssa->index;
+                           if (si < max_ssa && !BITSET_TEST(mark, si)) {
+                              BITSET_SET(mark, si);
+                              changed = true;
+                           }
+                        }
+                     }
+                  }
+               }
+            }
+            if (!changed) break;
+         }
+
+         nir_builder b = nir_builder_create(impl);
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_ubo || intr->def.bit_size != 32 ||
+                   intr->def.num_components > 4 || intr->def.index >= max_ssa ||
+                   !BITSET_TEST(mark, intr->def.index))
+                  continue;
+               if (!nir_src_is_const(intr->src[0]) || !nir_src_is_const(intr->src[1]))
+                  continue;
+               const uint32_t slot = nir_src_as_uint(intr->src[0]);
+               const uint32_t bo = nir_src_as_uint(intr->src[1]);
+               const unsigned nc = intr->def.num_components;
+               if (slot >= TTR_MAX_CBUFS || (bo & 3u) != 0u || !bufs[slot].data ||
+                   (size_t)bo + (size_t)nc * 4u > bufs[slot].bytes)
+                  continue;
+               const uint32_t wbase = bo >> 2;
+               nir_const_value cvals[4];
+               bool fit = true;
+               for (unsigned c = 0; c < nc; c++) {
+                  uint32_t raw;
+                  memcpy(&raw, &bufs[slot].data[wbase + c], 4);
+                  cvals[c] = nir_const_value_for_uint(raw, 32);
+                  bool found = false;
+                  for (unsigned k = 0; k < n_spec; k++) {
+                     if (spec_loc[k].slot == slot && spec_loc[k].word_off == wbase + c) {
+                        found = true;
+                        break;
+                     }
+                  }
+                  if (!found) {
+                     if (n_spec >= LP_MAX_SPEC_WORDS) {
+                        fit = false;
+                        break;
+                     }
+                     spec_loc[n_spec].slot = (uint8_t)slot;
+                     spec_loc[n_spec].word_off = wbase + c;
+                     spec_val[n_spec] = raw;
+                     n_spec++;
+                  }
+               }
+               if (!fit) continue;
+               b.cursor = nir_before_instr(instr);
+               nir_def *imm = nir_build_imm(&b, nc, 32, cvals);
+               nir_def_rewrite_uses(&intr->def, imm);
+               nir_instr_remove(instr);
+               specialized_any = true;
+            }
+         }
+         FREE(mark);
+      }
+      if (!specialized_any && round > 0)
+         break;
+      for (int opt = 0; opt < 12; opt++) {
+         bool prog = false;
+         prog |= nir_opt_copy_prop(nir);
+         prog |= nir_opt_constant_folding(nir);
+         prog |= fold_unsigned_zero_cmp(nir);
+         prog |= nir_opt_algebraic(nir);
+         prog |= split_loop_guard_break(nir);
+         prog |= nir_opt_dead_cf(nir);
+         prog |= nir_opt_if(nir, nir_opt_if_optimize_phi_true_false);
+         prog |= nir_opt_remove_phis(nir);
+         prog |= nir_opt_dce(nir);
+         prog |= nir_opt_loop_unroll(nir);
+         if (!prog) break;
+      }
+      if (!specialized_any)
+         break;
+   }
+
+   nir->options = orig_opts;
+   *out_n_spec = n_spec;
+   if (n_spec > 0)
+      DBG(t, "specialized %u control uniform words", n_spec);
+}
+
+/* The translated program of a fragment shader (cached by llvmpipe's shader number and specialized control uniforms;
+ * a refusal is cached too, with its reason). llvmpipe keeps NIR only, so the shader goes through nir_to_tgsi first,
+ * as it does for softpipe, and then through the same translator. */
 static const struct lp_ttr_prog *
 get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char **why,
             unsigned *out_n_vk_tex, const struct lp_vk_tex_loc **out_vk_tex,
@@ -928,7 +1459,9 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
             unsigned *out_n_virt_in, unsigned *out_virt_base_in, const struct lp_virt_in **out_virt_in)
 {
    for (unsigned i = 0; i < t->n_shaders; i++) {
-      if (t->shaders[i].no == fs->no) {
+      if (t->shaders[i].no == fs->no &&
+          spec_values_match(t->lp, t->shaders[i].n_vk_buf, t->shaders[i].vk_buf,
+                            t->shaders[i].n_spec, t->shaders[i].spec_loc, t->shaders[i].spec_val)) {
          *why = t->shaders[i].why;
          if (out_n_vk_tex) *out_n_vk_tex = t->shaders[i].n_vk_tex;
          if (out_vk_tex) *out_vk_tex = t->shaders[i].vk_tex;
@@ -942,14 +1475,18 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
    }
    const char *reason = NULL;
    struct lp_ttr_prog *prog = NULL;
-   unsigned n_vk_tex = 0, n_vk_buf = 0, n_virt_in = 0;
+   unsigned n_vk_tex = 0, n_vk_buf = 0, n_virt_in = 0, n_spec = 0;
    const unsigned virt_base_in = fs->info.base.num_inputs;
    struct lp_vk_tex_loc vk_tex[TTR_MAX_TEXTURES];
    struct lp_vk_buf_loc vk_buf[TTR_MAX_CBUFS];
    struct lp_virt_in virt_in[LP_MAX_VIRT_IN];
+   struct lp_spec_word spec_loc[LP_MAX_SPEC_WORDS];
+   uint32_t spec_val[LP_MAX_SPEC_WORDS];
    memset(vk_tex, 0, sizeof vk_tex);
    memset(vk_buf, 0, sizeof vk_buf);
    memset(virt_in, 0, sizeof virt_in);
+   memset(spec_loc, 0, sizeof spec_loc);
+   memset(spec_val, 0, sizeof spec_val);
    if (!fs->base.ir.nir) {
       reason = "fragment shader without NIR";
    } else {
@@ -961,14 +1498,29 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
       }
       NIR_PASS(_, clone, nir_lower_global_vars_to_local);
       NIR_PASS(_, clone, nir_lower_vars_to_ssa);
+      lower_lvp_buf_handles(clone, vk_buf, &n_vk_buf);
+      bool need_spec = false;
+      nir_foreach_function_impl(impl, clone) {
+         if (cf_list_needs_spec(&impl->body))
+            need_spec = true;
+      }
+      if (need_spec)
+         specialize_nir_control_uniforms(t, clone, n_vk_buf, vk_buf, spec_loc, spec_val, &n_spec);
       if (!lower_lvp_tex_handles(t, clone, vk_tex, &n_vk_tex)) {
+         if (t->debug_tgsi)
+            nir_print_shader(clone, stderr);
          reason = "unsupported texture sampling";
-         ralloc_free(clone);
-      } else if (!lower_lvp_buf_handles(clone, vk_buf, &n_vk_buf)) {
-         reason = "unsupported uniform or storage buffer access";
          ralloc_free(clone);
       } else {
          lower_flat_unpack_and_bitmask(clone, virt_base_in, virt_in, &n_virt_in);
+         NIR_PASS(_, clone, nir_opt_cse);
+         {
+            const nir_move_options sink_opts =
+               nir_move_const_undef | nir_move_copies | nir_move_comparisons |
+               nir_move_load_ubo | nir_move_load_input | nir_move_load_frag_coord;
+            NIR_PASS(_, clone, nir_opt_sink, sink_opts);
+            NIR_PASS(_, clone, nir_opt_move, sink_opts | nir_move_alu);
+         }
          NIR_PASS(_, clone, nir_opt_dce);
          reason = shader_nir_refused(t, clone);
          if (reason) {
@@ -995,7 +1547,7 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
          }
       }
    }
-   const unsigned slot = t->n_shaders < 32 ? t->n_shaders++ : (t->next_shader++ % 32);
+   const unsigned slot = t->n_shaders < 64 ? t->n_shaders++ : (t->next_shader++ % 64);
    lp_ttr_prog_free(t->shaders[slot].prog);
    t->shaders[slot].no = fs->no;
    t->shaders[slot].prog = prog;
@@ -1007,6 +1559,9 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
    t->shaders[slot].n_virt_in = n_virt_in;
    t->shaders[slot].virt_base_in = virt_base_in;
    memcpy(t->shaders[slot].virt_in, virt_in, sizeof virt_in);
+   t->shaders[slot].n_spec = n_spec;
+   memcpy(t->shaders[slot].spec_loc, spec_loc, sizeof spec_loc);
+   memcpy(t->shaders[slot].spec_val, spec_val, sizeof spec_val);
    *why = reason;
    if (out_n_vk_tex) *out_n_vk_tex = n_vk_tex;
    if (out_vk_tex) *out_vk_tex = t->shaders[slot].vk_tex;
@@ -1044,7 +1599,8 @@ shader_nir_refused(struct lp_tensix *t, const nir_shader *nir)
             }
             if (instr->type == nir_instr_type_tex) {
                const nir_tex_instr *tex = nir_instr_as_tex(instr);
-               if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array || tex->is_shadow ||
+               if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
+                   (tex->is_shadow && tex->op != nir_texop_tex) ||
                    (tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb))
                   return "unsupported texture sampling";
                continue;
@@ -1132,6 +1688,8 @@ tex_format_swizzle_ok(enum pipe_format f, unsigned swz_r, unsigned swz_g, unsign
    case PIPE_FORMAT_L8A8_UNORM:     bpp = 2; ch[0] = 0; ch[1] = 0; ch[2] = 0; ch[3] = 1; break;
    case PIPE_FORMAT_I8_UNORM:       bpp = 1; ch[0] = 0; ch[1] = 0; ch[2] = 0; ch[3] = 0; break;
    case PIPE_FORMAT_R10G10B10A2_UNORM: bpp = 10; ch[0] = 0; ch[1] = 1; ch[2] = 2; ch[3] = 3; break;
+   case PIPE_FORMAT_R16G16B16A16_FLOAT: bpp = 160; ch[0] = 0; ch[1] = 1; ch[2] = 2; ch[3] = 3; break;
+   case PIPE_FORMAT_R11G11B10_FLOAT: bpp = 110; ch[0] = 0; ch[1] = 1; ch[2] = 2; ch[3] = 5; break;
    default:
       return false;
    }
@@ -1186,6 +1744,37 @@ mip_filter_ok(unsigned mf, uint32_t *out)
    }
 }
 
+static bool
+shadow_format_ok(enum pipe_format f, uint8_t *out_bpp)
+{
+   switch (f) {
+   case PIPE_FORMAT_Z16_UNORM: *out_bpp = 16; return true;
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+   case PIPE_FORMAT_Z24X8_UNORM: *out_bpp = 24; return true;
+   case PIPE_FORMAT_S8_UINT_Z24_UNORM:
+   case PIPE_FORMAT_X8Z24_UNORM: *out_bpp = 25; return true;
+   case PIPE_FORMAT_Z32_FLOAT: *out_bpp = 32; return true;
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT: *out_bpp = 33; return true;
+   default: return false;
+   }
+}
+
+static bool
+compare_func_ok(unsigned pf, uint8_t *out)
+{
+   switch (pf) {
+   case PIPE_FUNC_LESS: *out = TTR_DEPTH_LESS; return true;
+   case PIPE_FUNC_LEQUAL: *out = TTR_DEPTH_LEQUAL; return true;
+   case PIPE_FUNC_ALWAYS: *out = TTR_DEPTH_ALWAYS; return true;
+   case PIPE_FUNC_GREATER: *out = TTR_DEPTH_GREATER; return true;
+   case PIPE_FUNC_GEQUAL: *out = TTR_DEPTH_GEQUAL; return true;
+   case PIPE_FUNC_EQUAL: *out = TTR_DEPTH_EQUAL; return true;
+   case PIPE_FUNC_NOTEQUAL: *out = TTR_DEPTH_NOTEQUAL; return true;
+   case PIPE_FUNC_NEVER: *out = TTR_DEPTH_NEVER; return true;
+   default: return false;
+   }
+}
+
 static const char *
 resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
                       unsigned n_vk_tex, const struct lp_vk_tex_loc *vk_tex)
@@ -1215,12 +1804,8 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
          if (sampd->sampler_index >= screen->sampler_matrix.sampler_count)
             return "sampler index out of range";
          const struct lp_static_sampler_state *ss = &screen->sampler_matrix.samplers[sampd->sampler_index];
-         if (st->target != PIPE_TEXTURE_2D || st->tiled ||
-             !tex_format_swizzle_ok(st->format, st->swizzle_r, st->swizzle_g, st->swizzle_b, st->swizzle_a,
-                                    &rt->bpp, rt->eff_src, &rt->srgb))
-            return "unsupported texture format or target";
-         if (ss->compare_mode || !ss->normalized_coords || ss->aniso > 1)
-            return "unsupported sampler state (compare, aniso or unnormalized)";
+         if (!ss->normalized_coords || ss->aniso > 1)
+            return "unsupported sampler state (aniso or unnormalized)";
          if (!wrap_mode_ok(ss->wrap_s, &rt->wrap_s) || !wrap_mode_ok(ss->wrap_t, &rt->wrap_t) ||
              !filter_mode_ok(ss->min_img_filter, ss->mag_img_filter, &rt->filter) ||
              !mip_filter_ok(ss->min_mip_filter, &rt->mip_filter))
@@ -1229,23 +1814,74 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
          const unsigned last_lvl = dyn->last_level >= first_lvl ? dyn->last_level : first_lvl;
          const uint32_t tw = u_minify(dyn->width, first_lvl);
          const uint32_t th = u_minify(dyn->height, first_lvl);
-         if (tw == 0 || th == 0 || tw > 2048 || th > 2048)
+         if (tw == 0 || th == 0 || tw > 4096 || th > 4096)
             return "texture size out of range";
-         const uint32_t avail_levels = (rt->mip_filter == TTR_MIP_NONE) ? 1u : (last_lvl - first_lvl + 1u);
-         rt->n_levels = avail_levels > TTR_MAX_MIP_LEVELS ? TTR_MAX_MIP_LEVELS : avail_levels;
-         for (uint32_t l = 0; l < rt->n_levels; l++) {
-            const unsigned ml = first_lvl + l;
-            rt->level_pixels[l] = (const uint8_t *)imgd->texture.base + dyn->mip_offsets[ml];
-            rt->level_strides[l] = dyn->row_stride[ml];
+         if (loc->is_shadow) {
+            if (st->target != PIPE_TEXTURE_2D || st->tiled || !ss->compare_mode ||
+                !shadow_format_ok(st->format, &rt->bpp) || !compare_func_ok(ss->compare_func, &rt->shadow_func)) {
+               DBG(t, "shadow tex refused: fmt=%s target=%u cmp=%u func=%u",
+                   util_format_name(st->format), st->target, ss->compare_mode, ss->compare_func);
+               return "unsupported shadow texture format or state";
+            }
+            rt->is_shadow = true;
+            rt->mip_filter = TTR_MIP_NONE;
+            rt->n_levels = 1u;
+            rt->level_pixels[0] = (const uint8_t *)imgd->texture.base + dyn->mip_offsets[first_lvl];
+            rt->level_strides[0] = dyn->row_stride[first_lvl];
+            rt->pixels = rt->level_pixels[0];
+            rt->width = tw;
+            rt->height = th;
+            rt->stride = rt->level_strides[0];
+            rt->res = NULL;
+         } else if (loc->is_array) {
+            if ((st->target != PIPE_TEXTURE_2D_ARRAY && st->target != PIPE_TEXTURE_2D) || st->tiled || ss->compare_mode ||
+                !tex_format_swizzle_ok(st->format, st->swizzle_r, st->swizzle_g, st->swizzle_b, st->swizzle_a,
+                                       &rt->bpp, rt->eff_src, &rt->srgb)) {
+               DBG(t, "array tex refused: fmt=%s target=%u depth=%u", util_format_name(st->format), st->target, dyn->depth);
+               return "unsupported array texture format or target";
+            }
+            const uint32_t layers = dyn->depth > 0u ? dyn->depth : 1u;
+            if (layers > TTR_MAX_MIP_LEVELS)
+               return "array texture has too many layers";
+            rt->is_array = true;
+            rt->n_levels = layers;
+            rt->mip_filter = layers > 1u ? TTR_MIP_NEAREST : TTR_MIP_NONE;
+            for (uint32_t l = 0; l < layers; l++) {
+               rt->level_pixels[l] = (const uint8_t *)imgd->texture.base + dyn->mip_offsets[first_lvl] +
+                                     (size_t)l * dyn->img_stride[first_lvl];
+               rt->level_strides[l] = dyn->row_stride[first_lvl];
+            }
+            rt->pixels = rt->level_pixels[0];
+            rt->width = tw;
+            rt->height = th;
+            rt->stride = rt->level_strides[0];
+            rt->min_lod = 0.0f;
+            rt->max_lod = (float)(layers - 1u);
+            rt->lod_bias = 0.0f;
+            rt->res = NULL;
+         } else {
+            if (st->target != PIPE_TEXTURE_2D || st->tiled || ss->compare_mode ||
+                !tex_format_swizzle_ok(st->format, st->swizzle_r, st->swizzle_g, st->swizzle_b, st->swizzle_a,
+                                       &rt->bpp, rt->eff_src, &rt->srgb)) {
+               DBG(t, "tex refused (vk): fmt=%s target=%u cmp=%u", util_format_name(st->format), st->target, ss->compare_mode);
+               return "unsupported texture format or target";
+            }
+            const uint32_t avail_levels = (rt->mip_filter == TTR_MIP_NONE) ? 1u : (last_lvl - first_lvl + 1u);
+            rt->n_levels = avail_levels > TTR_MAX_MIP_LEVELS ? TTR_MAX_MIP_LEVELS : avail_levels;
+            for (uint32_t l = 0; l < rt->n_levels; l++) {
+               const unsigned ml = first_lvl + l;
+               rt->level_pixels[l] = (const uint8_t *)imgd->texture.base + dyn->mip_offsets[ml];
+               rt->level_strides[l] = dyn->row_stride[ml];
+            }
+            rt->pixels = rt->level_pixels[0];
+            rt->width = tw;
+            rt->height = th;
+            rt->stride = rt->level_strides[0];
+            rt->min_lod = sampd->jit.min_lod;
+            rt->max_lod = sampd->jit.max_lod;
+            rt->lod_bias = sampd->jit.lod_bias;
+            rt->res = NULL;
          }
-         rt->pixels = rt->level_pixels[0];
-         rt->width = tw;
-         rt->height = th;
-         rt->stride = rt->level_strides[0];
-         rt->min_lod = sampd->jit.min_lod;
-         rt->max_lod = sampd->jit.max_lod;
-         rt->lod_bias = sampd->jit.lod_bias;
-         rt->res = NULL;
       } else {
          const unsigned sv_u = prog->sview_unit[k];
          const unsigned ss_u = prog->sampler_unit[k];
@@ -1887,25 +2523,65 @@ lp_tensix_clear(struct lp_tensix *t, const union pipe_color_union *color, double
 static bool
 uniform_surface(const uint8_t *base, size_t stride, unsigned width, unsigned height, unsigned bytes, uint32_t mask, uint32_t *value)
 {
+   if (width == 0 || height == 0)
+      return false;
    uint32_t first = 0;
-   for (unsigned y = 0; y < height; y++) {
-      const uint8_t *row = base + (size_t)y * stride;
-      for (unsigned x = 0; x < width; x++) {
-         uint32_t w;
-         if (bytes == 4)
-            memcpy(&w, row + (size_t)x * 4, 4);
-         else if (bytes == 8)
-            memcpy(&w, row + (size_t)x * 8, 4);
-         else {
-            uint16_t h;
-            memcpy(&h, row + (size_t)x * 2, 2);
-            w = h;
+   if (bytes == 4 || bytes == 8)
+      memcpy(&first, base, 4);
+   else {
+      uint16_t h;
+      memcpy(&h, base, 2);
+      first = h;
+   }
+   first &= mask;
+   if (bytes == 4 && mask == 0xffffffffu) {
+      const uint64_t pair = (uint64_t)first | ((uint64_t)first << 32);
+      for (unsigned y = 0; y < height; y++) {
+         const uint32_t *r32 = (const uint32_t *)(base + (size_t)y * stride);
+         unsigned x = 0;
+         for (; x + 1 < width; x += 2) {
+            uint64_t v;
+            memcpy(&v, r32 + x, 8);
+            if (v != pair)
+               return false;
          }
-         w &= mask;
-         if (x == 0 && y == 0)
-            first = w;
-         else if (w != first)
+         if (x < width && r32[x] != first)
             return false;
+      }
+   } else if (bytes == 2 && mask == 0xffffu) {
+      const uint16_t f16 = (uint16_t)first;
+      const uint64_t quad = (uint64_t)f16 | ((uint64_t)f16 << 16) | ((uint64_t)f16 << 32) | ((uint64_t)f16 << 48);
+      for (unsigned y = 0; y < height; y++) {
+         const uint16_t *r16 = (const uint16_t *)(base + (size_t)y * stride);
+         unsigned x = 0;
+         for (; x + 3 < width; x += 4) {
+            uint64_t v;
+            memcpy(&v, r16 + x, 8);
+            if (v != quad)
+               return false;
+         }
+         for (; x < width; x++) {
+            if (r16[x] != f16)
+               return false;
+         }
+      }
+   } else {
+      for (unsigned y = 0; y < height; y++) {
+         const uint8_t *row = base + (size_t)y * stride;
+         for (unsigned x = 0; x < width; x++) {
+            uint32_t w;
+            if (bytes == 4)
+               memcpy(&w, row + (size_t)x * 4, 4);
+            else if (bytes == 8)
+               memcpy(&w, row + (size_t)x * 8, 4);
+            else {
+               uint16_t h;
+               memcpy(&h, row + (size_t)x * 2, 2);
+               w = h;
+            }
+            if ((w & mask) != first)
+               return false;
+         }
       }
    }
    *value = first;
@@ -2225,6 +2901,7 @@ register_shader(struct lp_tensix *t)
             const struct lp_frame_tex_entry *e = &t->frame_tex[f];
             if (e->pixels == rt->pixels && e->width == rt->width && e->height == rt->height && e->stride == rt->stride &&
                 e->bpp == rt->bpp && memcmp(e->eff_src, rt->eff_src, 4) == 0 && e->srgb == rt->srgb &&
+                e->is_array == rt->is_array && e->is_shadow == rt->is_shadow && e->shadow_func == rt->shadow_func &&
                 e->wrap_s == rt->wrap_s && e->wrap_t == rt->wrap_t && e->filter == rt->filter &&
                 e->mip_filter == rt->mip_filter && e->n_levels == rt->n_levels &&
                 e->min_lod == rt->min_lod && e->max_lod == rt->max_lod && e->lod_bias == rt->lod_bias) {
@@ -2238,7 +2915,7 @@ register_shader(struct lp_tensix *t)
          }
          if (t->frame_n_tex >= TTR_MAX_TEXTURES)
             return "too many textures in frame";
-         const bool identity_rgba8 = (rt->bpp == 4 && rt->eff_src[0] == 0 && rt->eff_src[1] == 1 &&
+         const bool identity_rgba8 = (!rt->is_shadow && rt->bpp == 4 && rt->eff_src[0] == 0 && rt->eff_src[1] == 1 &&
                                       rt->eff_src[2] == 2 && rt->eff_src[3] == 3);
          const uint32_t nl = rt->n_levels > 0 ? rt->n_levels : 1u;
          const uint8_t *lvl_ptrs[TTR_MAX_MIP_LEVELS];
@@ -2250,16 +2927,20 @@ register_shader(struct lp_tensix *t)
                lvl_ptrs[l] = rt->level_pixels[l];
                lvl_strides[l] = rt->level_strides[l];
                if (lvl_strides[l] != mw * 4u) all_borrow = false;
-               mw = mw > 1u ? mw >> 1 : 1u;
-               mh = mh > 1u ? mh >> 1 : 1u;
+               if (!rt->is_array) {
+                  mw = mw > 1u ? mw >> 1 : 1u;
+                  mh = mh > 1u ? mh >> 1 : 1u;
+               }
             }
          } else {
             size_t total_need = 0;
             uint32_t mw = rt->width, mh = rt->height;
             for (uint32_t l = 0; l < nl; l++) {
                total_need += (size_t)mw * mh * 4u;
-               mw = mw > 1u ? mw >> 1 : 1u;
-               mh = mh > 1u ? mh >> 1 : 1u;
+               if (!rt->is_array) {
+                  mw = mw > 1u ? mw >> 1 : 1u;
+                  mh = mh > 1u ? mh >> 1 : 1u;
+               }
             }
             if (total_need > t->tex_scratch_cap) {
                t->tex_scratch = REALLOC(t->tex_scratch, t->tex_scratch_cap, total_need);
@@ -2274,7 +2955,34 @@ register_shader(struct lp_tensix *t)
                for (uint32_t y = 0; y < mh; y++) {
                   const uint8_t *srow = rt->level_pixels[l] + (size_t)y * rt->level_strides[l];
                   uint8_t *drow = dst_base + (size_t)y * mw * 4u;
-                  if (bpp == 10) {
+                  if (rt->is_shadow) {
+                     uint32_t *d32 = (uint32_t *)drow;
+                     if (bpp == 16) {
+                        const uint16_t *s16 = (const uint16_t *)srow;
+                        for (uint32_t x = 0; x < mw; x++) d32[x] = (uint32_t)s16[x];
+                     } else if (bpp == 24) {
+                        const uint32_t *s32 = (const uint32_t *)srow;
+                        for (uint32_t x = 0; x < mw; x++)
+                           d32[x] = (uint32_t)((((uint64_t)(s32[x] & 0xFFFFFFu) * 65535ull) + 8388607ull) / 16777215ull);
+                     } else if (bpp == 25) {
+                        const uint32_t *s32 = (const uint32_t *)srow;
+                        for (uint32_t x = 0; x < mw; x++)
+                           d32[x] = (uint32_t)((((uint64_t)(s32[x] >> 8) * 65535ull) + 8388607ull) / 16777215ull);
+                     } else if (bpp == 32) {
+                        const float *sf = (const float *)srow;
+                        for (uint32_t x = 0; x < mw; x++) {
+                           const float f = sf[x];
+                           d32[x] = !(f > 0.0f) ? 0u : (f >= 1.0f ? 65535u : (uint32_t)(f * 65535.0f + 0.5f));
+                        }
+                     } else {
+                        const size_t step = (bpp == 33) ? 8u : 4u;
+                        for (uint32_t x = 0; x < mw; x++) {
+                           float f;
+                           memcpy(&f, srow + (size_t)x * step, 4);
+                           d32[x] = !(f > 0.0f) ? 0u : (f >= 1.0f ? 65535u : (uint32_t)(f * 65535.0f + 0.5f));
+                        }
+                     }
+                  } else if (bpp == 10) {
                      for (uint32_t x = 0; x < mw; x++) {
                         uint32_t w;
                         memcpy(&w, srow + (size_t)x * 4u, 4);
@@ -2284,6 +2992,41 @@ register_shader(struct lp_tensix *t)
                            (uint8_t)((((w >> 20) & 0x3ffu) * 255u + 511u) / 1023u),
                            (uint8_t)(((w >> 30) & 0x3u) * 85u),
                         };
+                        uint8_t *dp = drow + (size_t)x * 4u;
+                        dp[0] = e0 < 4 ? ch[e0] : (e0 == 5 ? 0xFFu : 0x00u);
+                        dp[1] = e1 < 4 ? ch[e1] : (e1 == 5 ? 0xFFu : 0x00u);
+                        dp[2] = e2 < 4 ? ch[e2] : (e2 == 5 ? 0xFFu : 0x00u);
+                        dp[3] = e3 < 4 ? ch[e3] : (e3 == 5 ? 0xFFu : 0x00u);
+                     }
+                  } else if (bpp == 160) {
+                     for (uint32_t x = 0; x < mw; x++) {
+                        uint16_t h[4];
+                        memcpy(h, srow + (size_t)x * 8u, 8);
+                        uint8_t ch[4];
+                        for (int c = 0; c < 4; c++) {
+                           const float fv = lp_f16_to_f32(h[c]);
+                           ch[c] = !(fv > 0.0f) ? 0u : (fv >= 1.0f ? 255u : (uint8_t)(fv * 255.0f + 0.5f));
+                        }
+                        uint8_t *dp = drow + (size_t)x * 4u;
+                        dp[0] = e0 < 4 ? ch[e0] : (e0 == 5 ? 0xFFu : 0x00u);
+                        dp[1] = e1 < 4 ? ch[e1] : (e1 == 5 ? 0xFFu : 0x00u);
+                        dp[2] = e2 < 4 ? ch[e2] : (e2 == 5 ? 0xFFu : 0x00u);
+                        dp[3] = e3 < 4 ? ch[e3] : (e3 == 5 ? 0xFFu : 0x00u);
+                     }
+                  } else if (bpp == 110) {
+                     for (uint32_t x = 0; x < mw; x++) {
+                        uint32_t w;
+                        memcpy(&w, srow + (size_t)x * 4u, 4);
+                        const uint16_t h[3] = {
+                           (uint16_t)((w & 0x7FFu) << 4),
+                           (uint16_t)(((w >> 11) & 0x7FFu) << 4),
+                           (uint16_t)(((w >> 22) & 0x3FFu) << 5),
+                        };
+                        uint8_t ch[4] = {0, 0, 0, 255};
+                        for (int c = 0; c < 3; c++) {
+                           const float fv = lp_f16_to_f32(h[c]);
+                           ch[c] = !(fv > 0.0f) ? 0u : (fv >= 1.0f ? 255u : (uint8_t)(fv * 255.0f + 0.5f));
+                        }
                         uint8_t *dp = drow + (size_t)x * 4u;
                         dp[0] = e0 < 4 ? ch[e0] : (e0 == 5 ? 0xFFu : 0x00u);
                         dp[1] = e1 < 4 ? ch[e1] : (e1 == 5 ? 0xFFu : 0x00u);
@@ -2304,11 +3047,15 @@ register_shader(struct lp_tensix *t)
                lvl_ptrs[l] = dst_base;
                lvl_strides[l] = mw * 4u;
                off += (size_t)mw * mh * 4u;
-               mw = mw > 1u ? mw >> 1 : 1u;
-               mh = mh > 1u ? mh >> 1 : 1u;
+               if (!rt->is_array) {
+                  mw = mw > 1u ? mw >> 1 : 1u;
+                  mh = mh > 1u ? mh >> 1 : 1u;
+               }
             }
          }
-         const uint32_t tflags = (all_borrow ? TTR_TEX_BORROW : 0u) | (rt->srgb ? TTR_TEX_SRGB : 0u);
+         const uint32_t tflags = (all_borrow ? TTR_TEX_BORROW : 0u) | (rt->srgb ? TTR_TEX_SRGB : 0u) |
+                                 (rt->is_array ? TTR_TEX_ARRAY : 0u) |
+                                 (rt->is_shadow ? (TTR_TEX_SHADOW | ((uint32_t)rt->shadow_func << TTR_TEX_COMPARE_SHIFT)) : 0u);
          const ttr_texture_desc td = {rt->width, rt->height, lvl_strides[0], rt->wrap_s, rt->wrap_t, rt->filter, lvl_ptrs[0], 0, tflags};
          uint32_t fid;
          if (nl > 1u && rt->mip_filter != TTR_MIP_NONE) {
@@ -2322,6 +3069,7 @@ register_shader(struct lp_tensix *t)
          struct lp_frame_tex_entry *e = &t->frame_tex[t->frame_n_tex++];
          e->pixels = rt->pixels; e->width = rt->width; e->height = rt->height; e->stride = rt->stride;
          e->bpp = rt->bpp; memcpy(e->eff_src, rt->eff_src, 4); e->srgb = rt->srgb;
+         e->is_array = rt->is_array; e->is_shadow = rt->is_shadow; e->shadow_func = rt->shadow_func;
          e->wrap_s = rt->wrap_s; e->wrap_t = rt->wrap_t; e->filter = rt->filter;
          e->mip_filter = rt->mip_filter; e->n_levels = rt->n_levels;
          e->min_lod = rt->min_lod; e->max_lod = rt->max_lod; e->lod_bias = rt->lod_bias;

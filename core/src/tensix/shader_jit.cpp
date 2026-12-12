@@ -57,7 +57,7 @@ inline uint32_t f32_bits(float f) {
 
 inline bool is_helper_op(uint32_t op) {
     switch (op) {
-        case kOpEx2: case kOpLg2: case kOpSin: case kOpCos: case kOpTex: return true;
+        case kOpEx2: case kOpLg2: case kOpSin: case kOpCos: case kOpTex: case kOpDdx: case kOpDdy: return true;
         default: return false;
     }
 }
@@ -87,6 +87,8 @@ inline uint32_t helper_id(uint32_t op) {
         case kOpSin:  return 5u;
         case kOpCos:  return 6u;
         case kOpTex:  return 7u;
+        case kOpDdx:  return 8u;
+        case kOpDdy:  return 9u;
         default: return 0xFFu;
     }
 }
@@ -349,7 +351,7 @@ std::vector<uint32_t> compile_x1(const ShaderProgram& p) {
         }
         if (op == kOpTex) {
             const uint32_t fl = instr_flags(in[0]);
-            if (fl & (kFlagTexLod | kFlagTexBias)) {
+            if (fl & (kFlagTexLod | kFlagTexBias | kFlagTexShadow)) {
                 const uint32_t lw = in[3] >> 4;
                 if (lw & kSrcConst) {
                     const uint32_t ci = lw & kSrcIndexMask;
@@ -527,7 +529,7 @@ std::vector<uint32_t> compile_x1(const ShaderProgram& p) {
         if (is_helper_op(op)) {
             if (op == kOpTex) {
                 const uint32_t fl = instr_flags(in[0]);
-                const uint32_t tex_mode = (fl & kFlagTexLod) ? 1u : (fl & kFlagTexBias) ? 2u : 0u;
+                const uint32_t tex_mode = (fl & kFlagTexShadow) ? 3u : (fl & kFlagTexLod) ? 1u : (fl & kFlagTexBias) ? 2u : 0u;
                 const uint32_t u = load_src(0);
                 em.sfpstore(u, kTmpA);
                 const uint32_t v = load_src(1);

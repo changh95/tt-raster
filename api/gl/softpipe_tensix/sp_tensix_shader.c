@@ -29,7 +29,7 @@
 #define MAX_IN_DECL 32
 #define MAX_TEMPS 128
 #define MAX_TIMM 128
-#define MAX_PHYS 57          /* registers for everything but the four colour outputs */
+#define MAX_PHYS TTR_MAX_REGS /* all 61 physical registers; V_TEX and V_OUT are allocated within this pool */
 #define MAX_IMM_SLOTS 640    /* of TTR_MAX_CONSTS: the rest is for uniforms */
 #define MAX_VI 4096
 
@@ -59,7 +59,11 @@ struct vi {
 struct ifctx {
    int mask, cond, parent;
    int if_mask;   /* on the ELSE side: the mask of the IF side, whose comparison results join the ELSE side's (store_lane); else -1 */
+   int if_id;     /* index into x->if_live_after / x->if_live_else, or -1 */
+   bool in_else;
 };
+
+#define TEMP_LIVE_WORDS ((4 * MAX_TEMPS + 63) / 64)
 
 struct xl {
    struct vi *v;
@@ -81,6 +85,7 @@ struct xl {
    int32_t *uni_scope;      /* enclosing IF mask where uni_src holds (-1 = all lanes) */
    uint32_t *vreg_uni_mask; /* bitmask applied after shift for uint uniform vreg */
    uint8_t *vreg_uni_shift; /* right-shift count (0..31) for uint uniform vreg */
+   int32_t *sign_flag;      /* scratch bool vreg (1 if orig<0 else 0) when vreg holds `x & 0x80000000` sign bit, else -1 */
    int next_scratch;
    int in_slot[MAX_IN_DECL][4];
    unsigned n_in;
@@ -92,6 +97,10 @@ struct xl {
    unsigned n_timm;
    struct ifctx stack[16];
    int depth;
+   bool has_liveness;
+   int cur_if_id;
+   uint64_t (*if_live_after)[TEMP_LIVE_WORDS];
+   uint64_t (*if_live_else)[TEMP_LIVE_WORDS];
    bool out_written[4];
    bool uses_kill;
    bool origin_lower_left, pixel_center_integer;   /* gl_FragCoord conventions of the shader (TGSI properties) */
@@ -219,6 +228,7 @@ emit_ex(struct xl *x, uint8_t op, int dst, struct opnd a, struct opnd b, struct 
       x->uni_scope[dst] = -1;
       x->vreg_uni_mask[dst] = 0xFFFFFFFFu;
       x->vreg_uni_shift[dst] = 0u;
+      x->sign_flag[dst] = -1;
    }
 }
 
@@ -546,6 +556,19 @@ uint_cmp_operand(struct xl *x, struct opnd *o)
    {                                                                                                        \
       SRC(0, lane, a)                                                                                       \
       SRC(1, lane, b)                                                                                       \
+      if ((op == TTR_OP_SEQ || op == TTR_OP_SNE) && !sat) {                                                 \
+         /* Recognize `USEQ/USNE x, 0x7f800000` (+Inf check emitted by GLSL modf lowering). */              \
+         if (b.kind == K_IMM && !b.neg && !b.abs && x->imm[b.id] == 0x7f800000u) {                          \
+            emit(x, op == TTR_OP_SEQ ? TTR_OP_SLT : TTR_OP_SGE, dst, imm_bits(x, 0x7f7fffffu), a, none(), false); \
+            x->is_bool[dst] = 1;                                                                            \
+            return true;                                                                                    \
+         }                                                                                                  \
+         if (a.kind == K_IMM && !a.neg && !a.abs && x->imm[a.id] == 0x7f800000u) {                          \
+            emit(x, op == TTR_OP_SEQ ? TTR_OP_SLT : TTR_OP_SGE, dst, imm_bits(x, 0x7f7fffffu), b, none(), false); \
+            x->is_bool[dst] = 1;                                                                            \
+            return true;                                                                                    \
+         }                                                                                                  \
+      }                                                                                                     \
       if (!uint_cmp_operand(x, &a) || !uint_cmp_operand(x, &b))                                             \
          return fail(x, "integer comparison on non-uniform operand");                                       \
       emit(x, op, dst, swap ? b : a, swap ? a : b, none(), sat);                                            \
@@ -558,6 +581,8 @@ LANE_UCMP(f_usge, TTR_OP_SGE, false)
 LANE_UCMP(f_uslt, TTR_OP_SLT, false)
 LANE_OP1(f_frc, TTR_OP_FRC)
 LANE_OP1(f_flr, TTR_OP_FLR)
+LANE_OP1(f_ddx, TTR_OP_DDX)
+LANE_OP1(f_ddy, TTR_OP_DDY)
 LANE_OP2(f_add, TTR_OP_ADD)
 LANE_OP2(f_mul, TTR_OP_MUL)
 LANE_OP2(f_min, TTR_OP_MIN)
@@ -716,6 +741,21 @@ f_and(struct xl *x, const struct tgsi_full_instruction *inst, unsigned lane, int
          x->vreg_uni_mask[dst] = nm;
          return true;
       }
+      /* IEEE-754 sign-bit extraction `(x & 0x80000000)` emitted by GLSL modf / copysign lowering. */
+      if (b.kind == K_IMM && !b.neg && !b.abs && x->imm[b.id] == 0x80000000u) {
+         const int sf = new_scratch(x);
+         emit(x, TTR_OP_SLT, sf, a, imm_f(x, 0.0f), none(), false);
+         emit(x, TTR_OP_MOV, dst, imm_f(x, 0.0f), none(), none(), false);
+         x->sign_flag[dst] = sf;
+         return true;
+      }
+      if (a.kind == K_IMM && !a.neg && !a.abs && x->imm[a.id] == 0x80000000u) {
+         const int sf = new_scratch(x);
+         emit(x, TTR_OP_SLT, sf, b, imm_f(x, 0.0f), none(), false);
+         emit(x, TTR_OP_MOV, dst, imm_f(x, 0.0f), none(), none(), false);
+         x->sign_flag[dst] = sf;
+         return true;
+      }
    }
    return fail(x, "integer or bitwise operation");
 }
@@ -747,6 +787,20 @@ f_or(struct xl *x, const struct tgsi_full_instruction *inst, unsigned lane, int 
 {
    SRC(0, lane, a)
    SRC(1, lane, b)
+   if (!sat && a.kind == K_REG && !a.neg && !a.abs && x->sign_flag[a.id] >= 0) {
+      struct opnd bn = b;
+      bn.abs = 1;
+      bn.neg = 1;
+      emit(x, TTR_OP_SEL, dst, reg(x->sign_flag[a.id]), bn, b, false);
+      return true;
+   }
+   if (!sat && b.kind == K_REG && !b.neg && !b.abs && x->sign_flag[b.id] >= 0) {
+      struct opnd an = a;
+      an.abs = 1;
+      an.neg = 1;
+      emit(x, TTR_OP_SEL, dst, reg(x->sign_flag[b.id]), an, a, false);
+      return true;
+   }
    if (sat || !bool_operand(x, &a) || !bool_operand(x, &b))
       return fail(x, "integer or bitwise operation");
    emit(x, TTR_OP_MAX, dst, a, b, none(), false);
@@ -799,6 +853,26 @@ has_hazard(struct xl *x, const struct tgsi_full_instruction *inst, unsigned mask
    return false;
 }
 
+static bool
+temp_must_preserve_old(const struct xl *x, int dst)
+{
+   if (!x->has_liveness || dst < V_TEMP || dst >= V_TEMP + 4 * MAX_TEMPS)
+      return true;
+   const unsigned bit = (unsigned)(dst - V_TEMP);
+   const unsigned w = bit >> 6;
+   const uint64_t bm = 1ull << (bit & 63u);
+   for (int j = 0; j < x->depth; j++) {
+      const int id = x->stack[j].if_id;
+      if (id < 0)
+         return true;
+      if (x->if_live_after[id][w] & bm)
+         return true;
+      if (!x->stack[j].in_else && (x->if_live_else[id][w] & bm))
+         return true;
+   }
+   return false;
+}
+
 static void
 store_lane(struct xl *x, int dst, int value)
 {
@@ -807,7 +881,8 @@ store_lane(struct xl *x, int dst, int value)
    const int32_t value_uni = uni_src_now(x, value);
    const uint32_t value_um = x->vreg_uni_mask[value];
    const uint8_t value_ush = x->vreg_uni_shift[value];
-   if (m >= 0) {
+   const int32_t value_sf = x->sign_flag[value];
+   if (m >= 0 && temp_must_preserve_old(x, dst)) {
       const bool old_bool = !x->defined[dst] || bool_now(x, dst);   /* an unwritten register reads as 0 */
       int scope = x->defined[dst] && x->is_bool[dst] ? x->bool_scope[dst] : -1;
       if (!old_bool) {
@@ -829,6 +904,19 @@ store_lane(struct xl *x, int dst, int value)
          x->vreg_uni_mask[dst] = value_um;
          x->vreg_uni_shift[dst] = value_ush;
       }
+      if (value_sf >= 0)
+         x->sign_flag[dst] = value_sf;
+   } else if (m >= 0) {
+      /* Inactive lanes can never read the previous value of this TEMP (proven dead in every enclosing
+       * ELSE/post-ENDIF path), so write directly without SEL to avoid extending dead lifetimes. */
+      emit(x, TTR_OP_MOV, dst, reg(value), none(), none(), false);
+      x->is_bool[dst] = value_bool;
+      x->bool_scope[dst] = value_bool ? m : -1;
+      x->uni_src[dst] = value_uni;
+      x->uni_scope[dst] = value_uni >= 0 ? m : -1;
+      x->vreg_uni_mask[dst] = value_um;
+      x->vreg_uni_shift[dst] = value_ush;
+      x->sign_flag[dst] = value_sf;
    } else {
       emit(x, TTR_OP_MOV, dst, reg(value), none(), none(), false);
       x->is_bool[dst] = value_bool;
@@ -836,6 +924,7 @@ store_lane(struct xl *x, int dst, int value)
       x->uni_scope[dst] = -1;
       x->vreg_uni_mask[dst] = value_um;
       x->vreg_uni_shift[dst] = value_ush;
+      x->sign_flag[dst] = value_sf;
    }
 }
 
@@ -971,6 +1060,8 @@ tr_if(struct xl *x, const struct tgsi_full_instruction *inst)
    x->stack[x->depth].cond = m;
    x->stack[x->depth].parent = parent;
    x->stack[x->depth].if_mask = -1;
+   x->stack[x->depth].if_id = x->cur_if_id;
+   x->stack[x->depth].in_else = false;
    x->depth++;
    return true;
 }
@@ -990,6 +1081,7 @@ tr_else(struct xl *x)
    }
    c->if_mask = c->mask;
    c->mask = mk;
+   c->in_else = true;
    return true;
 }
 
@@ -1104,10 +1196,14 @@ translate_inst(struct xl *x, const struct tgsi_full_instruction *inst)
    case TGSI_OPCODE_TXL:
    case TGSI_OPCODE_SAMPLE:
    case TGSI_OPCODE_SAMPLE_B:
-   case TGSI_OPCODE_SAMPLE_L: {
+   case TGSI_OPCODE_SAMPLE_L:
+   case TGSI_OPCODE_SAMPLE_C: {
       const bool is_sample = inst->Instruction.Opcode == TGSI_OPCODE_SAMPLE ||
                              inst->Instruction.Opcode == TGSI_OPCODE_SAMPLE_B ||
-                             inst->Instruction.Opcode == TGSI_OPCODE_SAMPLE_L;
+                             inst->Instruction.Opcode == TGSI_OPCODE_SAMPLE_L ||
+                             inst->Instruction.Opcode == TGSI_OPCODE_SAMPLE_C;
+      const bool is_shadow = inst->Instruction.Opcode == TGSI_OPCODE_SAMPLE_C ||
+                             (!is_sample && inst->Texture.Texture == TGSI_TEXTURE_SHADOW2D);
       if (inst->Texture.NumOffsets != 0)
          return fail(x, "texture offset");
       unsigned sv_idx = 0, samp_idx = 0;
@@ -1119,11 +1215,11 @@ translate_inst(struct xl *x, const struct tgsi_full_instruction *inst)
             return fail(x, "unsupported SAMPLE operands");
          sv_idx = (unsigned)inst->Src[1].Register.Index;
          samp_idx = (unsigned)inst->Src[2].Register.Index;
-         if (sv_idx >= 32 || x->sview_target[sv_idx] != TGSI_TEXTURE_2D)
+         if (sv_idx >= 32 || (x->sview_target[sv_idx] != TGSI_TEXTURE_2D && x->sview_target[sv_idx] != TGSI_TEXTURE_SHADOW2D))
             return fail(x, "non-2D texture sampling");
          swz_src = &inst->Src[1];
       } else {
-         if (inst->Texture.Texture != TGSI_TEXTURE_2D)
+         if (inst->Texture.Texture != TGSI_TEXTURE_2D && inst->Texture.Texture != TGSI_TEXTURE_SHADOW2D)
             return fail(x, "non-2D texture sampling");
          if (inst->Instruction.NumSrcRegs < 2 ||
              inst->Src[1].Register.File != TGSI_FILE_SAMPLER || inst->Src[1].Register.Indirect)
@@ -1154,7 +1250,20 @@ translate_inst(struct xl *x, const struct tgsi_full_instruction *inst)
       SRC(0, 1, v)
       uint8_t tflags = inst->Instruction.Saturate ? (uint8_t)TTR_FLAG_SAT : 0u;
       struct opnd lod_op = none();
-      if (inst->Instruction.Opcode == TGSI_OPCODE_TXL) {
+      if (is_shadow) {
+         if (inst->Instruction.Opcode == TGSI_OPCODE_SAMPLE_C) {
+            if (inst->Instruction.NumSrcRegs < 4)
+               return fail(x, "SAMPLE_C missing comparator operand");
+            SRC(3, 0, cmp_val)
+            lod_op = cmp_val;
+         } else {
+            if (inst->Instruction.Opcode != TGSI_OPCODE_TEX)
+               return fail(x, "unsupported shadow texture op");
+            SRC(0, 2, cmp_val)
+            lod_op = cmp_val;
+         }
+         tflags |= (uint8_t)TTR_FLAG_TEX_SHADOW;
+      } else if (inst->Instruction.Opcode == TGSI_OPCODE_TXL) {
          tflags |= (uint8_t)TTR_FLAG_TEX_LOD;
          SRC(0, 3, lod_val)
          lod_op = lod_val;
@@ -1194,12 +1303,11 @@ translate_inst(struct xl *x, const struct tgsi_full_instruction *inst)
    case TGSI_OPCODE_TXD:
    case TGSI_OPCODE_TXF:
    case TGSI_OPCODE_TXQ:
-   case TGSI_OPCODE_SAMPLE_C:
    case TGSI_OPCODE_SAMPLE_D: return fail(x, "texture sampling");
    case TGSI_OPCODE_DDX:
+   case TGSI_OPCODE_DDX_FINE: return tr_lanes(x, inst, f_ddx);
    case TGSI_OPCODE_DDY:
-   case TGSI_OPCODE_DDX_FINE:
-   case TGSI_OPCODE_DDY_FINE: return fail(x, "derivatives");
+   case TGSI_OPCODE_DDY_FINE: return tr_lanes(x, inst, f_ddy);
    default: {
       static __thread char msg[64];
       snprintf(msg, sizeof msg, "TGSI opcode %s without a translation", tgsi_get_opcode_name(inst->Instruction.Opcode));
@@ -1222,6 +1330,19 @@ is_tex(int id)
    return id >= V_TEX && id < V_TEX + 4;
 }
 
+static struct opnd
+compose_opnd(struct opnd inner, struct opnd outer)
+{
+   /* Hardware evaluates abs before neg: |-(|x|)| = |x|, -(|x|) = -|x|, -(-x) = x. */
+   if (outer.abs) {
+      inner.abs = 1;
+      inner.neg = outer.neg;
+   } else {
+      inner.neg ^= outer.neg;
+   }
+   return inner;
+}
+
 static struct ttr_prog *
 finish(struct xl *x, const char **why)
 {
@@ -1234,6 +1355,88 @@ finish(struct xl *x, const char **why)
       *why = x->why;
       return NULL;
    }
+   if (x->n == 0) {
+      *why = "program length";
+      return NULL;
+   }
+
+   /* Straight-line SSA renaming + copy/constant/modifier propagation + dead-code elimination:
+    * splits reused TGSI TEMP and TEX lifetimes into disjoint SSA intervals and folds MOV/NEG/ABS
+    * constants and registers directly into consumers so complex PBR shaders fit in 61 registers. */
+   const unsigned max_ssa = MAX_VREGS + 4u * x->n + 8u;
+   int *cur_ssa = MALLOC(MAX_VREGS * sizeof(int));
+   struct opnd *copy_of = MALLOC(max_ssa * sizeof(struct opnd));
+   uint8_t *live = CALLOC(max_ssa, 1);
+   if (!cur_ssa || !copy_of || !live) {
+      FREE(cur_ssa);
+      FREE(copy_of);
+      FREE(live);
+      *why = "out of memory";
+      return NULL;
+   }
+   for (int r = 0; r < MAX_VREGS; r++) cur_ssa[r] = r;
+   for (unsigned r = 0; r < max_ssa; r++) copy_of[r] = none();
+   unsigned next_ssa = MAX_VREGS;
+   for (unsigned n = 0; n < x->n; n++) {
+      struct vi *i = &x->v[n];
+      for (int s = 0; s < 3; s++) {
+         if (i->s[s].kind == K_REG)
+            i->s[s].id = cur_ssa[i->s[s].id];
+      }
+      if (i->s3.kind == K_REG)
+         i->s3.id = cur_ssa[i->s3.id];
+      /* Follow copy/constant/modifier chains for each source operand. */
+      for (int s = 0; s < 3; s++) {
+         if (i->s[s].kind == K_REG && copy_of[i->s[s].id].kind != K_NONE)
+            i->s[s] = compose_opnd(copy_of[i->s[s].id], i->s[s]);
+      }
+      if (i->s3.kind == K_REG && copy_of[i->s3.id].kind != K_NONE)
+         i->s3 = compose_opnd(copy_of[i->s3.id], i->s3);
+      if (i->op == TTR_OP_TEX) {
+         const int tbase = (int)next_ssa;
+         next_ssa += 4u;
+         i->dst = tbase;
+         for (int c = 0; c < 4; c++)
+            cur_ssa[V_TEX + c] = tbase + c;
+      } else if (i->dst >= 0 && !is_out(i->dst) && !is_tex(i->dst)) {
+         const int old_d = i->dst;
+         const int nid = (int)(next_ssa++);
+         i->dst = nid;
+         cur_ssa[old_d] = nid;
+         if (i->op == TTR_OP_MOV && i->flags == 0u &&
+             (i->s[0].kind == K_IMM || i->s[0].kind == K_UNI ||
+              (i->s[0].kind == K_REG && !is_out(i->s[0].id)))) {
+            copy_of[nid] = i->s[0];
+         }
+      }
+   }
+   /* Backward DCE: keep KILL, writes to V_OUT, and any instruction producing a live SSA vreg. */
+   for (int n = (int)x->n - 1; n >= 0; n--) {
+      const struct vi *i = &x->v[n];
+      bool keep;
+      if (i->op == TTR_OP_TEX) {
+         keep = live[i->dst + 0] || live[i->dst + 1] || live[i->dst + 2] || live[i->dst + 3];
+      } else {
+         keep = (i->op == TTR_OP_KILL) || (i->dst >= 0 && (is_out(i->dst) || live[i->dst]));
+      }
+      if (!keep) {
+         x->v[n].op = TTR_OP_NOP;
+         continue;
+      }
+      for (int s = 0; s < 3; s++)
+         if (i->s[s].kind == K_REG) live[i->s[s].id] = 1;
+      if (i->s3.kind == K_REG) live[i->s3.id] = 1;
+   }
+   unsigned wn = 0;
+   for (unsigned n = 0; n < x->n; n++) {
+      if (x->v[n].op != TTR_OP_NOP)
+         x->v[wn++] = x->v[n];
+   }
+   x->n = wn;
+   FREE(cur_ssa);
+   FREE(copy_of);
+   FREE(live);
+
    if (x->n == 0 || x->n > TTR_MAX_INSTRUCTIONS) {
       *why = "program length";
       return NULL;
@@ -1243,9 +1446,9 @@ finish(struct xl *x, const char **why)
       return NULL;
    }
 
-   /* Live ranges. */
-   int *last_use = MALLOC(MAX_VREGS * sizeof(int)), *first_def = MALLOC(MAX_VREGS * sizeof(int));
-   int *phys = MALLOC(MAX_VREGS * sizeof(int));
+   /* Live ranges over SSA vregs [0 .. next_ssa). */
+   int *last_use = MALLOC(next_ssa * sizeof(int)), *first_def = MALLOC(next_ssa * sizeof(int));
+   int *phys = MALLOC(next_ssa * sizeof(int));
    if (!last_use || !first_def || !phys) {
       FREE(last_use);
       FREE(first_def);
@@ -1253,7 +1456,7 @@ finish(struct xl *x, const char **why)
       *why = "out of memory";
       return NULL;
    }
-   for (int i = 0; i < MAX_VREGS; i++) {
+   for (unsigned i = 0; i < next_ssa; i++) {
       last_use[i] = -1;
       first_def[i] = INT_MAX;
       phys[i] = -1;
@@ -1263,21 +1466,35 @@ finish(struct xl *x, const char **why)
    if (x->fc_used)
       for (int c = 0; c < 4; c++)
          first_def[V_FC + c] = -1;
+   int first_out_n = (int)x->n;
    for (unsigned n = 0; n < x->n; n++) {
       const struct vi *i = &x->v[n];
       for (int s = 0; s < 3; s++) {
          if (i->s[s].kind == K_REG) {
             const int id = i->s[s].id;
+            if (is_out(id) && (int)n < first_out_n)
+               first_out_n = (int)n;
             if (last_use[id] < (int)n)
                last_use[id] = n;
          }
       }
       if (i->s3.kind == K_REG) {
          const int id = i->s3.id;
+         if (is_out(id) && (int)n < first_out_n)
+            first_out_n = (int)n;
          if (last_use[id] < (int)n)
             last_use[id] = n;
       }
-      if (i->dst >= 0) {
+      if (i->op == TTR_OP_TEX) {
+         for (int c = 0; c < 4; c++) {
+            if (first_def[i->dst + c] == INT_MAX)
+               first_def[i->dst + c] = n;
+            if (last_use[i->dst + c] < (int)n)
+               last_use[i->dst + c] = n;
+         }
+      } else if (i->dst >= 0) {
+         if (is_out(i->dst) && (int)n < first_out_n)
+            first_out_n = (int)n;
          if (first_def[i->dst] == INT_MAX)
             first_def[i->dst] = n;
          if (last_use[i->dst] < (int)n)
@@ -1285,66 +1502,117 @@ finish(struct xl *x, const char **why)
       }
    }
 
-   /* Linear scan over the non-output vregs. holder[p] = the vreg in physical register p and until when. */
-   int holder_end[MAX_PHYS];
-   bool busy[MAX_PHYS];
-   memset(busy, 0, sizeof busy);
+   /* Linear scan over all TTR_MAX_REGS (61) physical registers.
+    * Attempt 0 allocates V_OUT lazily at first_out_n (freeing 4 regs across the shader body when
+    * outputs are only written at the end); attempt 1 reserves the top 4 regs for V_OUT upfront
+    * in case fragmentation prevents finding 4 contiguous free registers at first_out_n. */
    int top = 0;
+   int out_reg = -1;
+   bool alloc_ok = false;
    if (x->n_in + (x->fc_used ? 4 : 0) > MAX_PHYS) {
       *why = "too many varying components";
       goto bad;
    }
-   for (unsigned k = 0; k < x->n_in; k++) {
-      phys[V_IN + k] = k;
-      busy[k] = true;
-      holder_end[k] = last_use[V_IN + k];
-   }
-   if (x->fc_used) {
-      for (int c = 0; c < 4; c++) {
-         const int p = x->n_in + c;
-         phys[V_FC + c] = p;
-         busy[p] = true;
-         holder_end[p] = last_use[V_FC + c];
+   for (int attempt = 0; attempt < 2 && !alloc_ok; attempt++) {
+      int holder_end[MAX_PHYS];
+      bool busy[MAX_PHYS];
+      memset(busy, 0, sizeof busy);
+      for (unsigned i = 0; i < next_ssa; i++) phys[i] = -1;
+      for (unsigned k = 0; k < x->n_in; k++) {
+         phys[V_IN + k] = k;
+         busy[k] = true;
+         holder_end[k] = last_use[V_IN + k];
       }
-   }
-   top = x->n_in + (x->fc_used ? 4 : 0);
-   for (unsigned n = 0; n < x->n; n++) {
-      const struct vi *i = &x->v[n];
-      /* registers whose value ends at or before this instruction can take its result (operands are read first) */
-      for (int p = 0; p < MAX_PHYS; p++)
-         if (busy[p] && holder_end[p] <= (int)n)
-            busy[p] = false;
-      if (i->dst >= 0 && !is_out(i->dst) && !is_tex(i->dst) && phys[i->dst] < 0) {
-         int p = 0;
-         while (p < MAX_PHYS && busy[p])
-            p++;
-         if (p == MAX_PHYS) {
-            *why = "too many live values for 57 registers";
-            goto bad;
+      if (x->fc_used) {
+         for (int c = 0; c < 4; c++) {
+            const int p = x->n_in + c;
+            phys[V_FC + c] = p;
+            busy[p] = true;
+            holder_end[p] = last_use[V_FC + c];
          }
-         phys[i->dst] = p;
-         busy[p] = true;
-         holder_end[p] = last_use[i->dst];
-         if (p + 1 > top)
-            top = p + 1;
       }
-   }
-   if (x->n_samplers > 0) {
-      if (top + 8 > TTR_MAX_REGS) {
-         *why = "too many live values";
-         goto bad;
+      top = x->n_in + (x->fc_used ? 4 : 0);
+      out_reg = -1;
+      if (attempt == 1) {
+         if (top + 4 > MAX_PHYS)
+            break;
+         out_reg = MAX_PHYS - 4;
+         for (int c = 0; c < 4; c++) {
+            phys[V_OUT + c] = out_reg + c;
+            busy[out_reg + c] = true;
+            holder_end[out_reg + c] = INT_MAX;
+         }
+         if (out_reg + 4 > top) top = out_reg + 4;
       }
-      for (int c = 0; c < 4; c++)
-         phys[V_TEX + c] = top + c;
-      top += 4;
+      bool ok = true;
+      for (unsigned n = 0; n < x->n; n++) {
+         const struct vi *i = &x->v[n];
+         for (int p = 0; p < MAX_PHYS; p++)
+            if (busy[p] && holder_end[p] <= (int)n)
+               busy[p] = false;
+         if ((int)n == first_out_n && out_reg < 0) {
+            int p = 0;
+            while (p + 4 <= MAX_PHYS && (busy[p] || busy[p + 1] || busy[p + 2] || busy[p + 3]))
+               p++;
+            if (p + 4 > MAX_PHYS) {
+               ok = false;
+               break;
+            }
+            out_reg = p;
+            for (int c = 0; c < 4; c++) {
+               phys[V_OUT + c] = p + c;
+               busy[p + c] = true;
+               holder_end[p + c] = INT_MAX;
+            }
+            if (p + 4 > top) top = p + 4;
+         }
+         if (i->op == TTR_OP_TEX) {
+            int p = 0;
+            while (p + 4 <= MAX_PHYS && (busy[p] || busy[p + 1] || busy[p + 2] || busy[p + 3]))
+               p++;
+            if (p + 4 > MAX_PHYS) {
+               ok = false;
+               break;
+            }
+            for (int c = 0; c < 4; c++) {
+               phys[i->dst + c] = p + c;
+               busy[p + c] = true;
+               holder_end[p + c] = last_use[i->dst + c];
+            }
+            if (p + 4 > top) top = p + 4;
+         } else if (i->dst >= 0 && !is_out(i->dst) && phys[i->dst] < 0) {
+            int p = 0;
+            while (p < MAX_PHYS && busy[p])
+               p++;
+            if (p == MAX_PHYS) {
+               ok = false;
+               break;
+            }
+            phys[i->dst] = p;
+            busy[p] = true;
+            holder_end[p] = last_use[i->dst];
+            if (p + 1 > top) top = p + 1;
+         }
+      }
+      if (ok && out_reg >= 0)
+         alloc_ok = true;
    }
-   const int out_reg = top;
-   if (out_reg + 4 > TTR_MAX_REGS) {
-      *why = "too many live values";
+   if (!alloc_ok) {
+      int peak_live = 0, peak_at = 0;
+      for (unsigned n = 0; n < x->n; n++) {
+         int cur_live = 0;
+         for (unsigned r = 0; r < next_ssa; r++) {
+            if (!is_out((int)r) && first_def[r] <= (int)n && (int)n < last_use[r])
+               cur_live++;
+         }
+         if (cur_live > peak_live) { peak_live = cur_live; peak_at = (int)n; }
+      }
+      static __thread char reg_msg[96];
+      snprintf(reg_msg, sizeof reg_msg, "too many live values for 61 registers (peak=%d at %d/%u, first_out=%d)",
+               peak_live, peak_at, x->n, first_out_n);
+      *why = reg_msg;
       goto bad;
    }
-   for (int c = 0; c < 4; c++)
-      phys[V_OUT + c] = out_reg + c;
 
    /* Emit. */
    struct ttr_prog *p = CALLOC_STRUCT(ttr_prog);
@@ -1375,7 +1643,7 @@ finish(struct xl *x, const char **why)
    }
    p->num_inputs = x->n_in;
    memcpy(p->map, x->map, sizeof(struct ttr_prog_input) * x->n_in);
-   p->num_regs = out_reg + 4;
+   p->num_regs = top;
    p->out_reg = out_reg;
    p->fragcoord_reg = x->fc_used ? (int32_t)x->n_in : -1;
    p->position_input = x->fc_used ? x->position_input : -1;
@@ -1461,8 +1729,9 @@ ttr_prog_translate_ex(const struct tgsi_token *tokens, const char **why, bool or
    x->uni_scope = MALLOC(MAX_VREGS * sizeof(int32_t));
    x->vreg_uni_mask = MALLOC(MAX_VREGS * sizeof(uint32_t));
    x->vreg_uni_shift = MALLOC(MAX_VREGS * sizeof(uint8_t));
+   x->sign_flag = MALLOC(MAX_VREGS * sizeof(int32_t));
    if (!x->v || !x->defined || !x->is_bool || !x->bool_scope || !x->uni_src || !x->uni_scope ||
-       !x->vreg_uni_mask || !x->vreg_uni_shift) {
+       !x->vreg_uni_mask || !x->vreg_uni_shift || !x->sign_flag) {
       FREE(x->v);
       FREE(x->defined);
       FREE(x->is_bool);
@@ -1471,6 +1740,7 @@ ttr_prog_translate_ex(const struct tgsi_token *tokens, const char **why, bool or
       FREE(x->uni_scope);
       FREE(x->vreg_uni_mask);
       FREE(x->vreg_uni_shift);
+      FREE(x->sign_flag);
       FREE(x);
       *why = oom;
       return NULL;
@@ -1480,6 +1750,7 @@ ttr_prog_translate_ex(const struct tgsi_token *tokens, const char **why, bool or
       x->uni_scope[j] = -1;
       x->vreg_uni_mask[j] = 0xFFFFFFFFu;
       x->vreg_uni_shift[j] = 0u;
+      x->sign_flag[j] = -1;
    }
    x->next_scratch = V_SCRATCH;
    x->position_input = -1;
@@ -1491,6 +1762,9 @@ ttr_prog_translate_ex(const struct tgsi_token *tokens, const char **why, bool or
    }
 
    struct ttr_prog *result = NULL;
+   struct tgsi_full_instruction *tgsi_insts = NULL;
+   unsigned n_tgsi = 0, cap_tgsi = 0;
+   int *if_idx = NULL;
    struct tgsi_parse_context parse;
    if (tgsi_parse_init(&parse, tokens) != TGSI_PARSE_OK) {
       *why = "cannot parse TGSI";
@@ -1555,17 +1829,128 @@ ttr_prog_translate_ex(const struct tgsi_token *tokens, const char **why, bool or
          break;
       }
       case TGSI_TOKEN_TYPE_INSTRUCTION:
-         translate_inst(x, &parse.FullToken.FullInstruction);
+         if (n_tgsi == cap_tgsi) {
+            const unsigned ncap = cap_tgsi ? cap_tgsi * 2u : 128u;
+            struct tgsi_full_instruction *ni = REALLOC(tgsi_insts, cap_tgsi * sizeof(*ni), ncap * sizeof(*ni));
+            if (!ni) { fail(x, oom); break; }
+            tgsi_insts = ni;
+            cap_tgsi = ncap;
+         }
+         tgsi_insts[n_tgsi++] = parse.FullToken.FullInstruction;
          break;
       default:
          break;
       }
    }
    tgsi_parse_free(&parse);
+
+   /* Structured-CFG backward liveness analysis over TEMP[0..MAX_TEMPS).xyzw:
+    * records live-after-ENDIF and live-in-ELSE bitsets for each IF/UIF so block-local TEMP writes
+    * inside branches don't emit SEL against dead outer values (saving 10-15 registers on PBR shaders). */
+   if (!x->why && n_tgsi > 0) {
+      unsigned n_ifs = 0;
+      bool structured = true;
+      for (unsigned pc = 0; pc < n_tgsi; pc++) {
+         const unsigned op = tgsi_insts[pc].Instruction.Opcode;
+         if (op == TGSI_OPCODE_IF || op == TGSI_OPCODE_UIF) n_ifs++;
+         else if (op == TGSI_OPCODE_BGNLOOP || op == TGSI_OPCODE_ENDLOOP ||
+                  op == TGSI_OPCODE_BRK || op == TGSI_OPCODE_CONT ||
+                  op == TGSI_OPCODE_CAL || op == TGSI_OPCODE_RET)
+            structured = false;
+      }
+      if (structured && n_ifs > 0) {
+         if_idx = MALLOC(n_tgsi * sizeof(int));
+         x->if_live_after = CALLOC(n_ifs, sizeof(*x->if_live_after));
+         x->if_live_else = CALLOC(n_ifs, sizeof(*x->if_live_else));
+         if (if_idx && x->if_live_after && x->if_live_else) {
+            for (unsigned pc = 0; pc < n_tgsi; pc++) if_idx[pc] = -1;
+            uint64_t cur_live[TEMP_LIVE_WORDS];
+            memset(cur_live, 0, sizeof cur_live);
+            struct { uint64_t after[TEMP_LIVE_WORDS]; uint64_t else_in[TEMP_LIVE_WORDS]; bool has_else; } bst[16];
+            int bd = 0;
+            unsigned next_if = 0;
+            bool ok = true;
+            for (int pc = (int)n_tgsi - 1; pc >= 0; pc--) {
+               const struct tgsi_full_instruction *in = &tgsi_insts[pc];
+               const unsigned op = in->Instruction.Opcode;
+               if (op == TGSI_OPCODE_ENDIF) {
+                  if (bd >= 16) { ok = false; break; }
+                  memcpy(bst[bd].after, cur_live, sizeof cur_live);
+                  memset(bst[bd].else_in, 0, sizeof cur_live);
+                  bst[bd].has_else = false;
+                  bd++;
+               } else if (op == TGSI_OPCODE_ELSE) {
+                  if (bd <= 0) { ok = false; break; }
+                  memcpy(bst[bd - 1].else_in, cur_live, sizeof cur_live);
+                  bst[bd - 1].has_else = true;
+                  memcpy(cur_live, bst[bd - 1].after, sizeof cur_live);
+               } else if (op == TGSI_OPCODE_IF || op == TGSI_OPCODE_UIF) {
+                  if (bd <= 0 || next_if >= n_ifs) { ok = false; break; }
+                  bd--;
+                  const unsigned id = next_if++;
+                  if_idx[pc] = (int)id;
+                  memcpy(x->if_live_after[id], bst[bd].after, sizeof cur_live);
+                  if (bst[bd].has_else) {
+                     memcpy(x->if_live_else[id], bst[bd].else_in, sizeof cur_live);
+                     for (int w = 0; w < TEMP_LIVE_WORDS; w++)
+                        cur_live[w] |= bst[bd].else_in[w];
+                  } else {
+                     memset(x->if_live_else[id], 0, sizeof cur_live);
+                     for (int w = 0; w < TEMP_LIVE_WORDS; w++)
+                        cur_live[w] |= bst[bd].after[w];
+                  }
+                  const struct tgsi_full_src_register *s = &in->Src[0];
+                  if (s->Register.File == TGSI_FILE_TEMPORARY && !s->Register.Indirect &&
+                      s->Register.Index >= 0 && s->Register.Index < MAX_TEMPS) {
+                     const unsigned bit = (unsigned)(4 * s->Register.Index + s->Register.SwizzleX);
+                     cur_live[bit >> 6] |= 1ull << (bit & 63u);
+                  }
+               } else {
+                  if (in->Instruction.NumDstRegs > 0) {
+                     const struct tgsi_full_dst_register *d = &in->Dst[0];
+                     if (d->Register.File == TGSI_FILE_TEMPORARY && !d->Register.Indirect &&
+                         d->Register.Index >= 0 && d->Register.Index < MAX_TEMPS) {
+                        for (int c = 0; c < 4; c++) {
+                           if (d->Register.WriteMask & (1u << c)) {
+                              const unsigned bit = (unsigned)(4 * d->Register.Index + c);
+                              cur_live[bit >> 6] &= ~(1ull << (bit & 63u));
+                           }
+                        }
+                     }
+                  }
+                  for (unsigned si = 0; si < in->Instruction.NumSrcRegs; si++) {
+                     const struct tgsi_full_src_register *s = &in->Src[si];
+                     if (s->Register.File == TGSI_FILE_TEMPORARY && !s->Register.Indirect &&
+                         s->Register.Index >= 0 && s->Register.Index < MAX_TEMPS) {
+                        const unsigned swz[4] = {s->Register.SwizzleX, s->Register.SwizzleY,
+                                                 s->Register.SwizzleZ, s->Register.SwizzleW};
+                        for (int c = 0; c < 4; c++) {
+                           const unsigned bit = (unsigned)(4 * s->Register.Index + (swz[c] & 3u));
+                           cur_live[bit >> 6] |= 1ull << (bit & 63u);
+                        }
+                     }
+                  }
+               }
+            }
+            if (ok && bd == 0)
+               x->has_liveness = true;
+         }
+      }
+   }
+
+   for (unsigned pc = 0; pc < n_tgsi && !x->why; pc++) {
+      x->cur_if_id = if_idx ? if_idx[pc] : -1;
+      translate_inst(x, &tgsi_insts[pc]);
+   }
+
    if (!x->why && x->depth)
       fail(x, "IF without ENDIF");
    result = finish(x, why);
 out:
+   FREE(tgsi_insts);
+   FREE(if_idx);
+   FREE(x->if_live_after);
+   FREE(x->if_live_else);
    FREE(x->v);
    FREE(x->defined);
    FREE(x->is_bool);
@@ -1574,6 +1959,7 @@ out:
    FREE(x->uni_scope);
    FREE(x->vreg_uni_mask);
    FREE(x->vreg_uni_shift);
+   FREE(x->sign_flag);
    FREE(x);
    return result;
 }
