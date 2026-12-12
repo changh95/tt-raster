@@ -14,7 +14,7 @@ index 0d021fa..97d2a49 100644
  #define FIXED_SHIFT (FIXED_TYPE_WIDTH - 1)
  /** Maximum length of an edge in a primitive in pixels.
 diff --git a/src/gallium/drivers/llvmpipe/lp_screen.c b/src/gallium/drivers/llvmpipe/lp_screen.c
-index c7ae705..c2fd8bd 100644
+index c7ae705..5da0d1f 100644
 --- a/src/gallium/drivers/llvmpipe/lp_screen.c
 +++ b/src/gallium/drivers/llvmpipe/lp_screen.c
 @@ -57,6 +57,7 @@
@@ -25,7 +25,18 @@ index c7ae705..c2fd8bd 100644
  
  #include "frontend/sw_winsys.h"
  
-@@ -339,7 +340,8 @@ llvmpipe_init_screen_caps(struct pipe_screen *screen)
+@@ -134,6 +135,10 @@ llvmpipe_init_shader_caps(struct pipe_screen *screen)
+       case MESA_SHADER_MESH:
+       case MESA_SHADER_TASK:
+          gallivm_init_shader_caps(caps);
++         if (lp_tensix_enabled()) {
++            caps->fp16 = false;
++            caps->fp16_derivatives = false;
++         }
+          break;
+       case MESA_SHADER_TESS_CTRL:
+       case MESA_SHADER_TESS_EVAL:
+@@ -339,7 +344,8 @@ llvmpipe_init_screen_caps(struct pipe_screen *screen)
     caps->device_reset_status_query = true;
     caps->robust_buffer_access_behavior = true;
     caps->max_shader_patch_varyings = 32;
@@ -150,7 +161,7 @@ index 044d865..2f1aca0 100644
     uint view_index;
     enum mesa_prim prim;
 diff --git a/src/gallium/drivers/llvmpipe/lp_setup_tri.c b/src/gallium/drivers/llvmpipe/lp_setup_tri.c
-index ae0fba4..a5be3ac 100644
+index ae0fba4..4bcd0e0 100644
 --- a/src/gallium/drivers/llvmpipe/lp_setup_tri.c
 +++ b/src/gallium/drivers/llvmpipe/lp_setup_tri.c
 @@ -50,6 +50,7 @@ altivec.h inclusion in -std=c++98..11 causes bool to be redefined

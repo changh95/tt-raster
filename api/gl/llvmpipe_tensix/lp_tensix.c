@@ -972,6 +972,8 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
          NIR_PASS(_, clone, nir_opt_dce);
          reason = shader_nir_refused(t, clone);
          if (reason) {
+            if (t->debug_tgsi)
+               nir_print_shader(clone, stderr);
             ralloc_free(clone);
          } else {
             if (t->debug_tgsi)

@@ -1150,7 +1150,13 @@ __attribute__((noinline)) inline void sh_write_rgba16f(
             sfpi::vUInt g16 = sh_f32_to_f16(sfpi::dst_reg[o + 1]);
             sfpi::dst_reg[rg_row] = r16 | (g16 << 16);
             sfpi::vUInt b16 = sh_f32_to_f16(sfpi::dst_reg[o + 2]);
+#ifdef RASTER_VIS_NONNEG_ALPHA
+            sfpi::vFloat av = sfpi::vFloat(sfpi::dst_reg[o + 3]) + 0.0f;
+            v_if (av < 0.0f) { av = 0.0f; } v_endif;
+            sfpi::vUInt a16 = sh_f32_to_f16(av) & 0x7FFFu;
+#else
             sfpi::vUInt a16 = sh_f32_to_f16(sfpi::dst_reg[o + 3]);
+#endif
             sfpi::dst_reg[ba_row] = b16 | (a16 << 16);
         } else {
             sfpi::dst_reg[kRegBase + kTmpA] = sfpi::vFloat(sfpi::dst_reg[o + 3]);

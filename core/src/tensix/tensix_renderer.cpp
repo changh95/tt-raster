@@ -425,6 +425,9 @@ RasterKernels create_raster_kernels(
         defines["RASTER_TARGET_SRGB"] = "1";
     } else if (frame.target_format == TargetFormat::Rgba16F) {
         defines["RASTER_TARGET_RGBA16F"] = "1";
+        if (opt.direct != nullptr && (opt.direct->color_flags & 4u) != 0u) {
+            defines["RASTER_VIS_NONNEG_ALPHA"] = "1";
+        }
     }
     if (frame.depth_func == DepthFunc::LessEqual) {   // the specialized path's comparison; Always is per-triangle state
         defines["RASTER_LESS_EQUAL"] = "1";
@@ -677,7 +680,8 @@ DeviceFrame TensixRenderer::render_impl(
             put_float(words, base + kHdrCy, static_cast<float>(ty * kTileSize + kTileSize / 2));
             if (shaded) {
                 uint32_t vis_count = 0, vis_pages = 0;
-                if (!is_f16) {
+                const bool vis_nonneg_alpha = is_f16 && opt.direct != nullptr && (opt.direct->color_flags & 4u) != 0u;
+                if (!is_f16 || vis_nonneg_alpha) {
                     for (size_t i = 0; i < entries.size() && vis_count < kVisMaxRecords; i++) {
                         const SetupTriangle& tri = setup.tris[entries[i].tri];
                         if (tri.color_write && (tri.blend != BlendMode::None || tri.blend_ex != 0)) break;
@@ -900,10 +904,11 @@ DeviceFrame TensixRenderer::render_impl(
     // Build a cache key over every compile-time parameter of the program.
     std::string pkey;
     pkey.reserve(128);
+    const bool vis_nonneg_key = is_f16 && opt.direct != nullptr && (opt.direct->color_flags & 4u) != 0u;
     pkey += std::to_string(mask) + "|" + (opt.float_planes ? "1" : "0") + "|" +
             (frame.depth_func == DepthFunc::LessEqual ? "1" : "0") + "|" + (opt.cover_count ? "1" : "0") + "|" +
             (shaded ? "1" : "0") + "|" + (textured ? "1" : "0") + "|" + (compiled ? "1" : "0") + "|" +
-            std::to_string(static_cast<uint32_t>(frame.target_format)) + "|" + compute_dir;
+            std::to_string(static_cast<uint32_t>(frame.target_format)) + "|" + (vis_nonneg_key ? "1" : "0") + "|" + compute_dir;
     for (const auto& [k, v] : opt.defines) {
         pkey += "|" + k + "=" + v;
     }
@@ -961,7 +966,9 @@ DeviceFrame TensixRenderer::render_impl(
     const uint32_t clear_r_bits = float_bits(frame.clear_color[0]);
     const uint32_t clear_g_bits = float_bits(frame.clear_color[1]);
     const uint32_t clear_b_bits = float_bits(frame.clear_color[2]);
-    const uint32_t clear_a_bits = is_f16 ? pack_f16_pair(frame.clear_color[2], frame.clear_color[3])
+    const bool vis_nonneg_alpha = is_f16 && opt.direct != nullptr && (opt.direct->color_flags & 4u) != 0u;
+    const float clear_a_f16 = vis_nonneg_alpha ? (std::max(0.0f, frame.clear_color[3]) + 0.0f) : frame.clear_color[3];
+    const uint32_t clear_a_bits = is_f16 ? pack_f16_pair(frame.clear_color[2], clear_a_f16)
                                          : float_bits(frame.clear_color[3]);
     const uint32_t clear_pk = is_f16 ? pack_f16_pair(frame.clear_color[0], frame.clear_color[1])
                                      : is_srgb ? pack_srgb8(frame.clear_color)
