@@ -149,6 +149,22 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level) 
             if (reaching[n][k] >= 0 && (op == kOpAdd || (op == kOpMad && k == 2))) fusible[static_cast<size_t>(reaching[n][k])] = true;
         }
         if (op == kOpTex) {
+            const uint32_t fl = instr_flags(in[0]);
+            if (fl & (kFlagTexLod | kFlagTexBias)) {
+                const uint32_t lw = in[3] >> 4;
+                if (lw & kSrcConst) {
+                    const uint32_t ci = lw & kSrcIndexMask;
+                    if (ci < n_consts) {
+                        if (c_first[ci] < 0) c_first[ci] = static_cast<int32_t>(n);
+                        c_last[ci] = static_cast<int32_t>(n);
+                        c_uses[ci]++;
+                    }
+                } else {
+                    const uint32_t r = lw & kSrcIndexMask;
+                    reaching[n][2] = r < def_of.size() ? def_of[r] : -1;
+                    if (reaching[n][2] >= 0) last_use[static_cast<size_t>(reaching[n][2])] = static_cast<int32_t>(n);
+                }
+            }
             for (uint32_t c = 0; c < 4 && instr_dst(in[0]) + c < def_of.size(); c++) {
                 def_of[instr_dst(in[0]) + c] = -1;
             }
@@ -214,6 +230,8 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level) 
         const uint32_t sources = op_sources(op);
         w.line("    // %zu", n);
         if (op == kOpTex) {
+            const uint32_t fl = instr_flags(in[0]);
+            const uint32_t tex_mode = (fl & kFlagTexLod) ? 1u : (fl & kFlagTexBias) ? 2u : 0u;
             w.line("    {");
             const char* names[2] = {"a", "b"};
             for (uint32_t k = 0; k < 2; k++) {
@@ -222,8 +240,16 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level) 
                 const std::string cloc = (in[1 + k] & kSrcConst) && ci < n_consts && const_local[ci] ? "kc" + std::to_string(ci) : std::string();
                 operand(w, names[k], in[1 + k], from >= 0 && local[static_cast<size_t>(from)] ? "d" + std::to_string(from) : std::string(), cloc);
             }
-            w.line("        sh_tex2d(s, %uu, a, b, %uu, %s);", instr_dst(in[0]), in[3],
-                   (instr_flags(in[0]) & kFlagSat) ? "true" : "false");
+            if (tex_mode != 0u) {
+                const uint32_t lw = in[3] >> 4;
+                const int32_t from = reaching[n][2];
+                const uint32_t ci = lw & kSrcIndexMask;
+                const std::string cloc = (lw & kSrcConst) && ci < n_consts && const_local[ci] ? "kc" + std::to_string(ci) : std::string();
+                operand(w, "l", lw, from >= 0 && local[static_cast<size_t>(from)] ? "d" + std::to_string(from) : std::string(), cloc);
+                w.line("        sfpi::dst_reg[kRegBase + kTmpC] = l;");
+            }
+            w.line("        sh_tex2d(s, %uu, a, b, %uu, %s, %uu);", instr_dst(in[0]), in[3] & 0xFu,
+                   (fl & kFlagSat) ? "true" : "false", tex_mode);
             w.line("    }");
             continue;
         }

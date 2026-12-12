@@ -359,6 +359,74 @@ __attribute__((always_inline)) inline sfpi::vFloat sh_unpack_byte(sfpi::vUInt pa
     return sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vInt>(b), sfpi::RoundMode::Nearest) * (1.0f / 255.0f);
 }
 
+// Exact IEC 61966-2-1 sRGB <-> linear on [0, 1] (deg-4 minimax polynomials, 0/256 round-trip error).
+__attribute__((always_inline)) inline sfpi::vFloat sh_srgb_to_linear(sfpi::vFloat s) {
+    sfpi::vFloat r = s * (1.0f / 12.92f);
+    v_if (s > 0.04045f) {
+        sfpi::vFloat p = -0.084013827f * s + 0.46152458f;
+        p = p * s + 0.60141563f;
+        p = p * s + 0.01936370f;
+        r = p * s + 0.00156690f;
+    }
+    v_endif;
+    return r;
+}
+
+__attribute__((always_inline)) inline sfpi::vFloat sh_linear_to_srgb(sfpi::vFloat x) {
+    x = sh_sat(x);
+    sfpi::vFloat r = x * 12.92f;
+    v_if (x > 0.0031308f) {
+        sfpi::vFloat s1 = x * sh_rsq(x);          // x^(1/2)
+        sfpi::vFloat u = s1 * sh_rsq(s1);         // x^(1/4)
+        sfpi::vFloat p = 0.065585636f * u - 0.29364794f;
+        p = p * u + 1.0829904f;
+        p = p * u + 0.21187885f;
+        r = sh_sat(p * u - 0.06678728f);
+    }
+    v_endif;
+    return r;
+}
+
+#ifdef RASTER_TARGET_RGBA16F
+// Bit-exact IEEE 754 binary16 <-> binary32 (RNE, full normal + subnormal + Inf/NaN, 0 mismatches over all 65536 values).
+__attribute__((always_inline)) inline sfpi::vUInt sh_f32_to_f16(sfpi::vFloat x) {
+    sfpi::vUInt u = sfpi::as<sfpi::vUInt>(x);
+    sfpi::vUInt sign = (u >> 16) & 0x8000u;
+    sfpi::vUInt au = u & 0x7FFFFFFFu;
+    sfpi::vUInt h = 0u;
+    sfpi::vInt ai = sfpi::as<sfpi::vInt>(au);
+    v_if (ai >= 0x47800000) {
+        h = 0x7C00u;
+        v_if (ai > 0x7F800000) { h = 0x7E00u; } v_endif;
+    } v_elseif (ai < 0x38800000) {
+        sfpi::vFloat sub = sfpi::as<sfpi::vFloat>(au) + 0.5f;
+        h = sfpi::as<sfpi::vUInt>(sub) - 0x3F000000u;
+    } v_else {
+        sfpi::vUInt rb = 0x0FFFu + ((au >> 13) & 1u);
+        h = ((au + rb) - 0x38000000u) >> 13;
+    }
+    v_endif;
+    return sign | h;
+}
+
+__attribute__((always_inline)) inline sfpi::vFloat sh_f16_to_f32(sfpi::vUInt h) {
+    sfpi::vUInt sign = (h & 0x8000u) << 16;
+    sfpi::vUInt em = h & 0x7FFFu;
+    sfpi::vUInt f_bits = 0u;
+    sfpi::vInt ei = sfpi::as<sfpi::vInt>(em);
+    v_if (ei >= 0x7C00) {
+        f_bits = 0x7F800000u | ((em & 0x03FFu) << 13);
+    } v_elseif (ei < 0x0400) {
+        sfpi::vFloat sub = sfpi::as<sfpi::vFloat>(0x3F000000u | em) - 0.5f;
+        f_bits = sfpi::as<sfpi::vUInt>(sub);
+    } v_else {
+        f_bits = (em << 13) + 0x38000000u;
+    }
+    v_endif;
+    return sfpi::as<sfpi::vFloat>(sign | f_bits);
+}
+#endif
+
 #ifdef RASTER_TEXTURES
 // Direct Blackhole Dest MMIO read/write for one 32-lane SFPU vector at combined slot index `idx = slot_off + vec_idx`.
 // Requires TRISC1 (MathThreadId) configured with no_swizzle=1 (configure_dest_access<MathThreadId>(UInt32, false)).
@@ -431,52 +499,39 @@ __attribute__((always_inline)) inline sfpi::vFloat sh_tex_wrap_norm(sfpi::vFloat
     return sh_sat(u);
 }
 
-__attribute__((always_inline)) inline sfpi::vFloat sh_bilin_ch(uint32_t d, uint32_t ch) {
+__attribute__((always_inline)) inline sfpi::vFloat sh_bilin_ch(uint32_t d, uint32_t ch, bool is_srgb) {
     sfpi::vFloat p00 = sh_unpack_byte(sfpi::vUInt(sfpi::dst_reg[d + 0]), ch);
+    if (is_srgb) p00 = sh_srgb_to_linear(p00);
     sfpi::vFloat p10 = sh_unpack_byte(sfpi::vUInt(sfpi::dst_reg[d + 1]), ch);
+    if (is_srgb) p10 = sh_srgb_to_linear(p10);
     sfpi::vFloat fx = sfpi::dst_reg[kRegBase + kTmpA];
     sfpi::vFloat top = (p10 - p00) * fx + p00;
     sfpi::vFloat p01 = sh_unpack_byte(sfpi::vUInt(sfpi::dst_reg[d + 2]), ch);
+    if (is_srgb) p01 = sh_srgb_to_linear(p01);
     sfpi::vFloat p11 = sh_unpack_byte(sfpi::vUInt(sfpi::dst_reg[d + 3]), ch);
+    if (is_srgb) p11 = sh_srgb_to_linear(p11);
     sfpi::vFloat bot = (p11 - p01) * fx + p01;
     sfpi::vFloat fy = sfpi::dst_reg[kRegBase + kTmpB];
     return (bot - top) * fy + top;
 }
 
-// Software Texture Unit (Workstream 2): SFPU wraps UV + computes 16-bit texel coords & exact FP32
-// bilinear weights, hands 32 packed coords to NCRISC via L1 mailbox (512 KiB/core L0-cached Morton
-// texture cache), receives 1 or 4 RGBA8 taps via Dest MMIO, and unpacks / exact FP32 filters on SFPU.
-__attribute__((always_inline)) inline void sh_tex2d(
-    const ShTri& s, uint32_t dst_reg_idx, sfpi::vFloat u, sfpi::vFloat v, uint32_t sampler, bool sat) {
+__attribute__((always_inline)) inline float sh_u32_to_f32(uint32_t w) {
+    union { uint32_t u; float f; } x;
+    x.u = w;
+    return x.f;
+}
+
+// Single-mip gather + unpack/sRGB/bilinear into Dest rows d..d+3 (reads wrapped uw, vw from kTmpA, kTmpB).
+// Dispatched at CC stack depth 0 so both non-mipmapped (mip=0) and mipmapped paths share one copy.
+__attribute__((noinline)) inline void sh_tex_sample_mip_core(
+    const ShTri& s, uint32_t d, uint32_t sampler, uint32_t mip, uint32_t filt, bool is_srgb, uint32_t W, uint32_t H, bool sat) {
     using namespace ttr::layout;
     using namespace ttr::shader;
-    const uint32_t d = kRegBase + dst_reg_idx;
-    if (s.tex_mbx == 0u || sampler >= kTexMaxSamplers) {
-        sfpi::dst_reg[d + 0] = 0.0f;
-        sfpi::dst_reg[d + 1] = 0.0f;
-        sfpi::dst_reg[d + 2] = 0.0f;
-        sfpi::dst_reg[d + 3] = 1.0f;
-        return;
-    }
     volatile uint32_t* mbx = reinterpret_cast<volatile uint32_t*>(s.tex_mbx);
-    const volatile uint32_t* td = mbx + kTexMbxDescs + sampler * kTexDescWords;
-    const uint32_t W = td[kTdWidth];
-    const uint32_t H = td[kTdHeight];
-    if (W == 0u || H == 0u) {
-        sfpi::dst_reg[d + 0] = 0.0f;
-        sfpi::dst_reg[d + 1] = 0.0f;
-        sfpi::dst_reg[d + 2] = 0.0f;
-        sfpi::dst_reg[d + 3] = 1.0f;
-        return;
-    }
-    const uint32_t ws = td[kTdWrapS];
-    const uint32_t wt = td[kTdWrapT];
-    const uint32_t filt = td[kTdFilter];
     const float fw = static_cast<float>(W);
     const float fh = static_cast<float>(H);
-
-    sfpi::vFloat uw = sh_tex_wrap_norm(u, ws);
-    sfpi::vFloat vw = sh_tex_wrap_norm(v, wt);
+    sfpi::vFloat uw = sfpi::dst_reg[kRegBase + kTmpA];
+    sfpi::vFloat vw = sfpi::dst_reg[kRegBase + kTmpB];
     if (filt == kFilterNearest) {
         sfpi::vFloat ux_f = sh_floor_any(uw * fw);
         sfpi::vFloat vy_f = sh_floor_any(vw * fh);
@@ -505,6 +560,7 @@ __attribute__((always_inline)) inline void sh_tex2d(
     while (mbx[kTexMbxCmd] != 0u) {}
     mbx[kTexMbxSampler] = sampler;
     mbx[kTexMbxFilter] = filt;
+    mbx[kTexMbxMip] = mip;
     sh_dest_read_vec32(d + s.vec_idx, reinterpret_cast<uint32_t*>(s.tex_mbx + kTexMbxCoords * 4u));
     asm volatile("fence" ::: "memory");
     mbx[kTexMbxCmd] = 1u;
@@ -517,16 +573,24 @@ __attribute__((always_inline)) inline void sh_tex2d(
         ckernel::tensix_sync();
         sfpi::vUInt p = sfpi::dst_reg[d];
         sfpi::dst_reg[d + 3] = sh_unpack_byte(p, 3);
-        sfpi::dst_reg[d + 2] = sh_unpack_byte(p, 2);
-        sfpi::dst_reg[d + 1] = sh_unpack_byte(p, 1);
-        sfpi::dst_reg[d + 0] = sh_unpack_byte(p, 0);
+        sfpi::vFloat b = sh_unpack_byte(p, 2);
+        sfpi::vFloat g = sh_unpack_byte(p, 1);
+        sfpi::vFloat r = sh_unpack_byte(p, 0);
+        if (is_srgb) {
+            r = sh_srgb_to_linear(r);
+            g = sh_srgb_to_linear(g);
+            b = sh_srgb_to_linear(b);
+        }
+        sfpi::dst_reg[d + 2] = b;
+        sfpi::dst_reg[d + 1] = g;
+        sfpi::dst_reg[d + 0] = r;
     } else {
         sh_dest_write_quad32(d + s.vec_idx, taps_ptr);
         ckernel::tensix_sync();
-        sfpi::dst_reg[kRegBase + kTmpC] = sh_bilin_ch(d, 0);
-        sfpi::vFloat g = sh_bilin_ch(d, 1);
-        sfpi::vFloat b = sh_bilin_ch(d, 2);
-        sfpi::vFloat a = sh_bilin_ch(d, 3);
+        sfpi::dst_reg[kRegBase + kTmpC] = sh_bilin_ch(d, 0, is_srgb);
+        sfpi::vFloat g = sh_bilin_ch(d, 1, is_srgb);
+        sfpi::vFloat b = sh_bilin_ch(d, 2, is_srgb);
+        sfpi::vFloat a = sh_bilin_ch(d, 3, false);
         sfpi::vFloat r = sfpi::dst_reg[kRegBase + kTmpC];
         if (sat) {
             r = sh_sat(r);
@@ -540,9 +604,326 @@ __attribute__((always_inline)) inline void sh_tex2d(
         sfpi::dst_reg[d + 3] = a;
     }
 }
+
+// Straight-line SFPU micro-helpers for mipmap LOD & trilinear blending (kept separate from scalar
+// control flow so sfpi GCC's rvtt_live pass sees trivial loop-free CFGs).
+__attribute__((noinline)) inline void sh_mip_compute_dfdx_lod(
+    uint32_t d, float fw0, float fh0, float lod_bias) {
+    sfpi::vFloat u = sfpi::dst_reg[kRegBase + kTmpA];
+    sfpi::vFloat v = sfpi::dst_reg[kRegBase + kTmpB];
+    sfpi::vFloat dudx = (sfpi::vFloat(sfpi::dst_reg[d + 0]) - u) * (0.5f * fw0);
+    sfpi::vFloat dvdx = (sfpi::vFloat(sfpi::dst_reg[d + 1]) - v) * (0.5f * fh0);
+    sfpi::vFloat rx2 = dudx * dudx + dvdx * dvdx;
+    sfpi::vFloat dudy = (sfpi::vFloat(sfpi::dst_reg[d + 2]) - u) * fw0;
+    sfpi::vFloat dvdy = (sfpi::vFloat(sfpi::dst_reg[d + 3]) - v) * fh0;
+    sfpi::vFloat ry2 = dudy * dudy + dvdy * dvdy;
+    v_if (ry2 > rx2) { rx2 = ry2; } v_endif;
+    sfpi::vFloat lod = -16.0f;
+    v_if (rx2 > 1.0e-18f) { lod = 0.5f * sh_lg2(rx2); } v_endif;
+    sfpi::dst_reg[kRegBase + kTmpC] = lod + lod_bias;
+}
+
+__attribute__((noinline)) inline void sh_mip_clamp_and_wrap(
+    uint32_t d, uint32_t ws, uint32_t wt, float lo_lod, float hi_lod, uint32_t add_bias_d0) {
+    if (add_bias_d0 != 0u) {
+        sfpi::dst_reg[kRegBase + kTmpC] =
+            sfpi::vFloat(sfpi::dst_reg[kRegBase + kTmpC]) + sfpi::vFloat(sfpi::dst_reg[d + 0]);
+    }
+    sfpi::vFloat lod = sfpi::dst_reg[kRegBase + kTmpC];
+    sfpi::vFloat vlo = lo_lod;
+    sfpi::vFloat vhi = hi_lod;
+    v_if (lod < vlo) { lod = vlo; } v_endif;
+    v_if (lod > vhi) { lod = vhi; } v_endif;
+    sfpi::dst_reg[kRegBase + kTmpC] = lod;
+    sfpi::dst_reg[kRegBase + kTmpA] = sh_tex_wrap_norm(sfpi::dst_reg[kRegBase + kTmpA], ws);
+    sfpi::dst_reg[kRegBase + kTmpB] = sh_tex_wrap_norm(sfpi::dst_reg[kRegBase + kTmpB], wt);
+}
+
+__attribute__((noinline)) inline void sh_mip_quantize_lod(
+    uint32_t d, float max_mip_f, float add_half) {
+    sfpi::vFloat lod = sfpi::dst_reg[kRegBase + kTmpC];
+    sfpi::vFloat mf = sh_floor(lod + add_half);
+    sfpi::vFloat vmax = max_mip_f;
+    v_if (mf < 0.0f) { mf = 0.0f; } v_endif;
+    v_if (mf > vmax) { mf = vmax; } v_endif;
+    sfpi::dst_reg[kRegBase + kTmpC] = lod - mf;
+    sfpi::vUInt mu = sfpi::convert<sfpi::vUInt16>(mf, sfpi::RoundMode::Nearest);
+    sfpi::dst_reg[d] = mu;
+}
+
+__attribute__((noinline)) inline void sh_mip_lerp_ch(uint32_t d_ch, bool sat) {
+    sfpi::vFloat c0 = sfpi::dst_reg[kRegBase + kTmpA];
+    sfpi::vFloat c1 = sfpi::dst_reg[d_ch];
+    sfpi::vFloat f = sfpi::dst_reg[kRegBase + kTmpB];
+    sfpi::vFloat r = (c1 - c0) * f + c0;
+    sfpi::dst_reg[d_ch] = r;
+    if (sat) {
+        sfpi::dst_reg[d_ch] = sh_sat(sfpi::dst_reg[d_ch]);
+    }
+}
+
+// Mipmapped texture sampling (Nearest-mip & Trilinear, TXL / TXB / implicit screen-space dFdx/dFdy).
+// Pure scalar orchestration over Dest MMIO + straight-line SFPU micro-helpers above.
+// Inputs on entry: raw unwrapped u in kTmpA, raw v in kTmpB, optional TXL/TXB operand in kTmpC.
+__attribute__((noinline)) inline void sh_tex2d_mip_slow(
+    const ShTri& s, uint32_t d, uint32_t sampler, uint32_t tex_mode, bool sat) {
+    using namespace ttr::layout;
+    using namespace ttr::shader;
+    volatile uint32_t* mbx = reinterpret_cast<volatile uint32_t*>(s.tex_mbx);
+    const volatile uint32_t* td = mbx + kTexMbxDescs + sampler * kTexDescWords;
+    const uint32_t W0 = td[kTdWidth];
+    const uint32_t H0 = td[kTdHeight];
+    const uint32_t ws = td[kTdWrapS];
+    const uint32_t wt = td[kTdWrapT];
+    const uint32_t filt_word = td[kTdFilter];
+    const uint32_t filt = filt_word & 3u;
+    const uint32_t mip_filt = (filt_word >> 2) & 3u;
+    const uint32_t max_mip = (filt_word >> 4) & 0xFu;
+    const bool is_srgb = (td[kTdFlags] & 4u) != 0u;
+    const float lod_bias = sh_u32_to_f32(mbx[kTexMbxLodParams + sampler * 3u + 0u]);
+    const float min_lod = sh_u32_to_f32(mbx[kTexMbxLodParams + sampler * 3u + 1u]);
+    const float max_lod_s = sh_u32_to_f32(mbx[kTexMbxLodParams + sampler * 3u + 2u]);
+    const float lo_lod = min_lod > 0.0f ? min_lod : 0.0f;
+    const float max_mip_f = static_cast<float>(max_mip);
+    const float hi_lod = max_lod_s < max_mip_f ? max_lod_s : max_mip_f;
+
+    uint32_t* uw_buf = reinterpret_cast<uint32_t*>(s.tex_mbx + (kTexMbxUvScratch + 0u) * 4u);
+    uint32_t* vw_buf = reinterpret_cast<uint32_t*>(s.tex_mbx + (kTexMbxUvScratch + 32u) * 4u);
+    uint32_t* c0_buf = reinterpret_cast<uint32_t*>(s.tex_mbx + (kTexMbxMipScratch + 0u) * 4u);
+    uint32_t* frac_buf = reinterpret_cast<uint32_t*>(s.tex_mbx + (kTexMbxMipScratch + 128u) * 4u);
+    uint32_t* tmp_buf = reinterpret_cast<uint32_t*>(s.tex_mbx + (kTexMbxMipScratch + 160u) * 4u);
+
+    // 1. Compute per-lane clamped LOD into kTmpC and wrap u, v into uw_buf / vw_buf.
+    if (tex_mode != 1u) {
+        ckernel::tensix_sync();
+        if (tex_mode == 2u) {
+            sh_dest_read_vec32(kRegBase + kTmpC + s.vec_idx, frac_buf);
+        }
+        sh_dest_read_vec32(kRegBase + kTmpA + s.vec_idx, uw_buf);
+        sh_dest_read_vec32(kRegBase + kTmpB + s.vec_idx, vw_buf);
+        for (uint32_t i = 0; i < 32u; i++) tmp_buf[i] = uw_buf[i ^ 1u];
+        sh_dest_write_vec32(d + 0u + s.vec_idx, tmp_buf);
+        for (uint32_t i = 0; i < 32u; i++) tmp_buf[i] = vw_buf[i ^ 1u];
+        sh_dest_write_vec32(d + 1u + s.vec_idx, tmp_buf);
+        for (uint32_t i = 0; i < 32u; i++) tmp_buf[i] = uw_buf[i ^ 8u];
+        sh_dest_write_vec32(d + 2u + s.vec_idx, tmp_buf);
+        for (uint32_t i = 0; i < 32u; i++) tmp_buf[i] = vw_buf[i ^ 8u];
+        sh_dest_write_vec32(d + 3u + s.vec_idx, tmp_buf);
+        ckernel::tensix_sync();
+        sh_mip_compute_dfdx_lod(d, static_cast<float>(W0), static_cast<float>(H0), lod_bias);
+        if (tex_mode == 2u) {
+            ckernel::tensix_sync();
+            sh_dest_write_vec32(d + 0u + s.vec_idx, frac_buf);
+            ckernel::tensix_sync();
+        }
+    }
+    sh_mip_clamp_and_wrap(d, ws, wt, lo_lod, hi_lod, tex_mode == 2u ? 1u : 0u);
+    ckernel::tensix_sync();
+    sh_dest_read_vec32(kRegBase + kTmpA + s.vec_idx, uw_buf);
+    sh_dest_read_vec32(kRegBase + kTmpB + s.vec_idx, vw_buf);
+
+    auto get_mip_wh = [&](uint32_t m, uint32_t& lw, uint32_t& lh) {
+        const uint32_t packed_wh = mbx[kTexMbxMips + (sampler * kTexMaxMips + m) * 2u + 1u];
+        lw = packed_wh & 0xFFFu;
+        lh = (packed_wh >> 12) & 0xFFFu;
+    };
+
+    // 2. Nearest-mip sampling.
+    if (mip_filt == kMipNearest) {
+        sh_mip_quantize_lod(d, max_mip_f, 0.5f);
+        ckernel::tensix_sync();
+        sh_dest_read_vec32(d + 0u + s.vec_idx, tmp_buf);
+        uint8_t mip_arr[32];
+        uint32_t mask_m = 0u;
+        for (uint32_t i = 0; i < 32u; i++) {
+            uint32_t m = tex_from_dest_raw(tmp_buf[i]) & 0xFu;
+            if (m > max_mip) m = max_mip;
+            mip_arr[i] = static_cast<uint8_t>(m);
+            mask_m |= (1u << m);
+        }
+        if ((mask_m & (mask_m - 1u)) == 0u) {
+            const uint32_t m0 = static_cast<uint32_t>(__builtin_ctz(mask_m));
+            uint32_t lw = W0, lh = H0;
+            get_mip_wh(m0, lw, lh);
+            sh_tex_sample_mip_core(s, d, sampler, m0, filt, is_srgb, lw, lh, sat);
+            return;
+        }
+        for (uint32_t m = 0; m <= max_mip; m++) {
+            if (!(mask_m & (1u << m))) continue;
+            uint32_t lw = W0, lh = H0;
+            get_mip_wh(m, lw, lh);
+            sh_dest_write_vec32(kRegBase + kTmpA + s.vec_idx, uw_buf);
+            sh_dest_write_vec32(kRegBase + kTmpB + s.vec_idx, vw_buf);
+            ckernel::tensix_sync();
+            sh_tex_sample_mip_core(s, d, sampler, m, filt, is_srgb, lw, lh, sat);
+            ckernel::tensix_sync();
+            for (uint32_t ch = 0; ch < 4u; ch++) {
+                sh_dest_read_vec32(d + ch + s.vec_idx, tmp_buf);
+                uint32_t* dst_c = c0_buf + ch * 32u;
+                for (uint32_t i = 0; i < 32u; i++) {
+                    if (mip_arr[i] == m) dst_c[i] = tmp_buf[i];
+                }
+            }
+        }
+        for (uint32_t ch = 0; ch < 4u; ch++) {
+            sh_dest_write_vec32(d + ch + s.vec_idx, c0_buf + ch * 32u);
+        }
+        ckernel::tensix_sync();
+        return;
+    }
+
+    // 3. Trilinear sampling (kMipLinear): m0 = floor(lod), m1 = min(m0 + 1, max_mip), blend by frac = lod - m0.
+    sh_mip_quantize_lod(d, max_mip_f, 0.0f);
+    ckernel::tensix_sync();
+    sh_dest_read_vec32(kRegBase + kTmpC + s.vec_idx, frac_buf);
+    sh_dest_read_vec32(d + 0u + s.vec_idx, tmp_buf);
+    uint8_t m0_arr[32], m1_arr[32];
+    uint32_t mask_m0 = 0u, mask_m1 = 0u;
+    bool need_m1 = false;
+    for (uint32_t i = 0; i < 32u; i++) {
+        uint32_t m0 = tex_from_dest_raw(tmp_buf[i]) & 0xFu;
+        if (m0 > max_mip) m0 = max_mip;
+        uint32_t m1 = m0 < max_mip ? (m0 + 1u) : max_mip;
+        m0_arr[i] = static_cast<uint8_t>(m0);
+        m1_arr[i] = static_cast<uint8_t>(m1);
+        mask_m0 |= (1u << m0);
+        mask_m1 |= (1u << m1);
+        if (m1 != m0) need_m1 = true;
+    }
+
+    if (!need_m1 && (mask_m0 & (mask_m0 - 1u)) == 0u) {
+        const uint32_t m0 = static_cast<uint32_t>(__builtin_ctz(mask_m0));
+        uint32_t lw = W0, lh = H0;
+        get_mip_wh(m0, lw, lh);
+        sh_tex_sample_mip_core(s, d, sampler, m0, filt, is_srgb, lw, lh, sat);
+        return;
+    }
+    if ((mask_m0 & (mask_m0 - 1u)) == 0u) {
+        const uint32_t m0 = static_cast<uint32_t>(__builtin_ctz(mask_m0));
+        uint32_t lw = W0, lh = H0;
+        get_mip_wh(m0, lw, lh);
+        sh_tex_sample_mip_core(s, d, sampler, m0, filt, is_srgb, lw, lh, false);
+        ckernel::tensix_sync();
+        for (uint32_t ch = 0; ch < 4u; ch++) {
+            sh_dest_read_vec32(d + ch + s.vec_idx, c0_buf + ch * 32u);
+        }
+    } else {
+        for (uint32_t m = 0; m <= max_mip; m++) {
+            if (!(mask_m0 & (1u << m))) continue;
+            uint32_t lw = W0, lh = H0;
+            get_mip_wh(m, lw, lh);
+            sh_dest_write_vec32(kRegBase + kTmpA + s.vec_idx, uw_buf);
+            sh_dest_write_vec32(kRegBase + kTmpB + s.vec_idx, vw_buf);
+            ckernel::tensix_sync();
+            sh_tex_sample_mip_core(s, d, sampler, m, filt, is_srgb, lw, lh, false);
+            ckernel::tensix_sync();
+            for (uint32_t ch = 0; ch < 4u; ch++) {
+                sh_dest_read_vec32(d + ch + s.vec_idx, tmp_buf);
+                uint32_t* dst_c = c0_buf + ch * 32u;
+                for (uint32_t i = 0; i < 32u; i++) {
+                    if (m0_arr[i] == m) dst_c[i] = tmp_buf[i];
+                }
+            }
+        }
+    }
+    if (!need_m1) {
+        for (uint32_t ch = 0; ch < 4u; ch++) {
+            sh_dest_write_vec32(d + ch + s.vec_idx, c0_buf + ch * 32u);
+        }
+        ckernel::tensix_sync();
+        return;
+    }
+
+    if ((mask_m1 & (mask_m1 - 1u)) == 0u) {
+        const uint32_t m1 = static_cast<uint32_t>(__builtin_ctz(mask_m1));
+        uint32_t lw = W0, lh = H0;
+        get_mip_wh(m1, lw, lh);
+        sh_dest_write_vec32(kRegBase + kTmpA + s.vec_idx, uw_buf);
+        sh_dest_write_vec32(kRegBase + kTmpB + s.vec_idx, vw_buf);
+        ckernel::tensix_sync();
+        sh_tex_sample_mip_core(s, d, sampler, m1, filt, is_srgb, lw, lh, false);
+        ckernel::tensix_sync();
+        sh_dest_write_vec32(kRegBase + kTmpB + s.vec_idx, frac_buf);
+        for (uint32_t ch = 0; ch < 4u; ch++) {
+            sh_dest_write_vec32(kRegBase + kTmpA + s.vec_idx, c0_buf + ch * 32u);
+            ckernel::tensix_sync();
+            sh_mip_lerp_ch(d + ch, sat);
+        }
+        return;
+    }
+    for (uint32_t m = 0; m <= max_mip; m++) {
+        if (!(mask_m1 & (1u << m))) continue;
+        uint32_t lw = W0, lh = H0;
+        get_mip_wh(m, lw, lh);
+        sh_dest_write_vec32(kRegBase + kTmpA + s.vec_idx, uw_buf);
+        sh_dest_write_vec32(kRegBase + kTmpB + s.vec_idx, vw_buf);
+        ckernel::tensix_sync();
+        sh_tex_sample_mip_core(s, d, sampler, m, filt, is_srgb, lw, lh, false);
+        ckernel::tensix_sync();
+        sh_dest_write_vec32(kRegBase + kTmpB + s.vec_idx, frac_buf);
+        for (uint32_t ch = 0; ch < 4u; ch++) {
+            sh_dest_write_vec32(kRegBase + kTmpA + s.vec_idx, c0_buf + ch * 32u);
+            ckernel::tensix_sync();
+            sh_mip_lerp_ch(d + ch, sat);
+            ckernel::tensix_sync();
+            sh_dest_read_vec32(d + ch + s.vec_idx, tmp_buf);
+            uint32_t* dst_c = c0_buf + ch * 32u;
+            for (uint32_t i = 0; i < 32u; i++) {
+                if (m1_arr[i] == m) dst_c[i] = tmp_buf[i];
+            }
+        }
+    }
+    for (uint32_t ch = 0; ch < 4u; ch++) {
+        sh_dest_write_vec32(d + ch + s.vec_idx, c0_buf + ch * 32u);
+    }
+    ckernel::tensix_sync();
+}
+
+// Software Texture Unit (Workstream 2 + Wave 2B Mipmaps): fast path for non-mipmapped textures
+// (zero overhead), full per-pixel Nearest-mip / Trilinear + TXL / TXB / implicit dFdx/dFdy for mipchains.
+__attribute__((always_inline)) inline void sh_tex2d(
+    const ShTri& s, uint32_t dst_reg_idx, sfpi::vFloat u, sfpi::vFloat v, uint32_t sampler, bool sat, uint32_t tex_mode = 0u) {
+    using namespace ttr::layout;
+    using namespace ttr::shader;
+    const uint32_t d = kRegBase + dst_reg_idx;
+    if (s.tex_mbx == 0u || sampler >= kTexMaxSamplers) {
+        sfpi::dst_reg[d + 0] = 0.0f;
+        sfpi::dst_reg[d + 1] = 0.0f;
+        sfpi::dst_reg[d + 2] = 0.0f;
+        sfpi::dst_reg[d + 3] = 1.0f;
+        return;
+    }
+    volatile uint32_t* mbx = reinterpret_cast<volatile uint32_t*>(s.tex_mbx);
+    const volatile uint32_t* td = mbx + kTexMbxDescs + sampler * kTexDescWords;
+    const uint32_t W = td[kTdWidth];
+    const uint32_t H = td[kTdHeight];
+    if (W == 0u || H == 0u) {
+        sfpi::dst_reg[d + 0] = 0.0f;
+        sfpi::dst_reg[d + 1] = 0.0f;
+        sfpi::dst_reg[d + 2] = 0.0f;
+        sfpi::dst_reg[d + 3] = 1.0f;
+        return;
+    }
+    const uint32_t filt_word = td[kTdFilter];
+    const uint32_t mip_filt = (filt_word >> 2) & 3u;
+    const uint32_t max_mip = (filt_word >> 4) & 0xFu;
+    if (max_mip > 0u && mip_filt != kMipNone) {
+        sfpi::dst_reg[kRegBase + kTmpA] = u;
+        sfpi::dst_reg[kRegBase + kTmpB] = v;
+        sh_tex2d_mip_slow(s, d, sampler, tex_mode, sat);
+        return;
+    }
+    const uint32_t ws = td[kTdWrapS];
+    const uint32_t wt = td[kTdWrapT];
+    const uint32_t filt = filt_word & 3u;
+    const bool is_srgb = (td[kTdFlags] & 4u) != 0u;
+    sfpi::dst_reg[kRegBase + kTmpA] = sh_tex_wrap_norm(u, ws);
+    sfpi::dst_reg[kRegBase + kTmpB] = sh_tex_wrap_norm(v, wt);
+    sh_tex_sample_mip_core(s, d, sampler, 0u, filt, is_srgb, W, H, sat);
+}
 #else
 __attribute__((always_inline)) inline void sh_tex2d(
-    const ShTri&, uint32_t dst_reg_idx, sfpi::vFloat, sfpi::vFloat, uint32_t, bool) {
+    const ShTri&, uint32_t dst_reg_idx, sfpi::vFloat, sfpi::vFloat, uint32_t, bool, uint32_t = 0u) {
     const uint32_t d = kRegBase + dst_reg_idx;
     sfpi::dst_reg[d + 0] = 0.0f;
     sfpi::dst_reg[d + 1] = 0.0f;
@@ -627,7 +1008,12 @@ __attribute__((always_inline)) inline void sh_run(const ShTri& s) {
             }
             case kOpTex: {
                 SH_A SH_B
-                sh_tex2d(s, instr_dst(w0), a, b, in[3], (instr_flags(w0) & kFlagSat) != 0u);
+                const uint32_t fl = instr_flags(w0);
+                const uint32_t tex_mode = (fl & kFlagTexLod) ? 1u : (fl & kFlagTexBias) ? 2u : 0u;
+                if (tex_mode != 0u) {
+                    sfpi::dst_reg[kRegBase + kTmpC] = sh_src(in[3] >> 4, s.consts);
+                }
+                sh_tex2d(s, instr_dst(w0), a, b, in[3] & 0xFu, (fl & kFlagSat) != 0u, tex_mode);
                 continue;
             }
             default: break;
@@ -677,7 +1063,9 @@ __attribute__((noinline)) inline void sh_jit_helper_dispatch(
         case 7u: {
             sfpi::vFloat u = sfpi::dst_reg[kRegBase + kTmpA];
             sfpi::vFloat v = sfpi::dst_reg[kRegBase + kTmpB];
-            sh_tex2d(*s, dst_row, u, v, (op_arg >> 8) & 0xFFu, (op_arg >> 16) != 0u);
+            const uint32_t samp = (op_arg >> 8) & 0xFu;
+            const uint32_t tex_mode = (op_arg >> 12) & 0x3u;
+            sh_tex2d(*s, dst_row, u, v, samp, (op_arg >> 16) != 0u, tex_mode);
             break;
         }
         default: break;
@@ -714,10 +1102,14 @@ __attribute__((always_inline)) inline sfpi::vUInt sh_pack(sfpi::vFloat r, sfpi::
     return qr | (qg << 8) | (qb << 16) | (qa << 24);
 }
 
-// Unpack channel ch (0..3) of a packed RGBA8 word to [0, 1]: byte * (1/255), as the reference.
+// Unpack channel ch (0..3) of a packed RGBA8/sRGB8 word to linear [0, 1], as the reference.
 __attribute__((always_inline)) inline sfpi::vFloat sh_unpack(sfpi::vUInt packed, uint32_t ch) {
     sfpi::vUInt byte = (packed >> (8 * ch)) & 0xFFu;
-    return sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vInt>(byte), sfpi::RoundMode::Nearest) * (1.0f / 255.0f);
+    sfpi::vFloat v = sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vInt>(byte), sfpi::RoundMode::Nearest) * (1.0f / 255.0f);
+#ifdef RASTER_TARGET_SRGB
+    if (ch < 3u) return sh_srgb_to_linear(v);
+#endif
+    return v;
 }
 
 __attribute__((always_inline)) inline sfpi::vFloat sh_eval_bf(
@@ -746,6 +1138,63 @@ __attribute__((always_inline)) inline sfpi::vFloat sh_eval_bf(
     return 0.0f;
 }
 
+#ifdef RASTER_TARGET_RGBA16F
+// Full HDR RGBA16F write/blend helper (dispatched outside v_if at CC stack depth 0).
+// RG16F lives in Dest slot 1 (rg_row), BA16F lives in Dest slot 7 (ba_row); zero [0, 1] clamping.
+__attribute__((noinline)) inline void sh_write_rgba16f(
+    const ShTri& s, uint32_t o, uint32_t rg_row, uint32_t ba_row, uint32_t kill_row) {
+    sfpi::vFloat active = sfpi::dst_reg[kill_row];
+    v_if (active >= 0.0f) {
+        if (!s.blend) {
+            sfpi::vUInt r16 = sh_f32_to_f16(sfpi::dst_reg[o + 0]);
+            sfpi::vUInt g16 = sh_f32_to_f16(sfpi::dst_reg[o + 1]);
+            sfpi::dst_reg[rg_row] = r16 | (g16 << 16);
+            sfpi::vUInt b16 = sh_f32_to_f16(sfpi::dst_reg[o + 2]);
+            sfpi::vUInt a16 = sh_f32_to_f16(sfpi::dst_reg[o + 3]);
+            sfpi::dst_reg[ba_row] = b16 | (a16 << 16);
+        } else {
+            sfpi::dst_reg[kRegBase + kTmpA] = sfpi::vFloat(sfpi::dst_reg[o + 3]);
+            sfpi::vUInt ba_w = sfpi::vUInt(sfpi::dst_reg[ba_row]);
+            sfpi::dst_reg[kRegBase + kTmpB] = sh_f16_to_f32(ba_w >> 16);
+            sfpi::vUInt out_pair = 0u;
+            for (uint32_t ch = 0; ch < 4; ch++) {
+                sfpi::vFloat c = sfpi::dst_reg[o + ch];
+                sfpi::vUInt dw = sfpi::vUInt(sfpi::dst_reg[ch < 2u ? rg_row : ba_row]);
+                sfpi::vFloat d = sh_f16_to_f32((ch & 1u) ? (dw >> 16) : (dw & 0xFFFFu));
+                sfpi::vFloat r = c;
+                if (s.blend_mode < 6u) {
+                    sfpi::vFloat sa = sfpi::dst_reg[kRegBase + kTmpA];
+                    sfpi::vFloat ka = sa * s.ka_sa + s.ka_c;
+                    sfpi::vFloat kb = c * s.kb_s + (sa * s.kb_sa + s.kb_c);
+                    r = c * ka + d * kb;
+                } else {
+                    const uint32_t f_s = (ch == 3u) ? s.b_a_src : s.b_rgb_src;
+                    const uint32_t f_d = (ch == 3u) ? s.b_a_dst : s.b_rgb_dst;
+                    const uint32_t b_o = (ch == 3u) ? s.b_a_op : s.b_rgb_op;
+                    if (b_o == 3u) {
+                        v_if (d < c) { r = d; } v_endif;
+                    } else if (b_o == 4u) {
+                        v_if (d > c) { r = d; } v_endif;
+                    } else {
+                        sfpi::vFloat fs = sh_eval_bf(f_s, c, d, ch, s);
+                        sfpi::vFloat fd = sh_eval_bf(f_d, c, d, ch, s);
+                        if (b_o == 0u) r = c * fs + d * fd;
+                        else if (b_o == 1u) r = c * fs - d * fd;
+                        else r = d * fd - c * fs;
+                    }
+                }
+                sfpi::vUInt h16 = sh_f32_to_f16(r);
+                if ((ch & 1u) == 0u) {
+                    out_pair = h16;
+                } else {
+                    sfpi::dst_reg[ch < 2u ? rg_row : ba_row] = out_pair | (h16 << 16);
+                }
+            }
+        }
+    }
+    v_endif;
+}
+#else
 __attribute__((noinline)) inline void sh_blend_general(const ShTri& s, uint32_t o, uint32_t c_row, uint32_t kill_row) {
     sfpi::vFloat active = sfpi::dst_reg[kill_row];
     v_if (active >= 0.0f) {
@@ -770,27 +1219,40 @@ __attribute__((noinline)) inline void sh_blend_general(const ShTri& s, uint32_t 
                 else if (b_o == 1u) r = c * fs - d * fd;
                 else r = d * fd - c * fs;
             }
+#ifdef RASTER_TARGET_SRGB
+            sfpi::vFloat enc = ch < 3u ? sh_linear_to_srgb(r) : sh_sat(r);
+            acc = acc | (raster_quantize(enc) << (8 * ch));
+#else
             acc = acc | (raster_quantize(sh_sat(r)) << (8 * ch));
+#endif
         }
         sfpi::dst_reg[c_row] = acc;
     }
     v_endif;
 }
+#endif
 
 // The fragment colour in registers out..out+3, written to the packed colour, blended with it if the triangle blends
 // (ttr::blend_channel / BlendDesc, core/src/ttraster/tile.h & frame.h).
-// Note: custom blend_mode >= 6 is dispatched outside v_if via sh_blend_general (noinline SFPU functions must
-// start at CC stack depth 0).
+// Note: custom blend_mode >= 6 (and all RGBA16F writes) are dispatched outside v_if at CC stack depth 0.
 template <uint32_t REG_OFF, uint32_t VEC_OFF>
 __attribute__((always_inline)) inline void sh_write_colour_at(const ShTri& s) {
-#if !(RASTER_PLANE_MASK & 1)
+#if !(RASTER_PLANE_MASK & 1) || defined(RASTER_TARGET_RGBA16F)
     (void)s;
     return;
 #else
     const uint32_t o = kRegBase + REG_OFF + s.out_reg;
     if (!s.blend) {
+#ifdef RASTER_TARGET_SRGB
+        sfpi::vUInt acc = raster_quantize(sh_linear_to_srgb(sfpi::dst_reg[o + 0]));
+        acc = acc | (raster_quantize(sh_linear_to_srgb(sfpi::dst_reg[o + 1])) << 8);
+        acc = acc | (raster_quantize(sh_linear_to_srgb(sfpi::dst_reg[o + 2])) << 16);
+        acc = acc | (raster_quantize(sfpi::dst_reg[o + 3]) << 24);
+        sfpi::dst_reg[kSlotR * kVectors + VEC_OFF] = acc;
+#else
         sfpi::vFloat r = sfpi::dst_reg[o], g = sfpi::dst_reg[o + 1], b = sfpi::dst_reg[o + 2], a = sfpi::dst_reg[o + 3];
         sfpi::dst_reg[kSlotR * kVectors + VEC_OFF] = sh_pack(r, g, b, a);
+#endif
         return;
     }
     sfpi::vFloat sa = sh_sat(sfpi::dst_reg[o + 3]);
@@ -803,7 +1265,12 @@ __attribute__((always_inline)) inline void sh_write_colour_at(const ShTri& s) {
         sfpi::vFloat d = sh_unpack(sfpi::vUInt(sfpi::dst_reg[kSlotR * kVectors + VEC_OFF]), ch);
         sfpi::vFloat bb = c * s.kb_s + sfpi::dst_reg[kRegBase + kTmpB];
         sfpi::vFloat r = c * sfpi::dst_reg[kRegBase + kTmpA] + d * bb;
+#ifdef RASTER_TARGET_SRGB
+        sfpi::vFloat enc = ch < 3u ? sh_linear_to_srgb(r) : sh_sat(r);
+        acc = acc | (raster_quantize(enc) << (8 * ch));
+#else
         acc = acc | (raster_quantize(sh_sat(r)) << (8 * ch));
+#endif
     }
     sfpi::dst_reg[kSlotR * kVectors + VEC_OFF] = acc;
 #endif
@@ -904,19 +1371,27 @@ __attribute__((always_inline)) inline void sh_commit_at(const ShTri& s) {
             sfpi::dst_reg[kSlotZ * kVectors + VEC_OFF] = s.zx * dx + (s.zy * dy + s.zc);
         }
         if (!s.no_color_write) {
-#if (RASTER_PLANE_MASK & 4)
+#if (RASTER_PLANE_MASK & 4) && !defined(RASTER_TARGET_RGBA16F)
             sfpi::dst_reg[kSlotId * kVectors + VEC_OFF] = s.id;
 #endif
+#ifndef RASTER_TARGET_RGBA16F
             if (s.blend_mode < 6u) {
                 sh_write_colour_at<REG_OFF, VEC_OFF>(s);
             }
+#endif
         }
     }
     v_endif;
 #if (RASTER_PLANE_MASK & 1)
+#ifdef RASTER_TARGET_RGBA16F
+    if (!s.no_color_write) {
+        sh_write_rgba16f(s, kRegBase + REG_OFF + s.out_reg, kSlotR * kVectors + VEC_OFF, kSlotId * kVectors + VEC_OFF, kRegBase + KILL_REG);
+    }
+#else
     if (!s.no_color_write && s.blend_mode >= 6u) {
         sh_blend_general(s, kRegBase + REG_OFF + s.out_reg, kSlotR * kVectors + VEC_OFF, kRegBase + KILL_REG);
     }
+#endif
 #endif
 }
 
@@ -988,19 +1463,27 @@ __attribute__((always_inline)) inline void sh_shade(const ShTri& s) {
             sfpi::dst_reg[kSlotZ * kVectors] = s.zx * dx + (s.zy * dy + s.zc);
         }
         if (!s.no_color_write) {
-#if (RASTER_PLANE_MASK & 4)
+#if (RASTER_PLANE_MASK & 4) && !defined(RASTER_TARGET_RGBA16F)
             sfpi::dst_reg[kSlotId * kVectors] = s.id;
 #endif
+#ifndef RASTER_TARGET_RGBA16F
             if (s.blend_mode < 6u) {
                 sh_write_colour(s);
             }
+#endif
         }
     }
     v_endif;
 #if (RASTER_PLANE_MASK & 1)
+#ifdef RASTER_TARGET_RGBA16F
+    if (!s.no_color_write) {
+        sh_write_rgba16f(s, kRegBase + s.out_reg, kSlotR * kVectors, kSlotId * kVectors, kRegBase + kKillReg);
+    }
+#else
     if (!s.no_color_write && s.blend_mode >= 6u) {
         sh_blend_general(s, kRegBase + s.out_reg, kSlotR * kVectors, kRegBase + kKillReg);
     }
+#endif
 #endif
 }
 

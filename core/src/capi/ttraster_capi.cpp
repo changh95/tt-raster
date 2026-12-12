@@ -105,6 +105,19 @@ int ttr_frame_begin(
     return 0;
 }
 
+int ttr_frame_set_target_format(ttr_context* ctx, int format) {
+    if (!ctx->open) {
+        g_error = "ttr_frame_set_target_format outside a frame";
+        return -1;
+    }
+    if (format < TTR_TARGET_RGBA8 || format > TTR_TARGET_RGBA16F) {
+        g_error = "invalid target format";
+        return -1;
+    }
+    ctx->frame.target_format = static_cast<ttr::TargetFormat>(format);
+    return 0;
+}
+
 int ttr_frame_set_scissor(ttr_context* ctx, int32_t x, int32_t y, int32_t width, int32_t height) {
     if (!ctx->open) {
         g_error = "ttr_frame_set_scissor outside a frame";
@@ -338,13 +351,13 @@ uint32_t ttr_frame_shader(ttr_context* ctx, const ttr_shader_desc* desc) {
     }
 }
 
-uint32_t ttr_frame_texture(ttr_context* ctx, const ttr_texture_desc* desc) {
+uint32_t ttr_frame_texture_mips(ttr_context* ctx, const ttr_texture_desc* desc, const ttr_texture_mips_desc* mips) {
     try {
         if (!ctx->open) {
             g_error = "ttr_frame_texture outside a frame";
             return UINT32_MAX;
         }
-        if (desc == nullptr || desc->rgba == nullptr || desc->width == 0 || desc->height == 0 ||
+        if (desc == nullptr || desc->width == 0 || desc->height == 0 ||
             desc->width > static_cast<uint32_t>(ttr::kMaxTargetSize) || desc->height > static_cast<uint32_t>(ttr::kMaxTargetSize)) {
             g_error = "texture size must be 1 to 2048 pixels in each direction";
             return UINT32_MAX;
@@ -357,22 +370,70 @@ uint32_t ttr_frame_texture(ttr_context* ctx, const ttr_texture_desc* desc) {
             g_error = "invalid texture wrap or filter mode";
             return UINT32_MAX;
         }
+        const uint8_t* base_rgba = desc->rgba;
+        uint32_t base_stride = desc->stride_bytes != 0 ? desc->stride_bytes : desc->width * 4u;
+        if (mips != nullptr && mips->n_levels > 0 && mips->level_rgba != nullptr && mips->level_rgba[0] != nullptr) {
+            base_rgba = mips->level_rgba[0];
+            if (mips->level_strides != nullptr && mips->level_strides[0] != 0) base_stride = mips->level_strides[0];
+        }
+        if (base_rgba == nullptr) {
+            g_error = "texture level 0 pixels are null";
+            return UINT32_MAX;
+        }
         ttr::Texture2D tex;
         tex.width = desc->width;
         tex.height = desc->height;
         tex.wrap_s = desc->wrap_s;
         tex.wrap_t = desc->wrap_t;
         tex.filter = desc->filter;
+        tex.srgb = (desc->flags & TTR_TEX_SRGB) != 0;
         tex.cache_key = desc->cache_key;
-        const uint32_t stride = desc->stride_bytes != 0 ? desc->stride_bytes : desc->width * 4u;
-        if ((desc->flags & TTR_TEX_BORROW) != 0 && stride == desc->width * 4u &&
-            (reinterpret_cast<uintptr_t>(desc->rgba) & 3u) == 0u) {
-            tex.pixels_ptr = reinterpret_cast<const uint32_t*>(desc->rgba);
+        if ((desc->flags & TTR_TEX_BORROW) != 0 && base_stride == desc->width * 4u &&
+            (reinterpret_cast<uintptr_t>(base_rgba) & 3u) == 0u) {
+            tex.pixels_ptr = reinterpret_cast<const uint32_t*>(base_rgba);
         } else {
             tex.pixels.resize(static_cast<size_t>(desc->width) * desc->height);
             for (uint32_t y = 0; y < desc->height; y++) {
-                std::memcpy(&tex.pixels[static_cast<size_t>(y) * desc->width], desc->rgba + static_cast<size_t>(y) * stride,
+                std::memcpy(&tex.pixels[static_cast<size_t>(y) * desc->width], base_rgba + static_cast<size_t>(y) * base_stride,
                             static_cast<size_t>(desc->width) * 4u);
+            }
+        }
+        if (mips != nullptr && mips->n_levels > 1) {
+            if (mips->mip_filter > TTR_MIP_LINEAR || mips->level_rgba == nullptr) {
+                g_error = "invalid mipmap descriptor";
+                return UINT32_MAX;
+            }
+            tex.mip_filter = mips->mip_filter;
+            tex.min_lod = mips->min_lod;
+            tex.max_lod = mips->max_lod;
+            tex.lod_bias = mips->lod_bias;
+            const uint32_t nl = std::min<uint32_t>(mips->n_levels, ttr::shader::kMaxMipLevels);
+            tex.mips.resize(nl - 1u);
+            uint32_t mw = desc->width, mh = desc->height;
+            for (uint32_t l = 1; l < nl; l++) {
+                mw = std::max(1u, mw >> 1);
+                mh = std::max(1u, mh >> 1);
+                const uint8_t* lptr = mips->level_rgba[l];
+                if (lptr == nullptr) {
+                    g_error = "null mip level pointer";
+                    return UINT32_MAX;
+                }
+                const uint32_t lstride = (mips->level_strides != nullptr && mips->level_strides[l] != 0)
+                                             ? mips->level_strides[l]
+                                             : mw * 4u;
+                ttr::TexMip& m = tex.mips[l - 1u];
+                m.width = mw;
+                m.height = mh;
+                if ((desc->flags & TTR_TEX_BORROW) != 0 && lstride == mw * 4u &&
+                    (reinterpret_cast<uintptr_t>(lptr) & 3u) == 0u) {
+                    m.pixels_ptr = reinterpret_cast<const uint32_t*>(lptr);
+                } else {
+                    m.pixels.resize(static_cast<size_t>(mw) * mh);
+                    for (uint32_t y = 0; y < mh; y++) {
+                        std::memcpy(&m.pixels[static_cast<size_t>(y) * mw], lptr + static_cast<size_t>(y) * lstride,
+                                    static_cast<size_t>(mw) * 4u);
+                    }
+                }
             }
         }
         ctx->frame.textures.push_back(std::move(tex));
@@ -383,13 +444,17 @@ uint32_t ttr_frame_texture(ttr_context* ctx, const ttr_texture_desc* desc) {
     }
 }
 
+uint32_t ttr_frame_texture(ttr_context* ctx, const ttr_texture_desc* desc) {
+    return ttr_frame_texture_mips(ctx, desc, nullptr);
+}
+
 namespace {
 
 // Copy rows of a rendered plane into the caller's buffer on the worker pool. `color` fixes up the packed RGBA8 words
 // (R in the low byte) for the destination format on the way; the depth plane is copied as it is.
 void copy_planes(
-    const ttr::Framebuffer& fb, uint32_t width, uint32_t height, uint8_t* rgba, uint32_t pitch, uint32_t color_flags, float* depth,
-    int flip_y) {
+    const ttr::Framebuffer& fb, ttr::TargetFormat fmt, uint32_t width, uint32_t height, uint8_t* rgba, uint32_t pitch,
+    uint32_t color_flags, float* depth, int flip_y) {
     constexpr uint32_t kRowsPerItem = 32;
     const size_t items = (height + kRowsPerItem - 1) / kRowsPerItem;
     ttr::parallel_for(items, 0, [&](size_t item) {
@@ -399,7 +464,23 @@ void copy_planes(
             if (rgba) {
                 const uint32_t* src = &fb.color[fb.index(0, src_y)];
                 uint8_t* dst = rgba + static_cast<size_t>(y) * pitch;
-                if (color_flags == 0) {
+                if (fmt == ttr::TargetFormat::Rgba16F && !fb.color_hi.empty()) {
+                    const uint32_t* src_hi = &fb.color_hi[fb.index(0, src_y)];
+                    uint32_t* out32 = reinterpret_cast<uint32_t*>(dst);
+                    const bool swap_rb = (color_flags & TTR_OUT_SWAP_RB) != 0u;
+                    const bool opaque = (color_flags & TTR_OUT_OPAQUE) != 0u;
+                    for (uint32_t x = 0; x < width; x++) {
+                        uint32_t rg = src[x], ba = src_hi[x];
+                        if (swap_rb) {
+                            const uint32_t r = rg & 0xFFFFu, g = rg >> 16, b = ba & 0xFFFFu, a = ba >> 16;
+                            rg = b | (g << 16);
+                            ba = r | (a << 16);
+                        }
+                        if (opaque) ba = (ba & 0xFFFFu) | (0x3C00u << 16);
+                        out32[2 * x + 0] = rg;
+                        out32[2 * x + 1] = ba;
+                    }
+                } else if (color_flags == 0) {
                     std::memcpy(dst, src, static_cast<size_t>(width) * 4);
                 } else {
                     const uint32_t opaque = (color_flags & TTR_OUT_OPAQUE) ? 0xff000000u : 0u;
@@ -469,7 +550,8 @@ int ttr_frame_end_depth(
         }
         ctx->open = false;
         const ttr::Frame& f = ctx->frame;
-        const uint32_t pitch = stride_bytes != 0 ? stride_bytes : f.width * 4u;
+        const uint32_t bpp = f.target_format == ttr::TargetFormat::Rgba16F ? 8u : 4u;
+        const uint32_t pitch = stride_bytes != 0 ? stride_bytes : f.width * bpp;
         const auto t0 = std::chrono::steady_clock::now();
         ttr::DirectOutput dout;
         dout.rgba = rgba;
@@ -496,7 +578,7 @@ int ttr_frame_end_depth(
         const auto t1 = std::chrono::steady_clock::now();
         ctx->report = ctx->backend->report();
         ctx->ended = true;
-        copy_planes(fb, f.width, f.height, rgba, pitch, color_flags, nullptr, flip_y);
+        copy_planes(fb, f.target_format, f.width, f.height, rgba, pitch, color_flags, nullptr, flip_y);
         if (depth) write_depth_rows(fb, f.width, f.height, *depth, flip_y);
         const auto t2 = std::chrono::steady_clock::now();
         char buf[96];
@@ -518,7 +600,8 @@ int ttr_frame_end_ex(ttr_context* ctx, uint8_t* rgba, uint32_t stride_bytes, uin
         }
         ctx->open = false;
         const ttr::Frame& f = ctx->frame;
-        const uint32_t pitch = stride_bytes != 0 ? stride_bytes : f.width * 4u;
+        const uint32_t bpp = f.target_format == ttr::TargetFormat::Rgba16F ? 8u : 4u;
+        const uint32_t pitch = stride_bytes != 0 ? stride_bytes : f.width * bpp;
         const auto t0 = std::chrono::steady_clock::now();
         ttr::DirectOutput dout;
         dout.rgba = rgba;
@@ -545,7 +628,7 @@ int ttr_frame_end_ex(ttr_context* ctx, uint8_t* rgba, uint32_t stride_bytes, uin
         const auto t1 = std::chrono::steady_clock::now();
         ctx->report = ctx->backend->report();
         ctx->ended = true;
-        copy_planes(fb, f.width, f.height, rgba, pitch, color_flags, depth, flip_y);
+        copy_planes(fb, f.target_format, f.width, f.height, rgba, pitch, color_flags, depth, flip_y);
         const auto t2 = std::chrono::steady_clock::now();
         char buf[96];
         std::snprintf(buf, sizeof buf, " | render %.1f copy-out %.1f ms", std::chrono::duration<double, std::milli>(t1 - t0).count(),
@@ -570,7 +653,7 @@ int ttr_frame_depth(ttr_context* ctx, float* depth, int flip_y) {
         }
         const ttr::Frame& f = ctx->frame;
         const ttr::Framebuffer& fb = ctx->backend->render(f, ttr::kRenderDepth);
-        copy_planes(fb, f.width, f.height, nullptr, 0, 0, depth, flip_y);
+        copy_planes(fb, f.target_format, f.width, f.height, nullptr, 0, 0, depth, flip_y);
         return 0;
     } catch (const std::exception& e) {
         g_error = e.what();

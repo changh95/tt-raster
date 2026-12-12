@@ -63,14 +63,21 @@ MultiChipFrame MultiChipRenderer::render(
     SlotFill& fill = fill_[opt.slot];
     const uint32_t pw = frame.padded_width(), ph = frame.padded_height();
     const size_t n_px = static_cast<size_t>(pw) * ph;
+    const bool is_srgb = frame.target_format == TargetFormat::Srgb8;
+    const bool is_f16 = frame.target_format == TargetFormat::Rgba16F;
     const uint32_t m = effective_plane_mask(opt);
     const bool want_color = (m & 1) && !opt.float_planes, want_depth = m & 2, want_id = m & 4, want_float = opt.float_planes;
     if (opt.direct == nullptr &&
-        (fb_.width != pw || fb_.height != ph || (want_color && fb_.color.size() != n_px) || (want_depth && fb_.depth.size() != n_px) ||
+        (fb_.width != pw || fb_.height != ph || (want_color && fb_.color.size() != n_px) ||
+         (want_color && is_f16 && fb_.color_hi.size() != n_px) || (want_depth && fb_.depth.size() != n_px) ||
          (want_id && fb_.id.size() != n_px) || (want_float && fb_.plane[0].size() != n_px))) {
         fb_.width = pw;
         fb_.height = ph;
-        if (want_color) fb_.color.assign(n_px, 0);
+        if (want_color) {
+            fb_.color.assign(n_px, 0);
+            if (is_f16) fb_.color_hi.assign(n_px, 0);
+            else fb_.color_hi.clear();
+        }
         if (want_float) for (int c = 0; c < 3; c++) fb_.plane[c].assign(n_px, 0.0f);
         if (want_depth) fb_.depth.assign(n_px, 0.0f);
         if (want_id) {
@@ -86,9 +93,12 @@ MultiChipFrame MultiChipRenderer::render(
     // already (`fill.clean`, reset whenever the clear values, the planes or the target size change).
     auto t0 = Clock::now();
     const size_t tiles_x = frame.tiles_x(), tiles_y = frame.tiles_y();
-    uint32_t clear_bits[2];
+    uint32_t clear_bits[3];
     std::memcpy(&clear_bits[0], &frame.clear_depth, 4);
-    clear_bits[1] = pack_rgba8(frame.clear_color);
+    clear_bits[1] = is_f16 ? pack_f16_pair(frame.clear_color[0], frame.clear_color[1])
+                           : is_srgb ? pack_srgb8(frame.clear_color)
+                                     : pack_rgba8(frame.clear_color);
+    clear_bits[2] = is_f16 ? pack_f16_pair(frame.clear_color[2], frame.clear_color[3]) : 0u;
     std::vector<std::pair<int, int>> active;
     std::vector<size_t> to_fill;
     active.reserve(tiles_x * tiles_y);
@@ -104,10 +114,20 @@ MultiChipFrame MultiChipRenderer::render(
             }
         }
         uint32_t clear_c = clear_bits[1];
-        if (dout.color_flags & 1u) {
-            clear_c = ((clear_c & 0xffu) << 16) | (clear_c & 0xff00u) | ((clear_c >> 16) & 0xffu) | (clear_c & 0xff000000u);
+        uint32_t clear_hi = clear_bits[2];
+        if (is_f16) {
+            if (dout.color_flags & 1u) {
+                const uint32_t r = clear_c & 0xFFFFu, g = clear_c >> 16, b = clear_hi & 0xFFFFu, a = clear_hi >> 16;
+                clear_c = b | (g << 16);
+                clear_hi = r | (a << 16);
+            }
+            if (dout.color_flags & 2u) clear_hi = (clear_hi & 0xFFFFu) | (0x3C00u << 16);
+        } else {
+            if (dout.color_flags & 1u) {
+                clear_c = ((clear_c & 0xffu) << 16) | (clear_c & 0xff00u) | ((clear_c >> 16) & 0xffu) | (clear_c & 0xff000000u);
+            }
+            if (dout.color_flags & 2u) clear_c |= 0xff000000u;
         }
-        if (dout.color_flags & 2u) clear_c |= 0xff000000u;
         const double zd = frame.clear_depth < 0.0f ? 0.0 : frame.clear_depth > 1.0f ? 1.0 : static_cast<double>(frame.clear_depth);
         uint32_t clear_d32 = 0;
         uint16_t clear_d16 = 0;
@@ -129,8 +149,17 @@ MultiChipFrame MultiChipRenderer::render(
             for (uint32_t j = 0; j < ch; j++) {
                 const uint32_t dy = dout.flip_y ? (fh - 1u - (ty + j)) : (ty + j);
                 if (dout.rgba != nullptr) {
-                    uint32_t* row = reinterpret_cast<uint32_t*>(dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride) + tx;
-                    std::fill_n(row, cw, clear_c);
+                    if (is_f16) {
+                        uint32_t* row = reinterpret_cast<uint32_t*>(
+                            dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride + static_cast<size_t>(tx) * 8u);
+                        for (uint32_t i = 0; i < cw; i++) {
+                            row[2 * i + 0] = clear_c;
+                            row[2 * i + 1] = clear_hi;
+                        }
+                    } else {
+                        uint32_t* row = reinterpret_cast<uint32_t*>(dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride) + tx;
+                        std::fill_n(row, cw, clear_c);
+                    }
                 }
                 if (dout.depth != nullptr) {
                     uint8_t* row = dout.depth + static_cast<size_t>(dy) * dout.depth_stride;
@@ -149,7 +178,9 @@ MultiChipFrame MultiChipRenderer::render(
             }
         });
     } else {
-        uint32_t key[SlotFill::kKeyWords] = {clear_bits[0], clear_bits[1], m, opt.float_planes ? 1u : 0u, pw, ph};
+        uint32_t key[SlotFill::kKeyWords] = {
+            clear_bits[0], clear_bits[1], m, opt.float_planes ? 1u : 0u, pw, ph, 0u, 0u, 0u,
+            static_cast<uint32_t>(frame.target_format), clear_bits[2]};
         for (int c = 0; c < 3; c++) {
             std::memcpy(&key[6 + c], &frame.clear_color[c], 4);   // the unquantized clear colour matters for float planes
         }
@@ -174,7 +205,10 @@ MultiChipFrame MultiChipRenderer::render(
             const size_t tx = to_fill[k] % tiles_x, ty = to_fill[k] / tiles_x;
             for (int j = 0; j < kTileSize; j++) {
                 const size_t row = fb_.index(static_cast<uint32_t>(tx * kTileSize), static_cast<uint32_t>(ty * kTileSize + j));
-                if (want_color) std::fill_n(fb_.color.begin() + static_cast<std::ptrdiff_t>(row), kTileSize, clear_bits[1]);
+                if (want_color) {
+                    std::fill_n(fb_.color.begin() + static_cast<std::ptrdiff_t>(row), kTileSize, clear_bits[1]);
+                    if (is_f16) std::fill_n(fb_.color_hi.begin() + static_cast<std::ptrdiff_t>(row), kTileSize, clear_bits[2]);
+                }
                 if (want_float) for (int c = 0; c < 3; c++) std::fill_n(fb_.plane[c].begin() + static_cast<std::ptrdiff_t>(row), kTileSize, frame.clear_color[c]);
                 if (want_depth) std::fill_n(fb_.depth.begin() + static_cast<std::ptrdiff_t>(row), kTileSize, frame.clear_depth);
                 if (want_id) {

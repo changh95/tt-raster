@@ -26,7 +26,8 @@ constexpr uint32_t kSlotZ = 0, kSlotR = 1, kSlotG = 2, kSlotB = 3, kSlotA = 4, k
 constexpr uint32_t kVectors = 32;
 
 // Clear the tile: depth, colour planes, id; generate dx and dy.
-inline void raster_clear_tile(float clear_depth, float cr, float cg, float cb, float ca, uint32_t clear_packed) {
+inline void raster_clear_tile(
+    float clear_depth, float cr, float cg, float cb, float ca, uint32_t clear_packed, uint32_t clear_hi = 0u) {
     sfpi::vInt tid = sfpi::vConstTileId;  // 2 * lane
     sfpi::vInt col_base = tid & 0xE;
     sfpi::vInt row_base = tid >> 4;
@@ -54,8 +55,17 @@ inline void raster_clear_tile(float clear_depth, float cr, float cg, float cb, f
 #else
         (void)cr; (void)cg; (void)cb; (void)ca; (void)clear_packed;
 #endif
+#ifdef RASTER_TARGET_RGBA16F
+#if (RASTER_PLANE_MASK & 1)
+        sfpi::dst_reg[kSlotId * kVectors + v] = sfpi::vUInt(clear_hi);
+#else
+        (void)clear_hi;
+#endif
+#else
+        (void)clear_hi;
 #if (RASTER_PLANE_MASK & 4) || defined(RASTER_COVER_COUNT) || defined(RASTER_SHADERS)
         sfpi::dst_reg[kSlotId * kVectors + v] = 0.0f;
+#endif
 #endif
     }
 }

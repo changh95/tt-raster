@@ -49,9 +49,10 @@ struct opnd {
 };
 
 struct vi {
-   uint8_t op, sat;
+   uint8_t op, flags;
    int32_t dst; /* vreg or -1 */
    struct opnd s[3];
+   struct opnd s3;  /* optional 4th operand (TXL/TXB lod/bias on TTR_OP_TEX) */
 };
 
 struct ifctx {
@@ -181,7 +182,7 @@ new_scratch(struct xl *x)
 }
 
 static void
-emit(struct xl *x, uint8_t op, int dst, struct opnd a, struct opnd b, struct opnd c, bool sat)
+emit_ex(struct xl *x, uint8_t op, int dst, struct opnd a, struct opnd b, struct opnd c, struct opnd d, uint8_t flags)
 {
    if (x->n >= MAX_VI) {
       fail(x, "shader too long");
@@ -189,16 +190,23 @@ emit(struct xl *x, uint8_t op, int dst, struct opnd a, struct opnd b, struct opn
    }
    struct vi *i = &x->v[x->n++];
    i->op = op;
-   i->sat = sat;
+   i->flags = flags;
    i->dst = dst;
    i->s[0] = a;
    i->s[1] = b;
    i->s[2] = c;
+   i->s3 = d;
    if (dst >= 0) {
       x->defined[dst] = 1;
       x->is_bool[dst] = 0;   /* the instruction translators that produce a comparison result say so afterwards */
       x->bool_scope[dst] = -1;
    }
+}
+
+static void
+emit(struct xl *x, uint8_t op, int dst, struct opnd a, struct opnd b, struct opnd c, bool sat)
+{
+   emit_ex(x, op, dst, a, b, c, none(), sat ? (uint8_t)TTR_FLAG_SAT : 0u);
 }
 
 /* A register that was never written reads as 0 (TGSI leaves it undefined; the device must not read stale rows). */
@@ -954,7 +962,30 @@ translate_inst(struct xl *x, const struct tgsi_full_instruction *inst)
          return false;
       SRC(0, 0, u)
       SRC(0, 1, v)
-      emit(x, TTR_OP_TEX, V_TEX, u, v, raw_u32(slot), inst->Instruction.Saturate);
+      uint8_t tflags = inst->Instruction.Saturate ? (uint8_t)TTR_FLAG_SAT : 0u;
+      struct opnd lod_op = none();
+      if (inst->Instruction.Opcode == TGSI_OPCODE_TXL) {
+         tflags |= (uint8_t)TTR_FLAG_TEX_LOD;
+         SRC(0, 3, lod_val)
+         lod_op = lod_val;
+      } else if (inst->Instruction.Opcode == TGSI_OPCODE_TXB) {
+         tflags |= (uint8_t)TTR_FLAG_TEX_BIAS;
+         SRC(0, 3, bias_val)
+         lod_op = bias_val;
+      } else if (inst->Instruction.Opcode == TGSI_OPCODE_SAMPLE_L) {
+         if (inst->Instruction.NumSrcRegs < 4)
+            return fail(x, "SAMPLE_L missing lod operand");
+         tflags |= (uint8_t)TTR_FLAG_TEX_LOD;
+         SRC(3, 0, lod_val)
+         lod_op = lod_val;
+      } else if (inst->Instruction.Opcode == TGSI_OPCODE_SAMPLE_B) {
+         if (inst->Instruction.NumSrcRegs < 4)
+            return fail(x, "SAMPLE_B missing bias operand");
+         tflags |= (uint8_t)TTR_FLAG_TEX_BIAS;
+         SRC(3, 0, bias_val)
+         lod_op = bias_val;
+      }
+      emit_ex(x, TTR_OP_TEX, V_TEX, u, v, raw_u32(slot), lod_op, tflags);
       for (int c = 0; c < 4; c++) {
          x->defined[V_TEX + c] = 1;
          x->is_bool[V_TEX + c] = 0;
@@ -1050,6 +1081,11 @@ finish(struct xl *x, const char **why)
             if (last_use[id] < (int)n)
                last_use[id] = n;
          }
+      }
+      if (i->s3.kind == K_REG) {
+         const int id = i->s3.id;
+         if (last_use[id] < (int)n)
+            last_use[id] = n;
       }
       if (i->dst >= 0) {
          if (first_def[i->dst] == INT_MAX)
@@ -1159,7 +1195,7 @@ finish(struct xl *x, const char **why)
    for (unsigned n = 0; n < x->n; n++) {
       const struct vi *i = &x->v[n];
       uint32_t *w = &p->code[4 * n];
-      w[0] = i->op | ((i->sat ? TTR_FLAG_SAT : 0u) << 8) | ((i->dst >= 0 ? (uint32_t)phys[i->dst] : 0u) << 16);
+      w[0] = i->op | ((uint32_t)i->flags << 8) | ((i->dst >= 0 ? (uint32_t)phys[i->dst] : 0u) << 16);
       for (int s = 0; s < 3; s++) {
          const struct opnd *o = &i->s[s];
          uint32_t v = 0;
@@ -1180,6 +1216,21 @@ finish(struct xl *x, const char **why)
                v |= TTR_SRC_NEG;
          }
          w[1 + s] = v;
+      }
+      if (i->op == TTR_OP_TEX && i->s3.kind != K_NONE) {
+         const struct opnd *o = &i->s3;
+         uint32_t v = 0;
+         if (o->kind == K_REG)
+            v = (uint32_t)phys[o->id];
+         else if (o->kind == K_IMM)
+            v = TTR_SRC_CONST | (uint32_t)o->id;
+         else if (o->kind == K_UNI)
+            v = TTR_SRC_CONST | (uint32_t)(x->n_imm + o->id);
+         if (o->abs)
+            v |= TTR_SRC_ABS;
+         if (o->neg)
+            v |= TTR_SRC_NEG;
+         w[3] = (w[3] & 0xFu) | (v << 4);
       }
    }
    FREE(last_use);

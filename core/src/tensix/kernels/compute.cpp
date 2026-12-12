@@ -54,8 +54,10 @@ void kernel_main() {
     const float clear_g = word_to_float(get_arg_val<uint32_t>(3));
     const float clear_b = word_to_float(get_arg_val<uint32_t>(4));
     const float clear_a = word_to_float(get_arg_val<uint32_t>(5));
+    const uint32_t clear_hi = get_arg_val<uint32_t>(5);
     const uint32_t clear_packed = get_arg_val<uint32_t>(6);
     const uint32_t table_pages = get_arg_val<uint32_t>(7);   // shader frames: pages of the program table
+    (void)clear_hi;
 
     constexpr auto cb_tri = tt::CBIndex::c_0;
     constexpr auto cb_color = tt::CBIndex::c_16;
@@ -108,7 +110,7 @@ void kernel_main() {
         tile_regs_acquire();
         MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
             DST_SYNC_MODE, DST_ACCUM_MODE, raster_clear_tile, 0, VectorMode::RC_custom, clear_depth, clear_r, clear_g,
-            clear_b, clear_a, clear_packed));
+            clear_b, clear_a, clear_packed, clear_hi));
 
         uint32_t remaining = 0;  // records still to draw in this block
         uint32_t n_pages = 1;

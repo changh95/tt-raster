@@ -17,19 +17,43 @@ struct ShaderInstr {
     uint32_t w[shader::kInstrWords] = {};
 };
 
-// A 2D RGBA8 UNORM texture (R in low byte, row-major top-to-bottom).
+struct TexMip {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint32_t> pixels;
+    const uint32_t* pixels_ptr = nullptr;
+
+    const uint32_t* data() const { return pixels_ptr != nullptr ? pixels_ptr : pixels.data(); }
+    size_t pixel_count() const { return pixels_ptr != nullptr ? static_cast<size_t>(width) * height : pixels.size(); }
+};
+
+// A 2D RGBA8 UNORM or sRGB texture (R in low byte, row-major top-to-bottom), with optional mipmap chain (levels 1..11).
 struct Texture2D {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t wrap_s = shader::kWrapRepeat;
     uint32_t wrap_t = shader::kWrapRepeat;
     uint32_t filter = shader::kFilterLinear;
+    uint32_t mip_filter = shader::kMipNone;  // 0: None (level 0 only), 1: Nearest mip, 2: Linear (trilinear)
+    float min_lod = 0.0f;
+    float max_lod = 1000.0f;
+    float lod_bias = 0.0f;
+    bool srgb = false;                 // decode RGB from sRGB to linear before filtering (alpha stays linear)
     uint64_t cache_key = 0;            // optional stable key so unchanged textures stay resident in device GDDR6
     std::vector<uint32_t> pixels;      // owned width * height packed RGBA8 words (if pixels_ptr == nullptr)
     const uint32_t* pixels_ptr = nullptr;  // optional borrowed view valid until frame end (zero-copy fast path)
+    std::vector<TexMip> mips;          // optional extra mip levels 1..num_levels-1 (up to kMaxMipLevels-1 entries)
 
     const uint32_t* data() const { return pixels_ptr != nullptr ? pixels_ptr : pixels.data(); }
     size_t pixel_count() const { return pixels_ptr != nullptr ? static_cast<size_t>(width) * height : pixels.size(); }
+    uint32_t num_levels() const {
+        const uint32_t total = 1u + static_cast<uint32_t>(mips.size());
+        return total > shader::kMaxMipLevels ? shader::kMaxMipLevels : total;
+    }
+    uint32_t level_width(uint32_t lvl) const { return lvl == 0u ? width : mips[lvl - 1u].width; }
+    uint32_t level_height(uint32_t lvl) const { return lvl == 0u ? height : mips[lvl - 1u].height; }
+    const uint32_t* level_data(uint32_t lvl) const { return lvl == 0u ? data() : mips[lvl - 1u].data(); }
+    size_t level_pixel_count(uint32_t lvl) const { return lvl == 0u ? pixel_count() : mips[lvl - 1u].pixel_count(); }
 };
 
 // A program together with its uniforms. A draw that changes a uniform uses another instance with another constant
@@ -63,6 +87,11 @@ struct ShaderResult {
 // can discard such programs.
 ShaderResult run_shader(const ShaderProgram& p, const float* inputs, const float* fragcoord, float* scratch,
                         bool* hazard = nullptr, const Texture2D* textures = nullptr, size_t n_textures = 0);
+
+// Evaluate a 2x2 pixel quad (lanes: 0=(x,y), 1=(x+1,y), 2=(x,y+1), 3=(x+1,y+1)) in lockstep so implicit
+// mipmapped texture ops (kOpTex without kFlagTexLod) compute exact screen-space UV derivatives (dFdx/dFdy).
+void run_shader_quad(const ShaderProgram& p, const float* inputs4[4], const float* fragcoord4[4], float* scratch4,
+                     ShaderResult out[4], const Texture2D* textures = nullptr, size_t n_textures = 0);
 
 // Register-allocation-free builder: every instruction result goes to a register chosen by the caller.
 class ShaderBuilder {

@@ -169,4 +169,12 @@ struct Frame {
 uint8_t quantize_unorm8(float v);
 uint32_t pack_rgba8(const float rgba[4]);
 
+// Exact IEC 61966-2-1 sRGB <-> linear and IEEE 754 binary16 (FP16) conversion helpers.
+float srgb_to_linear(float s);
+float linear_to_srgb(float x);
+uint32_t pack_srgb8(const float rgba[4]);
+uint16_t float_to_f16(float x);
+float f16_to_float(uint16_t h);
+uint32_t pack_f16_pair(float lo, float hi);
+
 }  // namespace ttr

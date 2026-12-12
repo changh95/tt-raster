@@ -421,6 +421,11 @@ RasterKernels create_raster_kernels(
             .compile_args = writer_args,
             .defines = defines});
 
+    if (frame.target_format == TargetFormat::Srgb8) {
+        defines["RASTER_TARGET_SRGB"] = "1";
+    } else if (frame.target_format == TargetFormat::Rgba16F) {
+        defines["RASTER_TARGET_RGBA16F"] = "1";
+    }
     if (frame.depth_func == DepthFunc::LessEqual) {   // the specialized path's comparison; Always is per-triangle state
         defines["RASTER_LESS_EQUAL"] = "1";
     }
@@ -563,6 +568,13 @@ DeviceFrame TensixRenderer::render_impl(
             }
         }
     }
+    const bool is_srgb = frame.target_format == TargetFormat::Srgb8;
+    const bool is_f16 = frame.target_format == TargetFormat::Rgba16F;
+    const uint32_t user_mask = effective_plane_mask(opt);
+    if (is_f16 && (user_mask & 4u)) {
+        throw std::runtime_error("RGBA16F target uses Dest slot 7 for BA16F and cannot also output the triangle id plane");
+    }
+    const uint32_t mask = (is_f16 && (user_mask & 1u)) ? (user_mask | 4u) : user_mask;
     if (shaded) {
         if (opt.float_planes || opt.cover_count) {
             throw std::runtime_error("frames with fragment shaders need no float planes and no coverage count");
@@ -575,19 +587,25 @@ DeviceFrame TensixRenderer::render_impl(
         out.fb.width = pw;
         out.fb.height = ph;
         const size_t n_px = static_cast<size_t>(pw) * ph;
-        const uint32_t m = effective_plane_mask(opt);
-        if ((m & 1) && !opt.float_planes) {
-            out.fb.color.assign(n_px, pack_rgba8(frame.clear_color));
+        if ((user_mask & 1) && !opt.float_planes) {
+            if (is_f16) {
+                out.fb.color.assign(n_px, pack_f16_pair(frame.clear_color[0], frame.clear_color[1]));
+                out.fb.color_hi.assign(n_px, pack_f16_pair(frame.clear_color[2], frame.clear_color[3]));
+            } else if (is_srgb) {
+                out.fb.color.assign(n_px, pack_srgb8(frame.clear_color));
+            } else {
+                out.fb.color.assign(n_px, pack_rgba8(frame.clear_color));
+            }
         }
         if (opt.float_planes) {
             for (int c = 0; c < 3; c++) {
                 out.fb.plane[c].assign(n_px, frame.clear_color[c]);
             }
         }
-        if (m & 2) {
+        if (user_mask & 2) {
             out.fb.depth.assign(n_px, frame.clear_depth);
         }
-        if (m & 4) {
+        if (user_mask & 4) {
             out.fb.id.assign(n_px, 0);
             out.fb.cover.assign(n_px, 0);
             out.fb.ambiguous.assign(n_px, 0);
@@ -638,7 +656,6 @@ DeviceFrame TensixRenderer::render_impl(
     std::copy(table.begin(), table.end(), words.begin());
     // The specialized kernel path compares with LESS, or LESS_EQUAL when the frame says so (RASTER_LESS_EQUAL);
     // a triangle with any other depth function takes the general path.
-    const uint32_t mask = effective_plane_mask(opt);
     const DepthFunc kernel_depth = frame.depth_func == DepthFunc::LessEqual ? DepthFunc::LessEqual : DepthFunc::Less;
     struct CoreCounts {
         uint64_t records = 0, vec_partial = 0, vec_full = 0;
@@ -660,18 +677,20 @@ DeviceFrame TensixRenderer::render_impl(
             put_float(words, base + kHdrCy, static_cast<float>(ty * kTileSize + kTileSize / 2));
             if (shaded) {
                 uint32_t vis_count = 0, vis_pages = 0;
-                for (size_t i = 0; i < entries.size() && vis_count < kVisMaxRecords; i++) {
-                    const SetupTriangle& tri = setup.tris[entries[i].tri];
-                    if (tri.color_write && (tri.blend != BlendMode::None || tri.blend_ex != 0)) break;
-                    if (tri.shader != 0 && frame.shaders[tri.shader - 1].uses_kill()) break;
-                    const uint32_t pg = position[i] / kRecordsPerPage + 1u;
-                    if (pg > kVisMaxPages) break;
-                    vis_count++;
-                    vis_pages = pg;
-                }
-                if (vis_count < 2u) {
-                    vis_count = 0u;
-                    vis_pages = 0u;
+                if (!is_f16) {
+                    for (size_t i = 0; i < entries.size() && vis_count < kVisMaxRecords; i++) {
+                        const SetupTriangle& tri = setup.tris[entries[i].tri];
+                        if (tri.color_write && (tri.blend != BlendMode::None || tri.blend_ex != 0)) break;
+                        if (tri.shader != 0 && frame.shaders[tri.shader - 1].uses_kill()) break;
+                        const uint32_t pg = position[i] / kRecordsPerPage + 1u;
+                        if (pg > kVisMaxPages) break;
+                        vis_count++;
+                        vis_pages = pg;
+                    }
+                    if (vis_count < 2u) {
+                        vis_count = 0u;
+                        vis_pages = 0u;
+                    }
                 }
                 words[base + kHdrVisCount] = vis_count;
                 words[base + kHdrVisPages] = vis_pages;
@@ -755,34 +774,43 @@ DeviceFrame TensixRenderer::render_impl(
         size_t total_tex_pages = 1;  // page 0: TexDesc[16]
         for (size_t s = 0; s < n_tex; s++) {
             const Texture2D& tx = frame.textures[s];
-            const size_t np = tx.pixel_count();
-            const uint32_t* px_data = tx.data();
-            mix(tx.width); mix(tx.height); mix(tx.wrap_s); mix(tx.wrap_t); mix(tx.filter);
+            const uint32_t nl = tx.num_levels();
+            mix(tx.width); mix(tx.height); mix(tx.wrap_s); mix(tx.wrap_t);
+            mix(tx.filter); mix(tx.mip_filter); mix(nl); mix(tx.srgb ? 1u : 0u);
+            mix(float_bits(tx.min_lod)); mix(float_bits(tx.max_lod)); mix(float_bits(tx.lod_bias));
             if (tx.cache_key != 0) {
                 mix(tx.cache_key);
             } else {
-                mix(np);
-                const size_t n64 = np / 2;
-                const uint64_t* p64 = reinterpret_cast<const uint64_t*>(px_data);
-                if (n64 >= 32768) {
-                    constexpr size_t kChunks = 32;
-                    uint64_t partial[kChunks];
-                    parallel_for(kChunks, opt.host_threads, [&](size_t c) {
-                        const size_t lo = n64 * c / kChunks, hi = n64 * (c + 1) / kChunks;
-                        uint64_t h = 1469598103934665603ull ^ c;
-                        for (size_t i = lo; i < hi; i++) h = (h ^ p64[i]) * 1099511628211ull;
-                        partial[c] = h;
-                    });
-                    for (size_t c = 0; c < kChunks; c++) mix(partial[c]);
-                } else {
-                    for (size_t i = 0; i < n64; i++) mix(p64[i]);
+                for (uint32_t l = 0; l < nl; l++) {
+                    const size_t np = tx.level_pixel_count(l);
+                    const uint32_t* px_data = tx.level_data(l);
+                    mix(np);
+                    if (px_data == nullptr) continue;
+                    const size_t n64 = np / 2;
+                    const uint64_t* p64 = reinterpret_cast<const uint64_t*>(px_data);
+                    if (n64 >= 32768) {
+                        constexpr size_t kChunks = 32;
+                        uint64_t partial[kChunks];
+                        parallel_for(kChunks, opt.host_threads, [&](size_t c) {
+                            const size_t lo = n64 * c / kChunks, hi = n64 * (c + 1) / kChunks;
+                            uint64_t h = 1469598103934665603ull ^ c;
+                            for (size_t i = lo; i < hi; i++) h = (h ^ p64[i]) * 1099511628211ull;
+                            partial[c] = h;
+                        });
+                        for (size_t c = 0; c < kChunks; c++) mix(partial[c]);
+                    } else {
+                        for (size_t i = 0; i < n64; i++) mix(p64[i]);
+                    }
+                    if (np & 1u) mix(px_data[np - 1]);
                 }
-                if (np & 1u) mix(px_data[np - 1]);
             }
-            if (tx.width > 0 && tx.height > 0 && np >= static_cast<size_t>(tx.width) * tx.height) {
-                const size_t tx_x = (tx.width + 31u) / 32u;
-                const size_t tx_y = (tx.height + 31u) / 32u;
-                total_tex_pages += tx_x * tx_y;
+            for (uint32_t l = 0; l < nl; l++) {
+                const uint32_t lw = tx.level_width(l), lh = tx.level_height(l);
+                if (lw > 0 && lh > 0 && tx.level_pixel_count(l) >= static_cast<size_t>(lw) * lh) {
+                    const size_t tx_x = (lw + 31u) / 32u;
+                    const size_t tx_y = (lh + 31u) / 32u;
+                    total_tex_pages += tx_x * tx_y;
+                }
             }
         }
         const bool need_alloc = !tex_buf_ || total_tex_pages > tex_pages_cap_;
@@ -798,34 +826,51 @@ DeviceFrame TensixRenderer::render_impl(
             for (size_t s = 0; s < n_tex; s++) {
                 const Texture2D& tx = frame.textures[s];
                 if (tx.width == 0 || tx.height == 0 || tx.pixel_count() < static_cast<size_t>(tx.width) * tx.height) continue;
-                const uint32_t* px_data = tx.data();
-                const uint32_t tx_x = (tx.width + 31u) / 32u;
-                const uint32_t tx_y = (tx.height + 31u) / 32u;
+                const uint32_t nl = tx.num_levels();
+                const uint32_t max_mip = nl > 0u ? (nl - 1u) : 0u;
+                const uint32_t tx_x0 = (tx.width + 31u) / 32u;
                 const size_t doff = s * kTexDescWords;
                 tex_upload_[doff + kTdBasePage] = cur_page;
                 tex_upload_[doff + kTdWidth] = tx.width;
                 tex_upload_[doff + kTdHeight] = tx.height;
-                tex_upload_[doff + kTdTilesX] = tx_x;
+                tex_upload_[doff + kTdTilesX] = tx_x0;
                 tex_upload_[doff + kTdWrapS] = tx.wrap_s;
                 tex_upload_[doff + kTdWrapT] = tx.wrap_t;
-                tex_upload_[doff + kTdFilter] = tx.filter;
+                tex_upload_[doff + kTdFilter] =
+                    (tx.filter & 3u) | ((tx.mip_filter & 3u) << 2) | ((max_mip & 0xFu) << 4);
                 tex_upload_[doff + kTdFlags] =
-                    (((tx.width & (tx.width - 1u)) == 0u) ? 1u : 0u) | (((tx.height & (tx.height - 1u)) == 0u) ? 2u : 0u);
-                const uint32_t base_pg = cur_page;
-                cur_page += tx_x * tx_y;
-                parallel_for(static_cast<size_t>(tx_y) * tx_x, opt.host_threads, [&](size_t ti) {
-                    const uint32_t ty = static_cast<uint32_t>(ti / tx_x), tx_i = static_cast<uint32_t>(ti % tx_x);
-                    uint32_t* dst_pg = &tex_upload_[static_cast<size_t>(base_pg + ti) * kTileWords];
-                    const uint32_t y0 = ty * 32u, x0 = tx_i * 32u;
-                    const uint32_t h_max = std::min(32u, tx.height - y0);
-                    const uint32_t w_max = std::min(32u, tx.width - x0);
-                    for (uint32_t ly = 0; ly < h_max; ly++) {
-                        const uint32_t* src_row = &px_data[static_cast<size_t>(y0 + ly) * tx.width + x0];
-                        for (uint32_t lx = 0; lx < w_max; lx++) {
-                            dst_pg[tex_swiz32(lx, ly)] = tex_to_dest_raw(src_row[lx]);
+                    (((tx.width & (tx.width - 1u)) == 0u) ? 1u : 0u) |
+                    (((tx.height & (tx.height - 1u)) == 0u) ? 2u : 0u) |
+                    (tx.srgb ? 4u : 0u);
+                const size_t loff = kTexPageLodParams + s * 3u;
+                tex_upload_[loff + 0] = float_bits(tx.lod_bias);
+                tex_upload_[loff + 1] = float_bits(tx.min_lod);
+                tex_upload_[loff + 2] = float_bits(tx.max_lod);
+                for (uint32_t l = 0; l < nl; l++) {
+                    const uint32_t lw = tx.level_width(l), lh = tx.level_height(l);
+                    const uint32_t* px_data = tx.level_data(l);
+                    if (lw == 0 || lh == 0 || px_data == nullptr || tx.level_pixel_count(l) < static_cast<size_t>(lw) * lh) continue;
+                    const uint32_t tx_x = (lw + 31u) / 32u;
+                    const uint32_t tx_y = (lh + 31u) / 32u;
+                    const size_t moff = kTexPageMips + (s * kTexMaxMips + l) * 2u;
+                    tex_upload_[moff + 0] = cur_page;
+                    tex_upload_[moff + 1] = (lw & 0xFFFu) | ((lh & 0xFFFu) << 12) | (tx_x << 24);
+                    const uint32_t base_pg = cur_page;
+                    cur_page += tx_x * tx_y;
+                    parallel_for(static_cast<size_t>(tx_y) * tx_x, opt.host_threads, [&](size_t ti) {
+                        const uint32_t ty = static_cast<uint32_t>(ti / tx_x), tx_i = static_cast<uint32_t>(ti % tx_x);
+                        uint32_t* dst_pg = &tex_upload_[static_cast<size_t>(base_pg + ti) * kTileWords];
+                        const uint32_t y0 = ty * 32u, x0 = tx_i * 32u;
+                        const uint32_t h_max = std::min(32u, lh - y0);
+                        const uint32_t w_max = std::min(32u, lw - x0);
+                        for (uint32_t ly = 0; ly < h_max; ly++) {
+                            const uint32_t* src_row = &px_data[static_cast<size_t>(y0 + ly) * lw + x0];
+                            for (uint32_t lx = 0; lx < w_max; lx++) {
+                                dst_pg[tex_swiz32(lx, ly)] = tex_to_dest_raw(src_row[lx]);
+                            }
                         }
-                    }
-                });
+                    });
+                }
             }
             const uint64_t tex_bytes = static_cast<uint64_t>(total_tex_pages) * kPageBytes;
             cq.enqueue_write_shards(
@@ -857,7 +902,8 @@ DeviceFrame TensixRenderer::render_impl(
     pkey.reserve(128);
     pkey += std::to_string(mask) + "|" + (opt.float_planes ? "1" : "0") + "|" +
             (frame.depth_func == DepthFunc::LessEqual ? "1" : "0") + "|" + (opt.cover_count ? "1" : "0") + "|" +
-            (shaded ? "1" : "0") + "|" + (textured ? "1" : "0") + "|" + (compiled ? "1" : "0") + "|" + compute_dir;
+            (shaded ? "1" : "0") + "|" + (textured ? "1" : "0") + "|" + (compiled ? "1" : "0") + "|" +
+            std::to_string(static_cast<uint32_t>(frame.target_format)) + "|" + compute_dir;
     for (const auto& [k, v] : opt.defines) {
         pkey += "|" + k + "=" + v;
     }
@@ -915,8 +961,11 @@ DeviceFrame TensixRenderer::render_impl(
     const uint32_t clear_r_bits = float_bits(frame.clear_color[0]);
     const uint32_t clear_g_bits = float_bits(frame.clear_color[1]);
     const uint32_t clear_b_bits = float_bits(frame.clear_color[2]);
-    const uint32_t clear_a_bits = float_bits(frame.clear_color[3]);
-    const uint32_t clear_pk = pack_rgba8(frame.clear_color);
+    const uint32_t clear_a_bits = is_f16 ? pack_f16_pair(frame.clear_color[2], frame.clear_color[3])
+                                         : float_bits(frame.clear_color[3]);
+    const uint32_t clear_pk = is_f16 ? pack_f16_pair(frame.clear_color[0], frame.clear_color[1])
+                                     : is_srgb ? pack_srgb8(frame.clear_color)
+                                               : pack_rgba8(frame.clear_color);
 
     // Map active cores from `plan`, and zero out any idle cores so the cached all-cores program skips them.
     const size_t n_grid = static_cast<size_t>(grid.x) * grid.y;
@@ -997,27 +1046,65 @@ DeviceFrame TensixRenderer::render_impl(
                 if (!(mask & (1u << bit))) continue;
                 const uint32_t* tile = &raw[(static_cast<size_t>(block) * planes + rank++) * kTileWords];
                 if (bit == 0 && dout.rgba != nullptr) {
-                    for (uint32_t face = 0; face < 4; face++) {
-                        const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
-                        if (px >= fw) continue;
-                        const uint32_t count = std::min(16u, fw - px);
-                        const uint32_t py0 = static_cast<uint32_t>(ty) * 32u + (face >> 1) * 16u;
-                        const uint32_t rmax = py0 < fh ? std::min(16u, fh - py0) : 0u;
-                        for (uint32_t r = 0; r < rmax; r++) {
-                            const uint32_t* src = tile + face * 256u + r * 16u;
-                            const uint32_t dy = dout.flip_y ? (fh - 1u - (py0 + r)) : (py0 + r);
-                            uint8_t* dst = dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride + static_cast<size_t>(px) * 4u;
-                            if (cflags == 0u) {
-                                std::memcpy(dst, src, static_cast<size_t>(count) * 4u);
-                            } else {
-                                uint32_t* out32 = reinterpret_cast<uint32_t*>(dst);
-                                if (swap_rb) {
+                    if (is_f16) {
+                        const uint32_t ba_rank = (mask & 2u) ? 2u : 1u;
+                        const uint32_t* tile_ba = &raw[(static_cast<size_t>(block) * planes + ba_rank) * kTileWords];
+                        const bool opq16 = (cflags & 2u) != 0u;
+                        for (uint32_t face = 0; face < 4; face++) {
+                            const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
+                            if (px >= fw) continue;
+                            const uint32_t count = std::min(16u, fw - px);
+                            const uint32_t py0 = static_cast<uint32_t>(ty) * 32u + (face >> 1) * 16u;
+                            const uint32_t rmax = py0 < fh ? std::min(16u, fh - py0) : 0u;
+                            for (uint32_t r = 0; r < rmax; r++) {
+                                const uint32_t* src_rg = tile + face * 256u + r * 16u;
+                                const uint32_t* src_ba = tile_ba + face * 256u + r * 16u;
+                                const uint32_t dy = dout.flip_y ? (fh - 1u - (py0 + r)) : (py0 + r);
+                                uint32_t* out32 = reinterpret_cast<uint32_t*>(
+                                    dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride + static_cast<size_t>(px) * 8u);
+                                if (cflags == 0u) {
                                     for (uint32_t i = 0; i < count; i++) {
-                                        const uint32_t c = src[i];
-                                        out32[i] = ((c & 0xffu) << 16) | (c & 0xff00u) | ((c >> 16) & 0xffu) | (c & 0xff000000u) | opaque;
+                                        out32[2 * i + 0] = src_rg[i];
+                                        out32[2 * i + 1] = src_ba[i];
                                     }
                                 } else {
-                                    for (uint32_t i = 0; i < count; i++) out32[i] = src[i] | opaque;
+                                    for (uint32_t i = 0; i < count; i++) {
+                                        uint32_t rg = src_rg[i], ba = src_ba[i];
+                                        if (swap_rb) {
+                                            const uint32_t rv = rg & 0xFFFFu, gv = rg >> 16, bv = ba & 0xFFFFu, av = ba >> 16;
+                                            rg = bv | (gv << 16);
+                                            ba = rv | (av << 16);
+                                        }
+                                        if (opq16) ba = (ba & 0xFFFFu) | (0x3C00u << 16);
+                                        out32[2 * i + 0] = rg;
+                                        out32[2 * i + 1] = ba;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (uint32_t face = 0; face < 4; face++) {
+                            const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
+                            if (px >= fw) continue;
+                            const uint32_t count = std::min(16u, fw - px);
+                            const uint32_t py0 = static_cast<uint32_t>(ty) * 32u + (face >> 1) * 16u;
+                            const uint32_t rmax = py0 < fh ? std::min(16u, fh - py0) : 0u;
+                            for (uint32_t r = 0; r < rmax; r++) {
+                                const uint32_t* src = tile + face * 256u + r * 16u;
+                                const uint32_t dy = dout.flip_y ? (fh - 1u - (py0 + r)) : (py0 + r);
+                                uint8_t* dst = dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride + static_cast<size_t>(px) * 4u;
+                                if (cflags == 0u) {
+                                    std::memcpy(dst, src, static_cast<size_t>(count) * 4u);
+                                } else {
+                                    uint32_t* out32 = reinterpret_cast<uint32_t*>(dst);
+                                    if (swap_rb) {
+                                        for (uint32_t i = 0; i < count; i++) {
+                                            const uint32_t c = src[i];
+                                            out32[i] = ((c & 0xffu) << 16) | (c & 0xff00u) | ((c >> 16) & 0xffu) | (c & 0xff000000u) | opaque;
+                                        }
+                                    } else {
+                                        for (uint32_t i = 0; i < count; i++) out32[i] = src[i] | opaque;
+                                    }
                                 }
                             }
                         }
@@ -1076,6 +1163,8 @@ DeviceFrame TensixRenderer::render_impl(
                         std::memcpy(&fb.plane[bit - 2][idx], src, 64);   // G -> plane[1], B -> plane[2]
                     } else if (bit == 1) {
                         std::memcpy(&fb.depth[idx], src, 64);
+                    } else if (is_f16 && bit == 2) {
+                        std::memcpy(&fb.color_hi[idx], src, 64);
                     } else {
                         for (uint32_t i = 0; i < 16; i++) {
                             float id;

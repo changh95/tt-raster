@@ -89,10 +89,14 @@ typedef struct {
     float const_color[4];
 } ttr_blend_desc;
 
-/* Optional per-draw state setters (reset to defaults on every ttr_frame_begin):
- *   ttr_frame_set_scissor:    clip subsequent draws strictly to [x, x+w) x [y, y+h) (w==0||h==0 discards draws; full frame resets)
- *   ttr_frame_set_color_mask: 0x0 = depth-only pre-pass (no colour/id writes), 0xF = full RGBA writes
- *   ttr_frame_set_blend_ex:   custom separate RGB/Alpha blend (NULL = use ttr_state::blend) */
+enum { TTR_TARGET_RGBA8 = 0, TTR_TARGET_SRGB8 = 1, TTR_TARGET_RGBA16F = 2 };
+
+/* Optional per-frame / per-draw state setters (reset to defaults on every ttr_frame_begin):
+ *   ttr_frame_set_target_format: TTR_TARGET_RGBA8 (4 B/px), TTR_TARGET_SRGB8 (4 B/px, linear blending), TTR_TARGET_RGBA16F (8 B/px HDR)
+ *   ttr_frame_set_scissor:       clip subsequent draws strictly to [x, x+w) x [y, y+h) (w==0||h==0 discards draws; full frame resets)
+ *   ttr_frame_set_color_mask:    0x0 = depth-only pre-pass (no colour/id writes), 0xF = full RGBA writes
+ *   ttr_frame_set_blend_ex:      custom separate RGB/Alpha blend (NULL = use ttr_state::blend) */
+int ttr_frame_set_target_format(ttr_context* ctx, int format);
 int ttr_frame_set_scissor(ttr_context* ctx, int32_t x, int32_t y, int32_t width, int32_t height);
 int ttr_frame_set_color_mask(ttr_context* ctx, uint32_t mask);
 int ttr_frame_set_blend_ex(ttr_context* ctx, const ttr_blend_desc* desc);
@@ -128,7 +132,11 @@ uint32_t ttr_frame_shader(ttr_context* ctx, const ttr_shader_desc* desc);
  * Returns the 0-based sampler index, or UINT32_MAX on error. */
 enum { TTR_WRAP_REPEAT = 0, TTR_WRAP_CLAMP = 1, TTR_WRAP_MIRROR = 2 };
 enum { TTR_FILTER_NEAREST = 0, TTR_FILTER_LINEAR = 1 };
-enum { TTR_TEX_BORROW = 1 /* caller guarantees `rgba` (tightly packed, 4-byte aligned) stays valid until ttr_frame_end */ };
+enum { TTR_MIP_NONE = 0, TTR_MIP_NEAREST = 1, TTR_MIP_LINEAR = 2 };
+enum {
+    TTR_TEX_BORROW = 1, /* caller guarantees `rgba` (tightly packed, 4-byte aligned) stays valid until ttr_frame_end */
+    TTR_TEX_SRGB = 2    /* decode RGB channels from sRGB to linear before filtering (alpha stays linear) */
+};
 typedef struct {
     uint32_t width, height;
     uint32_t stride_bytes;   /* 0 = width * 4 */
@@ -136,9 +144,17 @@ typedef struct {
     uint32_t filter;         /* TTR_FILTER_* */
     const uint8_t* rgba;     /* R, G, B, A bytes in memory order, row-major top-to-bottom */
     uint64_t cache_key;      /* optional persistent key (0 to compute from pixels) */
-    uint32_t flags;          /* 0 or TTR_TEX_BORROW */
+    uint32_t flags;          /* bitmask of TTR_TEX_* */
 } ttr_texture_desc;
+typedef struct {
+    uint32_t mip_filter;                 /* TTR_MIP_* */
+    float min_lod, max_lod, lod_bias;
+    uint32_t n_levels;                   /* total mip levels including level 0 (1..TTR_MAX_MIP_LEVELS) */
+    const uint8_t* const* level_rgba;    /* array of n_levels pointers (level 0..n_levels-1) */
+    const uint32_t* level_strides;       /* optional array of n_levels row strides in bytes (NULL = tight) */
+} ttr_texture_mips_desc;
 uint32_t ttr_frame_texture(ttr_context* ctx, const ttr_texture_desc* desc);
+uint32_t ttr_frame_texture_mips(ttr_context* ctx, const ttr_texture_desc* desc, const ttr_texture_mips_desc* mips);
 /* verts: 3 per triangle (position, depth and rhw; the colour is not used). attrs: n_triangles * 3 * num_inputs floats.
  * cull and state as in ttr_frame_triangles. */
 int ttr_frame_triangles_shaded(

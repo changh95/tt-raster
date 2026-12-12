@@ -24,6 +24,7 @@ constexpr uint32_t kRegBase = 64;   // Dest slot 2 (kSlotG * 32)
 constexpr uint32_t kKillReg = kMaxRegs;
 constexpr uint32_t kTmpA = kKillReg + 1;
 constexpr uint32_t kTmpB = kKillReg + 2;
+constexpr uint32_t kTmpC = kKillReg + 3;
 constexpr uint32_t kPairStride = 31;
 
 // Native Blackhole .ttinsn encoding: rotate-left-by-2 of TT_OP(opcode, args).
@@ -347,6 +348,22 @@ std::vector<uint32_t> compile_x1(const ShaderProgram& p) {
             if (reaching[n][k] >= 0) last_use[static_cast<size_t>(reaching[n][k])] = static_cast<int32_t>(n);
         }
         if (op == kOpTex) {
+            const uint32_t fl = instr_flags(in[0]);
+            if (fl & (kFlagTexLod | kFlagTexBias)) {
+                const uint32_t lw = in[3] >> 4;
+                if (lw & kSrcConst) {
+                    const uint32_t ci = lw & kSrcIndexMask;
+                    if (ci < n_consts) {
+                        if (c_first[ci] < 0) c_first[ci] = static_cast<int32_t>(n);
+                        c_last[ci] = static_cast<int32_t>(n);
+                        c_uses[ci]++;
+                    }
+                } else {
+                    const uint32_t r = lw & kSrcIndexMask;
+                    reaching[n][2] = r < def_of.size() ? def_of[r] : -1;
+                    if (reaching[n][2] >= 0) last_use[static_cast<size_t>(reaching[n][2])] = static_cast<int32_t>(n);
+                }
+            }
             for (uint32_t c = 0; c < 4 && instr_dst(in[0]) + c < def_of.size(); c++) {
                 def_of[instr_dst(in[0]) + c] = -1;
             }
@@ -509,11 +526,41 @@ std::vector<uint32_t> compile_x1(const ShaderProgram& p) {
 
         if (is_helper_op(op)) {
             if (op == kOpTex) {
+                const uint32_t fl = instr_flags(in[0]);
+                const uint32_t tex_mode = (fl & kFlagTexLod) ? 1u : (fl & kFlagTexBias) ? 2u : 0u;
                 const uint32_t u = load_src(0);
                 em.sfpstore(u, kTmpA);
                 const uint32_t v = load_src(1);
                 em.sfpstore(v, kTmpB);
-                const uint32_t op_arg = 7u | ((in[3] & 0xFFu) << 8) | (sat ? (1u << 16) : 0u);
+                if (tex_mode != 0u) {
+                    const uint32_t lw = in[3] >> 4;
+                    const uint32_t t = req_lreg();
+                    const bool has_abs = (lw & kSrcAbs) != 0;
+                    const bool has_neg = (lw & kSrcNeg) != 0;
+                    if (lw & kSrcConst) {
+                        const uint32_t ci = lw & kSrcIndexMask;
+                        if (ci < n_consts && const_lreg[ci] >= 0) {
+                            const uint32_t src = static_cast<uint32_t>(const_lreg[ci]);
+                            if (has_abs) { em.sfpabs(src, t); if (has_neg) em.sfpmov(t, t, 1u); }
+                            else if (has_neg) em.sfpmov(src, t, 1u);
+                            else em.sfpmov(src, t, 0u);
+                        } else {
+                            em.load_f32(t, const_bits_with_mods(p, lw));
+                        }
+                    } else if (reaching[n][2] >= 0 && val_lreg[static_cast<size_t>(reaching[n][2])] >= 0) {
+                        const uint32_t src = static_cast<uint32_t>(val_lreg[static_cast<size_t>(reaching[n][2])]);
+                        if (has_abs) { em.sfpabs(src, t); if (has_neg) em.sfpmov(t, t, 1u); }
+                        else if (has_neg) em.sfpmov(src, t, 1u);
+                        else em.sfpmov(src, t, 0u);
+                    } else {
+                        em.sfpload(t, lw & kSrcIndexMask);
+                        if (has_abs) em.sfpabs(t, t);
+                        if (has_neg) em.sfpmov(t, t, 1u);
+                    }
+                    em.sfpstore(t, kTmpC);
+                }
+                const uint32_t samp = in[3] & 0xFu;
+                const uint32_t op_arg = 7u | (samp << 8) | (tex_mode << 12) | (sat ? (1u << 16) : 0u);
                 em.emit_raw(rv_addi(10, 8, 0));                                   // mv a0, s0 (const ShTri*)
                 rv_emit_u32(em.code, 11, op_arg);                                 // li a1, op_arg
                 em.emit_raw(rv_addi(12, 0, static_cast<int32_t>(dst_reg)));       // li a2, dst_reg

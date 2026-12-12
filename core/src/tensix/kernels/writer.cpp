@@ -70,8 +70,8 @@ void kernel_main() {
     const uint32_t mbx_addr = get_write_ptr(cb_tex_mbx);
     volatile uint32_t* mbx = reinterpret_cast<volatile uint32_t*>(mbx_addr);
 
-    // Read page 0 of tex_buf_ (TexDesc[16]) into L1 cache slot 0 temporarily, copy into both
-    // mbx[kTexMbxDescs..] (for TRISC1) and private 2-cycle local-RAM `descs[]` (for NCRISC).
+    // Read page 0 of tex_buf_ (TexDesc[16] + TexLodParams[16] + MipTable[16][12]) into L1 cache slot 0 temporarily,
+    // copy into mbx (readable by both NCRISC and TRISC1) and private 2-cycle local-RAM `descs[]` (level 0 fast path).
     noc_async_read_page(0, tex, cache_base);
     noc_async_read_barrier();
     const volatile uint32_t* src_td = reinterpret_cast<const volatile uint32_t*>(cache_base);
@@ -88,6 +88,12 @@ void kernel_main() {
         descs[s].wrap_s = src_td[o + kTdWrapS];
         descs[s].wrap_t = src_td[o + kTdWrapT];
         descs[s].filter = src_td[o + kTdFilter];
+    }
+    for (uint32_t i = 0; i < kTexMaxSamplers * 3u; i++) {
+        mbx[kTexMbxLodParams + i] = src_td[kTexPageLodParams + i];
+    }
+    for (uint32_t i = 0; i < kTexMaxSamplers * kTexMaxMips * 2u; i++) {
+        mbx[kTexMbxMips + i] = src_td[kTexPageMips + i];
     }
     mbx[kTexMbxCmd] = 0u;
     asm volatile("fence" ::: "memory");
@@ -126,13 +132,22 @@ void kernel_main() {
                 break;
             }
             if (cmd == 1u) {
-                const uint32_t samp = mbx[kTexMbxSampler];
+                const uint32_t samp = mbx[kTexMbxSampler] & (kTexMaxSamplers - 1u);
                 const uint32_t filt = mbx[kTexMbxFilter];
-                const TexDescLocal& td = descs[samp & (kTexMaxSamplers - 1u)];
-                const int32_t W = td.width;
-                const int32_t H = td.height;
-                const uint32_t tx_stride = td.tiles_x;
-                const uint32_t base_pg = td.base_page;
+                const uint32_t mip = mbx[kTexMbxMip];
+                const TexDescLocal& td = descs[samp];
+                int32_t W = td.width;
+                int32_t H = td.height;
+                uint32_t tx_stride = td.tiles_x;
+                uint32_t base_pg = td.base_page;
+                if (mip > 0u && mip < kTexMaxMips) {
+                    const uint32_t mo = kTexMbxMips + (samp * kTexMaxMips + mip) * 2u;
+                    base_pg = mbx[mo + 0];
+                    const uint32_t packed_wh = mbx[mo + 1];
+                    W = static_cast<int32_t>(packed_wh & 0xFFFu);
+                    H = static_cast<int32_t>((packed_wh >> 12) & 0xFFFu);
+                    tx_stride = packed_wh >> 24;
+                }
                 const uint32_t ws = td.wrap_s;
                 const uint32_t wt = td.wrap_t;
                 const uint32_t* __restrict__ coords = reinterpret_cast<const uint32_t*>(mbx_addr + kTexMbxCoords * 4u);

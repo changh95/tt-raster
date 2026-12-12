@@ -54,8 +54,8 @@ private:
     // Per slot: which tiles of the framebuffer already hold the clear values (so empty tiles need no write).
     struct SlotFill {
         std::vector<uint8_t> clean;
-        static constexpr int kKeyWords = 9;
-        uint32_t key[kKeyWords] = {};   // clear values, plane mask and target size the flags refer to
+        static constexpr int kKeyWords = 11;
+        uint32_t key[kKeyWords] = {};   // clear values, plane mask, target format and target size
         bool valid = false;
     };
     SlotFill fill_[kRenderSlots];

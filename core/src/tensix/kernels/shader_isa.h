@@ -47,6 +47,7 @@ constexpr uint32_t kMaxConsts = 1024;      // scalars in the constant table
 constexpr uint32_t kMaxInstructions = 1024;
 constexpr uint32_t kMaxInputs = 32;        // varying components (eight vec4)
 constexpr uint32_t kMaxTextures = 16;      // 2D RGBA8 texture samplers per frame
+constexpr uint32_t kMaxMipLevels = 12;     // mip levels 0..11 (up to 2048 -> 1)
 constexpr uint32_t kInstrWords = 4;
 
 enum TexWrap : uint32_t {
@@ -58,6 +59,12 @@ enum TexWrap : uint32_t {
 enum TexFilter : uint32_t {
     kFilterNearest = 0,
     kFilterLinear = 1,
+};
+
+enum TexMipFilter : uint32_t {
+    kMipNone = 0,
+    kMipNearest = 1,
+    kMipLinear = 2,
 };
 
 enum Op : uint32_t {
@@ -89,6 +96,8 @@ enum Op : uint32_t {
 };
 
 constexpr uint32_t kFlagSat = 1u;
+constexpr uint32_t kFlagTexLod = 2u;   // kOpTex: w[3] = sampler | (lod_operand << 4) (explicit LOD / TXL)
+constexpr uint32_t kFlagTexBias = 4u;  // kOpTex: w[3] = sampler | (bias_operand << 4) (LOD bias / TXB)
 
 constexpr uint32_t kSrcIndexMask = 0xFFFu;
 constexpr uint32_t kSrcConst = 1u << 12;

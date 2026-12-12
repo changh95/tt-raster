@@ -43,6 +43,8 @@ enum {
 };
 
 #define TTR_FLAG_SAT 1u        /* clamp the result to [0, 1] (NaN gives 0) */
+#define TTR_FLAG_TEX_LOD 2u    /* TTR_OP_TEX: w[3] = sampler | (lod_operand << 4) (TXL) */
+#define TTR_FLAG_TEX_BIAS 4u   /* TTR_OP_TEX: w[3] = sampler | (bias_operand << 4) (TXB) */
 #define TTR_SRC_INDEX_MASK 0xFFFu
 #define TTR_SRC_CONST (1u << 12)
 #define TTR_SRC_NEG (1u << 13)
@@ -53,6 +55,7 @@ enum {
 #define TTR_MAX_INSTRUCTIONS 1024
 #define TTR_MAX_INPUTS 32
 #define TTR_MAX_TEXTURES 16
+#define TTR_MAX_MIP_LEVELS 12
 #define TTR_INSTR_WORDS 4
 
 #endif

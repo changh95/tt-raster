@@ -109,10 +109,22 @@ std::vector<uint8_t> encode_frame(const Frame& f) {
         w.put<uint32_t>(tex.height);
         w.put<uint32_t>(tex.wrap_s);
         w.put<uint32_t>(tex.wrap_t);
-        w.put<uint32_t>(tex.filter);
+        const uint32_t extra_mips = static_cast<uint32_t>(std::min<size_t>(tex.mips.size(), shader::kMaxMipLevels - 1u));
+        w.put<uint32_t>(tex.filter | (tex.srgb ? 0x10000u : 0u) | ((tex.mip_filter & 3u) << 17) | (extra_mips << 20));
         w.put<uint64_t>(tex.cache_key);
         w.put<uint64_t>(tex.pixel_count());
         w.put_array(tex.data(), tex.pixel_count());
+        if (extra_mips > 0u) {
+            w.put<float>(tex.min_lod);
+            w.put<float>(tex.max_lod);
+            w.put<float>(tex.lod_bias);
+            for (uint32_t m = 0; m < extra_mips; m++) {
+                w.put<uint32_t>(tex.mips[m].width);
+                w.put<uint32_t>(tex.mips[m].height);
+                w.put<uint64_t>(tex.mips[m].pixel_count());
+                w.put_array(tex.mips[m].data(), tex.mips[m].pixel_count());
+            }
+        }
     }
     w.put<uint64_t>(f.blends.size());
     for (const BlendDesc& b : f.blends) {
@@ -220,17 +232,41 @@ bool decode_frame(const uint8_t* data, size_t size, Frame* out, std::string* err
             tex.height = r.get<uint32_t>();
             tex.wrap_s = r.get<uint32_t>();
             tex.wrap_t = r.get<uint32_t>();
-            tex.filter = r.get<uint32_t>();
+            const uint32_t filt_raw = r.get<uint32_t>();
+            tex.filter = filt_raw & 0xFFFFu;
+            tex.srgb = (filt_raw & 0x10000u) != 0u;
+            tex.mip_filter = (filt_raw >> 17) & 3u;
+            const uint32_t extra_mips = (filt_raw >> 20) & 0xFu;
             tex.cache_key = r.get<uint64_t>();
             const uint64_t np = r.count(4);
             if (!r.ok || tex.width == 0 || tex.height == 0 || tex.width > static_cast<uint32_t>(kMaxTargetSize) ||
                 tex.height > static_cast<uint32_t>(kMaxTargetSize) || tex.wrap_s > shader::kWrapMirror ||
                 tex.wrap_t > shader::kWrapMirror || tex.filter > shader::kFilterLinear ||
+                tex.mip_filter > shader::kMipLinear || extra_mips >= shader::kMaxMipLevels ||
                 np != static_cast<uint64_t>(tex.width) * tex.height) {
                 return fail("bad texture");
             }
             tex.pixels.resize(np);
             r.get_array(tex.pixels.data(), np);
+            if (extra_mips > 0u) {
+                tex.min_lod = r.get<float>();
+                tex.max_lod = r.get<float>();
+                tex.lod_bias = r.get<float>();
+                tex.mips.resize(extra_mips);
+                for (uint32_t m = 0; m < extra_mips; m++) {
+                    tex.mips[m].width = r.get<uint32_t>();
+                    tex.mips[m].height = r.get<uint32_t>();
+                    const uint64_t mnp = r.count(4);
+                    if (!r.ok || tex.mips[m].width == 0 || tex.mips[m].height == 0 ||
+                        tex.mips[m].width > static_cast<uint32_t>(kMaxTargetSize) ||
+                        tex.mips[m].height > static_cast<uint32_t>(kMaxTargetSize) ||
+                        mnp != static_cast<uint64_t>(tex.mips[m].width) * tex.mips[m].height) {
+                        return fail("bad texture mip");
+                    }
+                    tex.mips[m].pixels.resize(mnp);
+                    r.get_array(tex.mips[m].pixels.data(), mnp);
+                }
+            }
         }
     }
     if (r.left > 0) {
@@ -272,6 +308,7 @@ std::vector<uint8_t> encode_reply(const Framebuffer& fb, const std::string& repo
     for (const auto& p : fb.plane) put(p);
     w.put<uint32_t>(static_cast<uint32_t>(report.size()));
     w.put_array(report.data(), report.size());
+    if (!fb.color_hi.empty()) put(fb.color_hi);
     return std::move(w.buf);
 }
 
@@ -305,6 +342,7 @@ bool decode_reply(const uint8_t* data, size_t size, Framebuffer* out, std::strin
     } else {
         r.ok = false;
     }
+    if (r.ok && r.left > 0) get(fb.color_hi);
     if (!r.ok || !good || r.left != 0) return fail("malformed reply");
     *out = std::move(fb);
     if (report != nullptr) *report = std::move(rep);

@@ -47,4 +47,7 @@ if(TT_RASTER_BUILD_DEVICE)
 
     add_executable(ttr_wave1_test ttr_wave1_test.cpp)
     target_link_libraries(ttr_wave1_test PRIVATE ttraster_tensix ttraster)
+
+    add_executable(ttr_wave2_test ttr_wave2_test.cpp)
+    target_link_libraries(ttr_wave2_test PRIVATE ttraster_tensix ttraster)
 endif()

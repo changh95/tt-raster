@@ -91,9 +91,11 @@ typedef struct {
    int32_t fragcoord_reg;
 } ttr_shader_desc;
 
+enum { TTR_TARGET_RGBA8 = 0, TTR_TARGET_SRGB8 = 1, TTR_TARGET_RGBA16F = 2 };
 enum { TTR_WRAP_REPEAT = 0, TTR_WRAP_CLAMP = 1, TTR_WRAP_MIRROR = 2 };
 enum { TTR_FILTER_NEAREST = 0, TTR_FILTER_LINEAR = 1 };
-enum { TTR_TEX_BORROW = 1 };
+enum { TTR_MIP_NONE = 0, TTR_MIP_NEAREST = 1, TTR_MIP_LINEAR = 2 };
+enum { TTR_TEX_BORROW = 1, TTR_TEX_SRGB = 2 };
 typedef struct {
    uint32_t width, height, stride_bytes;
    uint32_t wrap_s, wrap_t, filter;
@@ -101,17 +103,26 @@ typedef struct {
    uint64_t cache_key;
    uint32_t flags;
 } ttr_texture_desc;
+typedef struct {
+   uint32_t mip_filter;
+   float min_lod, max_lod, lod_bias;
+   uint32_t n_levels;
+   const uint8_t *const *level_rgba;
+   const uint32_t *level_strides;
+} ttr_texture_mips_desc;
 
 struct ttr_api {
    void *(*context_create)(const char *backend, uint32_t n_chips);
    void (*context_destroy)(void *ctx);
    int (*frame_begin)(void *ctx, uint32_t w, uint32_t h, const float clear_color[4], float clear_depth, int depth_func);
+   int (*frame_set_target_format)(void *ctx, int format);
    int (*frame_set_scissor)(void *ctx, int32_t x, int32_t y, int32_t w, int32_t h);
    int (*frame_set_color_mask)(void *ctx, uint32_t mask);
    int (*frame_set_blend_ex)(void *ctx, const ttr_blend_desc *desc);
    int (*frame_triangles)(void *ctx, const ttr_vertex *verts, uint32_t n, int shading, int cull, const ttr_state *state);
    uint32_t (*frame_shader)(void *ctx, const ttr_shader_desc *desc);
    uint32_t (*frame_texture)(void *ctx, const ttr_texture_desc *desc);
+   uint32_t (*frame_texture_mips)(void *ctx, const ttr_texture_desc *desc, const ttr_texture_mips_desc *mips);
    int (*frame_triangles_shaded)(void *ctx, const ttr_vertex *verts, uint32_t n, uint32_t shader, const float *attrs,
                                  int perspective, int cull, const ttr_state *state);
    int (*frame_end_depth)(void *ctx, uint8_t *rgba, uint32_t stride, uint32_t color_flags, const ttr_depth_target *depth, int flip_y);
@@ -127,18 +138,26 @@ struct lp_vk_tex_loc {
 struct lp_resolved_tex {
    const uint8_t *pixels;
    uint32_t width, height, stride;
-   unsigned r_shift;
-   bool has_alpha;
-   uint32_t wrap_s, wrap_t, filter;
+   uint8_t bpp;             /* 1, 2 or 4 bytes per texel */
+   uint8_t eff_src[4];      /* per RGBA output channel: 0..3 = byte offset in texel, 4 = 0x00, 5 = 0xFF */
+   bool srgb;
+   uint32_t wrap_s, wrap_t, filter, mip_filter;
+   float min_lod, max_lod, lod_bias;
+   uint32_t n_levels;
+   const uint8_t *level_pixels[TTR_MAX_MIP_LEVELS];
+   uint32_t level_strides[TTR_MAX_MIP_LEVELS];
    struct pipe_resource *res;
 };
 
 struct lp_frame_tex_entry {
    const uint8_t *pixels;
    uint32_t width, height, stride;
-   unsigned r_shift;
-   bool has_alpha;
-   uint32_t wrap_s, wrap_t, filter;
+   uint8_t bpp;
+   uint8_t eff_src[4];
+   bool srgb;
+   uint32_t wrap_s, wrap_t, filter, mip_filter;
+   float min_lod, max_lod, lod_bias;
+   uint32_t n_levels;
    struct pipe_resource *res;
    uint32_t frame_id;
 };
@@ -248,12 +267,14 @@ load_api(struct lp_tensix *t, const char *path)
    LOAD(context_create, "ttr_context_create")
    LOAD(context_destroy, "ttr_context_destroy")
    LOAD(frame_begin, "ttr_frame_begin")
+   LOAD(frame_set_target_format, "ttr_frame_set_target_format")
    LOAD(frame_set_scissor, "ttr_frame_set_scissor")
    LOAD(frame_set_color_mask, "ttr_frame_set_color_mask")
    LOAD(frame_set_blend_ex, "ttr_frame_set_blend_ex")
    LOAD(frame_triangles, "ttr_frame_triangles")
    LOAD(frame_shader, "ttr_frame_shader")
    LOAD(frame_texture, "ttr_frame_texture")
+   LOAD(frame_texture_mips, "ttr_frame_texture_mips")
    LOAD(frame_triangles_shaded, "ttr_frame_triangles_shaded")
    LOAD(frame_end_depth, "ttr_frame_end_depth")
    LOAD(last_error, "ttr_last_error")
@@ -322,20 +343,35 @@ lp_tensix_destroy(struct lp_tensix *t)
 /* ---- what the offload can do --------------------------------------------------------------------------------- */
 
 static bool
-color_format_ok(enum pipe_format f, unsigned *r_shift, bool *has_alpha)
+color_format_ok(enum pipe_format f, unsigned *r_shift, bool *has_alpha, int *target_fmt)
 {
    switch (f) {
    case PIPE_FORMAT_R8G8B8A8_UNORM:
-      *r_shift = 0, *has_alpha = true;
+      *r_shift = 0, *has_alpha = true, *target_fmt = TTR_TARGET_RGBA8;
       return true;
    case PIPE_FORMAT_R8G8B8X8_UNORM:
-      *r_shift = 0, *has_alpha = false;
+      *r_shift = 0, *has_alpha = false, *target_fmt = TTR_TARGET_RGBA8;
       return true;
    case PIPE_FORMAT_B8G8R8A8_UNORM:
-      *r_shift = 16, *has_alpha = true;
+      *r_shift = 16, *has_alpha = true, *target_fmt = TTR_TARGET_RGBA8;
       return true;
    case PIPE_FORMAT_B8G8R8X8_UNORM:
-      *r_shift = 16, *has_alpha = false;
+      *r_shift = 16, *has_alpha = false, *target_fmt = TTR_TARGET_RGBA8;
+      return true;
+   case PIPE_FORMAT_R8G8B8A8_SRGB:
+      *r_shift = 0, *has_alpha = true, *target_fmt = TTR_TARGET_SRGB8;
+      return true;
+   case PIPE_FORMAT_R8G8B8X8_SRGB:
+      *r_shift = 0, *has_alpha = false, *target_fmt = TTR_TARGET_SRGB8;
+      return true;
+   case PIPE_FORMAT_B8G8R8A8_SRGB:
+      *r_shift = 16, *has_alpha = true, *target_fmt = TTR_TARGET_SRGB8;
+      return true;
+   case PIPE_FORMAT_B8G8R8X8_SRGB:
+      *r_shift = 16, *has_alpha = false, *target_fmt = TTR_TARGET_SRGB8;
+      return true;
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+      *r_shift = 0, *has_alpha = true, *target_fmt = TTR_TARGET_RGBA16F;
       return true;
    default:
       return false;
@@ -371,6 +407,7 @@ framebuffer_ok(const struct llvmpipe_context *lp)
    const struct pipe_framebuffer_state *fb = &lp->framebuffer;
    unsigned rs;
    bool ha;
+   int tfmt;
    const bool has_color = fb->nr_cbufs == 1 && fb->cbufs[0].texture != NULL;
    const bool depth_only = fb->nr_cbufs == 0 && fb->zsbuf.texture != NULL;
    if (!has_color && !depth_only)
@@ -385,7 +422,7 @@ framebuffer_ok(const struct llvmpipe_context *lp)
       if (u_minify(fb->cbufs[0].texture->width0, fb->cbufs[0].level) != fb->width ||
           u_minify(fb->cbufs[0].texture->height0, fb->cbufs[0].level) != fb->height)
          return false;
-      if (!color_format_ok(fb->cbufs[0].format, &rs, &ha))
+      if (!color_format_ok(fb->cbufs[0].format, &rs, &ha, &tfmt))
          return false;
    }
    if (fb->zsbuf.texture) {
@@ -670,11 +707,67 @@ filter_mode_ok(unsigned min_f, unsigned mag_f, uint32_t *out)
    return false;
 }
 
+/* Map an 8-bit UNORM/sRGB texture format + arbitrary view swizzle into {bpp, eff_src[4], srgb}.
+ * eff_src[c]: 0..3 = source byte index within pixel, 4 = constant 0x00, 5 = constant 0xFF. */
 static bool
-tex_swizzle_ok(unsigned r, unsigned g, unsigned b, unsigned a, bool has_alpha)
+tex_format_swizzle_ok(enum pipe_format f, unsigned swz_r, unsigned swz_g, unsigned swz_b, unsigned swz_a,
+                      uint8_t *out_bpp, uint8_t out_eff[4], bool *out_srgb)
 {
-   return r == PIPE_SWIZZLE_X && g == PIPE_SWIZZLE_Y && b == PIPE_SWIZZLE_Z &&
-          (a == PIPE_SWIZZLE_W || (!has_alpha && a == PIPE_SWIZZLE_1));
+   uint8_t bpp = 4;
+   uint8_t ch[4] = {0, 1, 2, 3};   /* logical R, G, B, A source byte or 4=0, 5=255 */
+   bool srgb = false;
+   bool ch_is_srgb[4] = {false, false, false, false};
+   switch (f) {
+   case PIPE_FORMAT_R8G8B8A8_UNORM: bpp = 4; break;
+   case PIPE_FORMAT_R8G8B8X8_UNORM: bpp = 4; ch[3] = 5; break;
+   case PIPE_FORMAT_B8G8R8A8_UNORM: bpp = 4; ch[0] = 2; ch[2] = 0; break;
+   case PIPE_FORMAT_B8G8R8X8_UNORM: bpp = 4; ch[0] = 2; ch[2] = 0; ch[3] = 5; break;
+   case PIPE_FORMAT_A8B8G8R8_UNORM: bpp = 4; ch[0] = 3; ch[1] = 2; ch[2] = 1; ch[3] = 0; break;
+   case PIPE_FORMAT_X8B8G8R8_UNORM: bpp = 4; ch[0] = 3; ch[1] = 2; ch[2] = 1; ch[3] = 5; break;
+   case PIPE_FORMAT_A8R8G8B8_UNORM: bpp = 4; ch[0] = 1; ch[1] = 2; ch[2] = 3; ch[3] = 0; break;
+   case PIPE_FORMAT_X8R8G8B8_UNORM: bpp = 4; ch[0] = 1; ch[1] = 2; ch[2] = 3; ch[3] = 5; break;
+   case PIPE_FORMAT_R8G8B8A8_SRGB:  bpp = 4; srgb = true; ch_is_srgb[0] = ch_is_srgb[1] = ch_is_srgb[2] = true; break;
+   case PIPE_FORMAT_R8G8B8X8_SRGB:  bpp = 4; ch[3] = 5; srgb = true; ch_is_srgb[0] = ch_is_srgb[1] = ch_is_srgb[2] = true; break;
+   case PIPE_FORMAT_B8G8R8A8_SRGB:  bpp = 4; ch[0] = 2; ch[2] = 0; srgb = true; ch_is_srgb[0] = ch_is_srgb[1] = ch_is_srgb[2] = true; break;
+   case PIPE_FORMAT_B8G8R8X8_SRGB:  bpp = 4; ch[0] = 2; ch[2] = 0; ch[3] = 5; srgb = true; ch_is_srgb[0] = ch_is_srgb[1] = ch_is_srgb[2] = true; break;
+   case PIPE_FORMAT_A8B8G8R8_SRGB:  bpp = 4; ch[0] = 3; ch[1] = 2; ch[2] = 1; ch[3] = 0; srgb = true; ch_is_srgb[0] = ch_is_srgb[1] = ch_is_srgb[2] = true; break;
+   case PIPE_FORMAT_X8B8G8R8_SRGB:  bpp = 4; ch[0] = 3; ch[1] = 2; ch[2] = 1; ch[3] = 5; srgb = true; ch_is_srgb[0] = ch_is_srgb[1] = ch_is_srgb[2] = true; break;
+   case PIPE_FORMAT_A8R8G8B8_SRGB:  bpp = 4; ch[0] = 1; ch[1] = 2; ch[2] = 3; ch[3] = 0; srgb = true; ch_is_srgb[0] = ch_is_srgb[1] = ch_is_srgb[2] = true; break;
+   case PIPE_FORMAT_X8R8G8B8_SRGB:  bpp = 4; ch[0] = 1; ch[1] = 2; ch[2] = 3; ch[3] = 5; srgb = true; ch_is_srgb[0] = ch_is_srgb[1] = ch_is_srgb[2] = true; break;
+   case PIPE_FORMAT_R8_UNORM:       bpp = 1; ch[0] = 0; ch[1] = 4; ch[2] = 4; ch[3] = 5; break;
+   case PIPE_FORMAT_R8_SRGB:        bpp = 1; ch[0] = 0; ch[1] = 4; ch[2] = 4; ch[3] = 5; srgb = true; ch_is_srgb[0] = true; break;
+   case PIPE_FORMAT_R8G8_UNORM:     bpp = 2; ch[0] = 0; ch[1] = 1; ch[2] = 4; ch[3] = 5; break;
+   case PIPE_FORMAT_R8G8_SRGB:      bpp = 2; ch[0] = 0; ch[1] = 1; ch[2] = 4; ch[3] = 5; srgb = true; ch_is_srgb[0] = ch_is_srgb[1] = true; break;
+   case PIPE_FORMAT_A8_UNORM:       bpp = 1; ch[0] = 4; ch[1] = 4; ch[2] = 4; ch[3] = 0; break;
+   case PIPE_FORMAT_L8_UNORM:       bpp = 1; ch[0] = 0; ch[1] = 0; ch[2] = 0; ch[3] = 5; break;
+   case PIPE_FORMAT_L8A8_UNORM:     bpp = 2; ch[0] = 0; ch[1] = 0; ch[2] = 0; ch[3] = 1; break;
+   case PIPE_FORMAT_I8_UNORM:       bpp = 1; ch[0] = 0; ch[1] = 0; ch[2] = 0; ch[3] = 0; break;
+   default:
+      return false;
+   }
+   const unsigned swz[4] = {swz_r, swz_g, swz_b, swz_a};
+   for (int c = 0; c < 4; c++) {
+      uint8_t src;
+      bool src_srgb = false;
+      switch (swz[c]) {
+      case PIPE_SWIZZLE_X: src = ch[0]; src_srgb = ch_is_srgb[0]; break;
+      case PIPE_SWIZZLE_Y: src = ch[1]; src_srgb = ch_is_srgb[1]; break;
+      case PIPE_SWIZZLE_Z: src = ch[2]; src_srgb = ch_is_srgb[2]; break;
+      case PIPE_SWIZZLE_W: src = ch[3]; src_srgb = ch_is_srgb[3]; break;
+      case PIPE_SWIZZLE_0: src = 4; break;
+      case PIPE_SWIZZLE_1: src = 5; break;
+      default: return false;
+      }
+      /* sRGB textures decode RGB only (0.0 and 1.0 are invariant under sRGB): reject cross-alpha sRGB swizzles. */
+      if (srgb && src < 4) {
+         if (c < 3 && !src_srgb) return false;
+         if (c == 3 && src_srgb) return false;
+      }
+      out_eff[c] = src;
+   }
+   *out_bpp = bpp;
+   *out_srgb = srgb;
+   return true;
 }
 
 static const uint8_t *
@@ -690,6 +783,17 @@ cbuf_ptr_checked(const struct llvmpipe_context *lp, unsigned cb_idx, uint32_t of
    if (cb->buffer)
       return (const uint8_t *)llvmpipe_resource_data(cb->buffer) + cb->buffer_offset + offset;
    return NULL;
+}
+
+static bool
+mip_filter_ok(unsigned mf, uint32_t *out)
+{
+   switch (mf) {
+   case PIPE_TEX_MIPFILTER_NONE: *out = TTR_MIP_NONE; return true;
+   case PIPE_TEX_MIPFILTER_NEAREST: *out = TTR_MIP_NEAREST; return true;
+   case PIPE_TEX_MIPFILTER_LINEAR: *out = TTR_MIP_LINEAR; return true;
+   default: return false;
+   }
 }
 
 static const char *
@@ -721,28 +825,36 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
          if (sampd->sampler_index >= screen->sampler_matrix.sampler_count)
             return "sampler index out of range";
          const struct lp_static_sampler_state *ss = &screen->sampler_matrix.samplers[sampd->sampler_index];
-         unsigned rs = 0;
-         bool has_alpha = true;
-         if (st->target != PIPE_TEXTURE_2D || st->tiled || !color_format_ok(st->format, &rs, &has_alpha) ||
-             !tex_swizzle_ok(st->swizzle_r, st->swizzle_g, st->swizzle_b, st->swizzle_a, has_alpha))
+         if (st->target != PIPE_TEXTURE_2D || st->tiled ||
+             !tex_format_swizzle_ok(st->format, st->swizzle_r, st->swizzle_g, st->swizzle_b, st->swizzle_a,
+                                    &rt->bpp, rt->eff_src, &rt->srgb))
             return "unsupported texture format or target";
-         if (ss->compare_mode || !ss->normalized_coords || ss->aniso > 1 ||
-             (dyn->first_level != dyn->last_level && ss->min_mip_filter != PIPE_TEX_MIPFILTER_NONE))
-            return "unsupported sampler state (compare, mipmap, aniso or unnormalized)";
+         if (ss->compare_mode || !ss->normalized_coords || ss->aniso > 1)
+            return "unsupported sampler state (compare, aniso or unnormalized)";
          if (!wrap_mode_ok(ss->wrap_s, &rt->wrap_s) || !wrap_mode_ok(ss->wrap_t, &rt->wrap_t) ||
-             !filter_mode_ok(ss->min_img_filter, ss->mag_img_filter, &rt->filter))
-            return "unsupported wrap or filter mode";
-         const unsigned lvl = dyn->first_level;
-         const uint32_t tw = u_minify(dyn->width, lvl);
-         const uint32_t th = u_minify(dyn->height, lvl);
+             !filter_mode_ok(ss->min_img_filter, ss->mag_img_filter, &rt->filter) ||
+             !mip_filter_ok(ss->min_mip_filter, &rt->mip_filter))
+            return "unsupported wrap, filter or mip mode";
+         const unsigned first_lvl = dyn->first_level;
+         const unsigned last_lvl = dyn->last_level >= first_lvl ? dyn->last_level : first_lvl;
+         const uint32_t tw = u_minify(dyn->width, first_lvl);
+         const uint32_t th = u_minify(dyn->height, first_lvl);
          if (tw == 0 || th == 0 || tw > 2048 || th > 2048)
             return "texture size out of range";
-         rt->pixels = (const uint8_t *)imgd->texture.base + dyn->mip_offsets[lvl];
+         const uint32_t avail_levels = (rt->mip_filter == TTR_MIP_NONE) ? 1u : (last_lvl - first_lvl + 1u);
+         rt->n_levels = avail_levels > TTR_MAX_MIP_LEVELS ? TTR_MAX_MIP_LEVELS : avail_levels;
+         for (uint32_t l = 0; l < rt->n_levels; l++) {
+            const unsigned ml = first_lvl + l;
+            rt->level_pixels[l] = (const uint8_t *)imgd->texture.base + dyn->mip_offsets[ml];
+            rt->level_strides[l] = dyn->row_stride[ml];
+         }
+         rt->pixels = rt->level_pixels[0];
          rt->width = tw;
          rt->height = th;
-         rt->stride = dyn->row_stride[lvl];
-         rt->r_shift = rs;
-         rt->has_alpha = has_alpha;
+         rt->stride = rt->level_strides[0];
+         rt->min_lod = sampd->jit.min_lod;
+         rt->max_lod = sampd->jit.max_lod;
+         rt->lod_bias = sampd->jit.lod_bias;
          rt->res = NULL;
       } else {
          const unsigned sv_u = prog->sview_unit[k];
@@ -753,33 +865,40 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
          const struct pipe_sampler_state *ss = lp->samplers[MESA_SHADER_FRAGMENT][ss_u];
          if (!sv || !sv->texture || !ss)
             return "unbound texture or sampler";
-         unsigned rs = 0;
-         bool has_alpha = true;
          if (sv->target != PIPE_TEXTURE_2D || sv->texture->nr_samples > 1 ||
              sv->u.tex.first_layer != sv->u.tex.last_layer ||
-             !color_format_ok(sv->format, &rs, &has_alpha) ||
-             !tex_swizzle_ok(sv->swizzle_r, sv->swizzle_g, sv->swizzle_b, sv->swizzle_a, has_alpha))
+             !tex_format_swizzle_ok(sv->format, sv->swizzle_r, sv->swizzle_g, sv->swizzle_b, sv->swizzle_a,
+                                    &rt->bpp, rt->eff_src, &rt->srgb))
             return "unsupported texture format or target";
-         if (ss->compare_mode || ss->unnormalized_coords || ss->max_anisotropy > 1 ||
-             (sv->u.tex.first_level != sv->u.tex.last_level && ss->min_mip_filter != PIPE_TEX_MIPFILTER_NONE))
+         if (ss->compare_mode || ss->unnormalized_coords || ss->max_anisotropy > 1)
             return "unsupported sampler state";
          if (!wrap_mode_ok(ss->wrap_s, &rt->wrap_s) || !wrap_mode_ok(ss->wrap_t, &rt->wrap_t) ||
-             !filter_mode_ok(ss->min_img_filter, ss->mag_img_filter, &rt->filter))
-            return "unsupported wrap or filter mode";
-         const unsigned lvl = sv->u.tex.first_level;
-         const uint32_t tw = u_minify(sv->texture->width0, lvl);
-         const uint32_t th = u_minify(sv->texture->height0, lvl);
+             !filter_mode_ok(ss->min_img_filter, ss->mag_img_filter, &rt->filter) ||
+             !mip_filter_ok(ss->min_mip_filter, &rt->mip_filter))
+            return "unsupported wrap, filter or mip mode";
+         const unsigned first_lvl = sv->u.tex.first_level;
+         const unsigned last_lvl = sv->u.tex.last_level >= first_lvl ? sv->u.tex.last_level : first_lvl;
+         const uint32_t tw = u_minify(sv->texture->width0, first_lvl);
+         const uint32_t th = u_minify(sv->texture->height0, first_lvl);
          if (tw == 0 || th == 0 || tw > 2048 || th > 2048)
             return "texture size out of range";
-         const uint8_t *px = llvmpipe_resource_map(sv->texture, lvl, sv->u.tex.first_layer, LP_TEX_USAGE_READ);
-         if (!px)
-            return "cannot map texture";
-         rt->pixels = px;
+         const uint32_t avail_levels = (rt->mip_filter == TTR_MIP_NONE) ? 1u : (last_lvl - first_lvl + 1u);
+         rt->n_levels = avail_levels > TTR_MAX_MIP_LEVELS ? TTR_MAX_MIP_LEVELS : avail_levels;
+         for (uint32_t l = 0; l < rt->n_levels; l++) {
+            const unsigned ml = first_lvl + l;
+            const uint8_t *px = llvmpipe_resource_map(sv->texture, ml, sv->u.tex.first_layer, LP_TEX_USAGE_READ);
+            if (!px)
+               return "cannot map texture";
+            rt->level_pixels[l] = px;
+            rt->level_strides[l] = llvmpipe_resource_stride(sv->texture, ml);
+         }
+         rt->pixels = rt->level_pixels[0];
          rt->width = tw;
          rt->height = th;
-         rt->stride = llvmpipe_resource_stride(sv->texture, lvl);
-         rt->r_shift = rs;
-         rt->has_alpha = has_alpha;
+         rt->stride = rt->level_strides[0];
+         rt->min_lod = ss->min_lod;
+         rt->max_lod = ss->max_lod;
+         rt->lod_bias = ss->lod_bias;
          rt->res = sv->texture;
       }
    }
@@ -898,7 +1017,8 @@ state_refused(struct lp_tensix *t)
       const struct pipe_rt_blend_state *rt = &b->rt[0];
       unsigned rs = 0;
       bool has_alpha = true;
-      color_format_ok(lp->framebuffer.cbufs[0].format, &rs, &has_alpha);
+      int tfmt = TTR_TARGET_RGBA8;
+      color_format_ok(lp->framebuffer.cbufs[0].format, &rs, &has_alpha, &tfmt);
       bool matched_preset = false;
       if (rt->rgb_func == PIPE_BLEND_ADD && rt->alpha_func == PIPE_BLEND_ADD &&
           rt->rgb_src_factor == rt->alpha_src_factor && rt->rgb_dst_factor == rt->alpha_dst_factor) {
@@ -1149,8 +1269,9 @@ flush_frame(struct lp_tensix *t)
       submit_batch(t);
    unsigned rs = 0;
    bool has_alpha = true;
+   int tfmt = TTR_TARGET_RGBA8;
    const int dfmt = t->zbuf ? depth_target_format(t->zformat) : -1;
-   if ((t->cbuf && !color_format_ok(t->cformat, &rs, &has_alpha)) || (t->zbuf && dfmt < 0)) {
+   if ((t->cbuf && !color_format_ok(t->cformat, &rs, &has_alpha, &tfmt)) || (t->zbuf && dfmt < 0)) {
       fprintf(stderr, "tensix: the surface format is not supported; frame dropped\n");
       return;
    }
@@ -1304,6 +1425,54 @@ depth_from_word(int dfmt, uint32_t w, float *z)
    return (uint32_t)((double)f * max + 0.5) == v;
 }
 
+static float
+lp_srgb_to_lin(float s)
+{
+   return s <= 0.04045f ? s * (1.0f / 12.92f) : powf((s + 0.055f) * (1.0f / 1.055f), 2.4f);
+}
+
+static float
+lp_f16_to_f32(uint16_t h)
+{
+   const uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+   const uint32_t em = (uint32_t)h & 0x7FFFu;
+   uint32_t fb = 0u;
+   if (em >= 0x7C00u) {
+      fb = 0x7F800000u | ((em & 0x03FFu) << 13);
+   } else if (em < 0x0400u) {
+      const uint32_t su = 0x3F000000u | em;
+      float sf;
+      memcpy(&sf, &su, 4);
+      const float v = sf - 0.5f;
+      memcpy(&fb, &v, 4);
+   } else {
+      fb = (em << 13) + 0x38000000u;
+   }
+   fb |= sign;
+   float out;
+   memcpy(&out, &fb, 4);
+   return out;
+}
+
+static bool
+uniform_surface64(const uint8_t *base, size_t stride, unsigned width, unsigned height, uint64_t *value)
+{
+   uint64_t first = 0;
+   for (unsigned y = 0; y < height; y++) {
+      const uint8_t *row = base + (size_t)y * stride;
+      for (unsigned x = 0; x < width; x++) {
+         uint64_t w;
+         memcpy(&w, row + (size_t)x * 8, 8);
+         if (x == 0 && y == 0)
+            first = w;
+         else if (w != first)
+            return false;
+      }
+   }
+   *value = first;
+   return true;
+}
+
 /* The draw about to be set up goes to a frame of its own that starts from what the colour (and depth) surfaces hold, if that is one value
  * everywhere (what a clear leaves; an image clear of Vulkan with loadOp LOAD afterwards does not pass through lp_setup_clear). llvmpipe's
  * own pending work on the surfaces is finished first. */
@@ -1321,9 +1490,10 @@ open_loaded_frame(struct lp_tensix *t)
    }
    unsigned rs = 0;
    bool has_alpha = true;
+   int tfmt = TTR_TARGET_RGBA8;
    const struct pipe_framebuffer_state *fb = &lp->framebuffer;
    const bool has_color = fb->nr_cbufs == 1 && fb->cbufs[0].texture != NULL;
-   if (has_color && !color_format_ok(fb->cbufs[0].format, &rs, &has_alpha))
+   if (has_color && !color_format_ok(fb->cbufs[0].format, &rs, &has_alpha, &tfmt))
       return;
    const int dfmt = fb->zsbuf.texture ? depth_target_format(fb->zsbuf.format) : -1;
    if (fb->zsbuf.texture && dfmt < 0)
@@ -1341,15 +1511,33 @@ open_loaded_frame(struct lp_tensix *t)
    if (has_color) {
       const uint8_t *c = llvmpipe_resource_map(fb->cbufs[0].texture, fb->cbufs[0].level, fb->cbufs[0].first_layer, LP_TEX_USAGE_READ);
       if (c) {
-         uint32_t w;
-         if (uniform_surface(c, llvmpipe_resource_stride(fb->cbufs[0].texture, fb->cbufs[0].level), fb->width, fb->height, 4,
-                             has_alpha ? 0xffffffffu : 0x00ffffffu, &w)) {
-            const uint32_t b[4] = {w & 0xff, (w >> 8) & 0xff, (w >> 16) & 0xff, (w >> 24) & 0xff};
-            color[0] = (float)b[rs == 0 ? 0 : 2] / 255.0f;
-            color[1] = (float)b[1] / 255.0f;
-            color[2] = (float)b[rs == 0 ? 2 : 0] / 255.0f;
-            color[3] = has_alpha ? (float)b[3] / 255.0f : 1.0f;
-            ok = true;
+         const size_t stride = llvmpipe_resource_stride(fb->cbufs[0].texture, fb->cbufs[0].level);
+         if (tfmt == TTR_TARGET_RGBA16F) {
+            uint64_t w64;
+            if (uniform_surface64(c, stride, fb->width, fb->height, &w64)) {
+               uint16_t h[4];
+               memcpy(h, &w64, 8);
+               bool finite = true;
+               for (int i = 0; i < 4; i++) {
+                  color[i] = lp_f16_to_f32(h[i]);
+                  if (!isfinite(color[i])) finite = false;
+               }
+               ok = finite;
+            }
+         } else {
+            uint32_t w;
+            if (uniform_surface(c, stride, fb->width, fb->height, 4,
+                                has_alpha ? 0xffffffffu : 0x00ffffffu, &w)) {
+               const uint32_t b[4] = {w & 0xff, (w >> 8) & 0xff, (w >> 16) & 0xff, (w >> 24) & 0xff};
+               color[0] = (float)b[rs == 0 ? 0 : 2] / 255.0f;
+               color[1] = (float)b[1] / 255.0f;
+               color[2] = (float)b[rs == 0 ? 2 : 0] / 255.0f;
+               color[3] = has_alpha ? (float)b[3] / 255.0f : 1.0f;
+               if (tfmt == TTR_TARGET_SRGB8) {
+                  for (int i = 0; i < 3; i++) color[i] = lp_srgb_to_lin(color[i]);
+               }
+               ok = true;
+            }
          }
          llvmpipe_resource_unmap(fb->cbufs[0].texture, fb->cbufs[0].level, fb->cbufs[0].first_layer);
       }
@@ -1467,8 +1655,10 @@ register_shader(struct lp_tensix *t)
          for (unsigned f = 0; f < t->frame_n_tex; f++) {
             const struct lp_frame_tex_entry *e = &t->frame_tex[f];
             if (e->pixels == rt->pixels && e->width == rt->width && e->height == rt->height && e->stride == rt->stride &&
-                e->r_shift == rt->r_shift && e->has_alpha == rt->has_alpha &&
-                e->wrap_s == rt->wrap_s && e->wrap_t == rt->wrap_t && e->filter == rt->filter) {
+                e->bpp == rt->bpp && memcmp(e->eff_src, rt->eff_src, 4) == 0 && e->srgb == rt->srgb &&
+                e->wrap_s == rt->wrap_s && e->wrap_t == rt->wrap_t && e->filter == rt->filter &&
+                e->mip_filter == rt->mip_filter && e->n_levels == rt->n_levels &&
+                e->min_lod == rt->min_lod && e->max_lod == rt->max_lod && e->lod_bias == rt->lod_bias) {
                found = (int)e->frame_id;
                break;
             }
@@ -1479,48 +1669,84 @@ register_shader(struct lp_tensix *t)
          }
          if (t->frame_n_tex >= TTR_MAX_TEXTURES)
             return "too many textures in frame";
-         const uint8_t *src_rgba = rt->pixels;
-         uint32_t src_stride = rt->stride;
-         if (rt->r_shift != 0 || !rt->has_alpha) {
-            const size_t need = (size_t)rt->width * rt->height * 4u;
-            if (need > t->tex_scratch_cap) {
-               t->tex_scratch = REALLOC(t->tex_scratch, t->tex_scratch_cap, need);
-               t->tex_scratch_cap = need;
+         const bool identity_rgba8 = (rt->bpp == 4 && rt->eff_src[0] == 0 && rt->eff_src[1] == 1 &&
+                                      rt->eff_src[2] == 2 && rt->eff_src[3] == 3);
+         const uint32_t nl = rt->n_levels > 0 ? rt->n_levels : 1u;
+         const uint8_t *lvl_ptrs[TTR_MAX_MIP_LEVELS];
+         uint32_t lvl_strides[TTR_MAX_MIP_LEVELS];
+         bool all_borrow = identity_rgba8;
+         if (identity_rgba8) {
+            uint32_t mw = rt->width, mh = rt->height;
+            for (uint32_t l = 0; l < nl; l++) {
+               lvl_ptrs[l] = rt->level_pixels[l];
+               lvl_strides[l] = rt->level_strides[l];
+               if (lvl_strides[l] != mw * 4u) all_borrow = false;
+               mw = mw > 1u ? mw >> 1 : 1u;
+               mh = mh > 1u ? mh >> 1 : 1u;
             }
-            const uint32_t opaque = rt->has_alpha ? 0u : 0xFF000000u;
-            for (uint32_t y = 0; y < rt->height; y++) {
-               const uint32_t *srow = (const uint32_t *)(rt->pixels + (size_t)y * rt->stride);
-               uint32_t *drow = (uint32_t *)(t->tex_scratch + (size_t)y * rt->width * 4u);
-               if (rt->r_shift != 0) {
-                  for (uint32_t x = 0; x < rt->width; x++) {
-                     const uint32_t c = srow[x];
-                     drow[x] = ((c & 0xffu) << 16) | (c & 0xff00u) | ((c >> 16) & 0xffu) | (c & 0xff000000u) | opaque;
+         } else {
+            size_t total_need = 0;
+            uint32_t mw = rt->width, mh = rt->height;
+            for (uint32_t l = 0; l < nl; l++) {
+               total_need += (size_t)mw * mh * 4u;
+               mw = mw > 1u ? mw >> 1 : 1u;
+               mh = mh > 1u ? mh >> 1 : 1u;
+            }
+            if (total_need > t->tex_scratch_cap) {
+               t->tex_scratch = REALLOC(t->tex_scratch, t->tex_scratch_cap, total_need);
+               t->tex_scratch_cap = total_need;
+            }
+            const uint8_t e0 = rt->eff_src[0], e1 = rt->eff_src[1], e2 = rt->eff_src[2], e3 = rt->eff_src[3];
+            const uint8_t bpp = rt->bpp;
+            size_t off = 0;
+            mw = rt->width; mh = rt->height;
+            for (uint32_t l = 0; l < nl; l++) {
+               uint8_t *dst_base = t->tex_scratch + off;
+               for (uint32_t y = 0; y < mh; y++) {
+                  const uint8_t *srow = rt->level_pixels[l] + (size_t)y * rt->level_strides[l];
+                  uint8_t *drow = dst_base + (size_t)y * mw * 4u;
+                  for (uint32_t x = 0; x < mw; x++) {
+                     const uint8_t *sp = srow + (size_t)x * bpp;
+                     uint8_t *dp = drow + (size_t)x * 4u;
+                     dp[0] = e0 < 4 ? sp[e0] : (e0 == 5 ? 0xFFu : 0x00u);
+                     dp[1] = e1 < 4 ? sp[e1] : (e1 == 5 ? 0xFFu : 0x00u);
+                     dp[2] = e2 < 4 ? sp[e2] : (e2 == 5 ? 0xFFu : 0x00u);
+                     dp[3] = e3 < 4 ? sp[e3] : (e3 == 5 ? 0xFFu : 0x00u);
                   }
-               } else {
-                  for (uint32_t x = 0; x < rt->width; x++) drow[x] = srow[x] | opaque;
                }
+               lvl_ptrs[l] = dst_base;
+               lvl_strides[l] = mw * 4u;
+               off += (size_t)mw * mh * 4u;
+               mw = mw > 1u ? mw >> 1 : 1u;
+               mh = mh > 1u ? mh >> 1 : 1u;
             }
-            src_rgba = t->tex_scratch;
-            src_stride = rt->width * 4u;
          }
-         const uint32_t tflags = (src_rgba == rt->pixels && src_stride == rt->width * 4u) ? TTR_TEX_BORROW : 0u;
-         const ttr_texture_desc td = {rt->width, rt->height, src_stride, rt->wrap_s, rt->wrap_t, rt->filter, src_rgba, 0, tflags};
-         const uint32_t fid = t->api.frame_texture(t->ctx, &td);
+         const uint32_t tflags = (all_borrow ? TTR_TEX_BORROW : 0u) | (rt->srgb ? TTR_TEX_SRGB : 0u);
+         const ttr_texture_desc td = {rt->width, rt->height, lvl_strides[0], rt->wrap_s, rt->wrap_t, rt->filter, lvl_ptrs[0], 0, tflags};
+         uint32_t fid;
+         if (nl > 1u && rt->mip_filter != TTR_MIP_NONE) {
+            const ttr_texture_mips_desc md = {rt->mip_filter, rt->min_lod, rt->max_lod, rt->lod_bias, nl, lvl_ptrs, lvl_strides};
+            fid = t->api.frame_texture_mips(t->ctx, &td, &md);
+         } else {
+            fid = t->api.frame_texture(t->ctx, &td);
+         }
          if (fid == UINT32_MAX)
             return "failed to register texture in frame";
          struct lp_frame_tex_entry *e = &t->frame_tex[t->frame_n_tex++];
          e->pixels = rt->pixels; e->width = rt->width; e->height = rt->height; e->stride = rt->stride;
-         e->r_shift = rt->r_shift; e->has_alpha = rt->has_alpha;
+         e->bpp = rt->bpp; memcpy(e->eff_src, rt->eff_src, 4); e->srgb = rt->srgb;
          e->wrap_s = rt->wrap_s; e->wrap_t = rt->wrap_t; e->filter = rt->filter;
+         e->mip_filter = rt->mip_filter; e->n_levels = rt->n_levels;
+         e->min_lod = rt->min_lod; e->max_lod = rt->max_lod; e->lod_bias = rt->lod_bias;
          e->res = rt->res; e->frame_id = fid;
          map_slot[k] = fid;
       }
       memcpy(patched_code, p->code, p->n_instr * 4 * sizeof(uint32_t));
       for (uint32_t n = 0; n < p->n_instr; n++) {
          if ((patched_code[4 * n] & 0xFFu) == TTR_OP_TEX) {
-            const uint32_t s = patched_code[4 * n + 3];
+            const uint32_t s = patched_code[4 * n + 3] & 0xFu;
             if (s < t->draw_n_tex)
-               patched_code[4 * n + 3] = map_slot[s];
+               patched_code[4 * n + 3] = (patched_code[4 * n + 3] & ~0xFu) | map_slot[s];
          }
       }
       code_ptr = patched_code;
@@ -1552,6 +1778,13 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
          fprintf(stderr, "tensix: frame_begin failed: %s\n", t->api.last_error());
          t->state = FRAME_NONE;
          return false;
+      }
+      if (t->cbuf) {
+         unsigned rs = 0;
+         bool ha = true;
+         int tfmt = TTR_TARGET_RGBA8;
+         if (color_format_ok(t->cformat, &rs, &ha, &tfmt) && tfmt != TTR_TARGET_RGBA8)
+            t->api.frame_set_target_format(t->ctx, tfmt);
       }
       t->state = FRAME_OPEN;
    }

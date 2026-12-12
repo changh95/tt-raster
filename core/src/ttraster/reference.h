@@ -25,7 +25,8 @@ inline constexpr float kDepthAmbiguity = 1.0e-6f;
 
 struct Framebuffer {
     uint32_t width = 0, height = 0;     // padded target size
-    std::vector<uint32_t> color;        // packed RGBA8 (pack_rgba8)
+    std::vector<uint32_t> color;        // packed RGBA8/sRGB8, or RG16F when target_format == Rgba16F
+    std::vector<uint32_t> color_hi;     // packed BA16F when target_format == Rgba16F (empty otherwise)
     std::vector<float> depth;
     std::vector<uint32_t> id;           // 1 + source triangle index of the visible fragment, 0 = clear
     std::vector<uint8_t> cover;         // number of triangles whose edge tests covered the pixel (saturates at 255)
