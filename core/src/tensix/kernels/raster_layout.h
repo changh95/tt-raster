@@ -35,9 +35,10 @@ constexpr uint32_t kFlags = 25;     // uint32 bit flags
 constexpr uint32_t kFlagFlat = 1u;  // colour gradients are zero (flat shaded)
 constexpr uint32_t kFlagFull = 2u;  // every pixel of the tile is inside (informational: the classes say it too)
 constexpr uint32_t kFlagStateful = 8u;    // the triangle has its own depth/blend state: bits below
-constexpr uint32_t kDepthFuncShift = 4;   // 2 bits: 0 LESS, 1 LESS_EQUAL, 2 ALWAYS (matches ttr::DepthFunc)
-constexpr uint32_t kFlagDepthWrite = 1u << 6;
-constexpr uint32_t kBlendShift = 7;       // 3 bits: 0 none, 1 alpha, 2 add, 3 premultiplied, 4 multiply, 5 alpha-add (ttr::BlendMode)
+constexpr uint32_t kDepthFuncShift = 4;   // 3 bits (bits 4..6): 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 GREATER, 4 GEQUAL, 5 EQUAL, 6 NOTEQUAL, 7 NEVER
+constexpr uint32_t kFlagDepthWrite = 1u << 7;
+constexpr uint32_t kBlendShift = 8;       // 5 bits (bits 8..12): 0..5 BlendMode presets, 6..21 custom BlendDesc index (mode - 6)
+constexpr uint32_t kFlagNoColorWrite = 1u << 13;  // depth-only pre-pass: skip colour and id writes
 constexpr uint32_t kFlagPersp = 4u;  // colour planes hold colour * rhw; the plane in kWPlane is rhw (colour = plane / rhw)
 constexpr uint32_t kWPlane = 29;    // rhw plane (c, gx, gy), words 29..31, perspective triangles only
 constexpr uint32_t kFlatPacked = 28;  // flat colour as packed RGBA8 (host-computed), for the packed-colour variant
@@ -52,8 +53,9 @@ constexpr uint32_t kVecClass = 26;  // 2 words, 2 bits per SFPU vector: 0 reject
 // Fixed-function records of such a frame have no kFlagShader: their four colour planes are the inputs of a built-in
 // program that returns them. The first unused slot of a page that the next record does not fit in holds kPageEnd in its
 // flags word.
-constexpr uint32_t kFlagShader = 1u << 10;
-constexpr uint32_t kExtShift = 11;           // 2 bits: extension slots (0..3)
+constexpr uint32_t kFlagShader = 1u << 14;
+constexpr uint32_t kExtShift = 15;           // 2 bits (bits 15..16): extension slots (0..3)
+constexpr uint32_t kBlendDescWords = 6;      // words per custom BlendDesc entry inside cb_prog: w0=rgb, w1=alpha, w2..5=const_rgba
 constexpr uint32_t kProgramId = 28;
 constexpr uint32_t kPageEnd = 0xFFFFFFFFu;
 constexpr uint32_t kInputsInRecord = 4;

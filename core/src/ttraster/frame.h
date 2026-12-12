@@ -31,8 +31,59 @@ struct Vertex {
     float color[4];   // RGBA in [0, 1]
 };
 
-// Always: the depth test is off (every fragment passes).
-enum class DepthFunc : uint8_t { Less, LessEqual, Always };
+// Depth comparison functions (0..2 preserve v1 values; 3..7 add Reverse-Z, Equal, NotEqual, Never).
+enum class DepthFunc : uint8_t {
+    Less = 0,
+    LessEqual = 1,
+    Always = 2,
+    Greater = 3,
+    GreaterEqual = 4,
+    Equal = 5,
+    NotEqual = 6,
+    Never = 7,
+};
+
+// Full OpenGL/Vulkan separate RGB & Alpha blend descriptors (used when Triangle::blend_ex != 0).
+enum class BlendFactor : uint8_t {
+    Zero = 0,
+    One = 1,
+    SrcColor = 2,
+    InvSrcColor = 3,
+    DstColor = 4,
+    InvDstColor = 5,
+    SrcAlpha = 6,
+    InvSrcAlpha = 7,
+    DstAlpha = 8,
+    InvDstAlpha = 9,
+    ConstColor = 10,
+    InvConstColor = 11,
+    ConstAlpha = 12,
+    InvConstAlpha = 13,
+    SrcAlphaSaturate = 14,
+};
+
+enum class BlendOp : uint8_t {
+    Add = 0,
+    Subtract = 1,
+    ReverseSubtract = 2,
+    Min = 3,
+    Max = 4,
+};
+
+struct BlendDesc {
+    BlendFactor rgb_src = BlendFactor::One;
+    BlendFactor rgb_dst = BlendFactor::Zero;
+    BlendOp rgb_op = BlendOp::Add;
+    BlendFactor alpha_src = BlendFactor::One;
+    BlendFactor alpha_dst = BlendFactor::Zero;
+    BlendOp alpha_op = BlendOp::Add;
+    float const_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+};
+
+inline constexpr uint32_t kMaxBlends = 16;
+
+// Render target storage format (Rgba8 linear UNORM, Srgb8 linear-blended sRGB, Rgba16F HDR float16).
+enum class TargetFormat : uint8_t { Rgba8 = 0, Srgb8 = 1, Rgba16F = 2 };
 
 // Blending of the fragment colour (clamped to [0, 1]) with the colour already in the target, result clamped to
 // [0, 1]; the same factor pair is used for RGB and alpha. With s the fragment, d the target, sa the fragment alpha:
@@ -66,7 +117,9 @@ struct Triangle {
     bool own_state = false;
     DepthFunc depth_func = DepthFunc::Less;
     bool depth_write = true;
+    bool color_write = true;        // false: depth-only pre-pass (writes depth only, skips colour and id)
     BlendMode blend = BlendMode::None;
+    uint8_t blend_ex = 0;           // 0: use `blend` preset; 1..16: Frame::blends[blend_ex - 1] (separate RGB/Alpha blend)
     // Fragment shader: Frame::shaders[shader - 1] computes the fragment colour (0: fixed function, the vertex colours).
     // The program's varyings of the three vertices are Frame::attrs[attr_offset ...], vertex-major: num_inputs floats
     // of vertex 0, then of vertex 1, then of vertex 2 (a multiple of 3 floats per triangle, so the block can be
@@ -99,6 +152,8 @@ struct Frame {
     std::vector<ShaderProgram> shaders;
     std::vector<float> attrs;
     std::vector<Texture2D> textures;   // 2D RGBA8 textures referenced by kOpTex (up to kMaxTextures)
+    std::vector<BlendDesc> blends;     // custom separate RGB/Alpha blend descriptors (up to kMaxBlends)
+    TargetFormat target_format = TargetFormat::Rgba8;
 
     // The render target is the viewport padded up to whole tiles. Pixels in the padding are
     // rasterized like any other and are cropped away on read-back.

@@ -38,6 +38,10 @@ struct ttr_context {
     bool ended = false;       // the last frame was rendered; its triangles are still in `frame` (ttr_frame_depth renders it again)
     std::string report;
     size_t table_words = 0;   // size of the device's program table for the frame's shaders (raster_layout.h)
+    uint32_t cur_viewport = 0;
+    bool scissor_empty = false;
+    bool color_write = true;
+    uint8_t cur_blend_ex = 0; // 0: use ttr_state::blend; 1..16: frame.blends[cur_blend_ex - 1]
 };
 
 ttr_context* ttr_context_create(const char* backend, uint32_t n_chips) {
@@ -80,18 +84,118 @@ int ttr_frame_begin(
     ctx->frame.height = height;
     std::memcpy(ctx->frame.clear_color, clear_color, 4 * sizeof(float));
     ctx->frame.clear_depth = clear_depth;
-    ctx->frame.depth_func = depth_func == TTR_DEPTH_LESS      ? ttr::DepthFunc::Less
-                            : depth_func == TTR_DEPTH_ALWAYS ? ttr::DepthFunc::Always
-                                                             : ttr::DepthFunc::LessEqual;
+    ctx->frame.depth_func = (depth_func >= 0 && depth_func <= TTR_DEPTH_NEVER)
+                                ? static_cast<ttr::DepthFunc>(depth_func)
+                                : ttr::DepthFunc::LessEqual;
     ctx->frame.cull = ttr::CullMode::None;
     ctx->frame.triangles.clear();   // keeps the capacity
     ctx->frame.viewports.clear();
     ctx->frame.shaders.clear();
     ctx->frame.attrs.clear();
     ctx->frame.textures.clear();
+    ctx->frame.blends.clear();
+    ctx->frame.target_format = ttr::TargetFormat::Rgba8;
     ctx->table_words = 0;
+    ctx->cur_viewport = 0;
+    ctx->scissor_empty = false;
+    ctx->color_write = true;
+    ctx->cur_blend_ex = 0;
     ctx->open = true;
     ctx->ended = false;
+    return 0;
+}
+
+int ttr_frame_set_scissor(ttr_context* ctx, int32_t x, int32_t y, int32_t width, int32_t height) {
+    if (!ctx->open) {
+        g_error = "ttr_frame_set_scissor outside a frame";
+        return -1;
+    }
+    const int32_t fw = static_cast<int32_t>(ctx->frame.width);
+    const int32_t fh = static_cast<int32_t>(ctx->frame.height);
+    const int32_t x0 = std::max<int32_t>(0, x);
+    const int32_t y0 = std::max<int32_t>(0, y);
+    const int32_t x1 = std::min<int32_t>(fw, x + width);
+    const int32_t y1 = std::min<int32_t>(fh, y + height);
+    if (x1 <= x0 || y1 <= y0) {
+        ctx->scissor_empty = true;
+        return 0;
+    }
+    ctx->scissor_empty = false;
+    const ttr::Viewport vp{x0, y0, x1 - x0, y1 - y0};
+    if (ctx->frame.viewports.empty()) {
+        if (x0 == 0 && y0 == 0 && vp.width == fw && vp.height == fh) {
+            ctx->cur_viewport = 0;
+            return 0;
+        }
+        // Keep viewport 0 as the full frame so earlier unscissored triangles stay unchanged.
+        ctx->frame.viewports.push_back(ttr::Viewport{0, 0, fw, fh});
+    }
+    for (size_t i = 0; i < ctx->frame.viewports.size(); i++) {
+        const ttr::Viewport& e = ctx->frame.viewports[i];
+        if (e.x == vp.x && e.y == vp.y && e.width == vp.width && e.height == vp.height) {
+            ctx->cur_viewport = static_cast<uint32_t>(i);
+            return 0;
+        }
+    }
+    ctx->frame.viewports.push_back(vp);
+    ctx->cur_viewport = static_cast<uint32_t>(ctx->frame.viewports.size() - 1);
+    return 0;
+}
+
+int ttr_frame_set_color_mask(ttr_context* ctx, uint32_t mask) {
+    if (!ctx->open) {
+        g_error = "ttr_frame_set_color_mask outside a frame";
+        return -1;
+    }
+    if (mask != 0x0u && mask != 0xFu) {
+        g_error = "only colour mask 0x0 (depth-only) and 0xF (RGBA) are supported";
+        return -1;
+    }
+    ctx->color_write = (mask == 0xFu);
+    return 0;
+}
+
+int ttr_frame_set_blend_ex(ttr_context* ctx, const ttr_blend_desc* desc) {
+    if (!ctx->open) {
+        g_error = "ttr_frame_set_blend_ex outside a frame";
+        return -1;
+    }
+    if (desc == nullptr) {
+        ctx->cur_blend_ex = 0;
+        return 0;
+    }
+    if (desc->rgb_src < 0 || desc->rgb_src > TTR_BF_SRC_ALPHA_SATURATE ||
+        desc->rgb_dst < 0 || desc->rgb_dst > TTR_BF_SRC_ALPHA_SATURATE ||
+        desc->rgb_op < 0 || desc->rgb_op > TTR_BOP_MAX ||
+        desc->alpha_src < 0 || desc->alpha_src > TTR_BF_SRC_ALPHA_SATURATE ||
+        desc->alpha_dst < 0 || desc->alpha_dst > TTR_BF_SRC_ALPHA_SATURATE ||
+        desc->alpha_op < 0 || desc->alpha_op > TTR_BOP_MAX) {
+        g_error = "invalid blend descriptor";
+        return -1;
+    }
+    ttr::BlendDesc b;
+    b.rgb_src = static_cast<ttr::BlendFactor>(desc->rgb_src);
+    b.rgb_dst = static_cast<ttr::BlendFactor>(desc->rgb_dst);
+    b.rgb_op = static_cast<ttr::BlendOp>(desc->rgb_op);
+    b.alpha_src = static_cast<ttr::BlendFactor>(desc->alpha_src);
+    b.alpha_dst = static_cast<ttr::BlendFactor>(desc->alpha_dst);
+    b.alpha_op = static_cast<ttr::BlendOp>(desc->alpha_op);
+    std::memcpy(b.const_color, desc->const_color, sizeof b.const_color);
+    for (size_t i = 0; i < ctx->frame.blends.size(); i++) {
+        const ttr::BlendDesc& e = ctx->frame.blends[i];
+        if (e.rgb_src == b.rgb_src && e.rgb_dst == b.rgb_dst && e.rgb_op == b.rgb_op &&
+            e.alpha_src == b.alpha_src && e.alpha_dst == b.alpha_dst && e.alpha_op == b.alpha_op &&
+            std::memcmp(e.const_color, b.const_color, sizeof b.const_color) == 0) {
+            ctx->cur_blend_ex = static_cast<uint8_t>(i + 1);
+            return 0;
+        }
+    }
+    if (ctx->frame.blends.size() >= ttr::kMaxBlends) {
+        g_error = "too many custom blend states in frame";
+        return -1;
+    }
+    ctx->frame.blends.push_back(b);
+    ctx->cur_blend_ex = static_cast<uint8_t>(ctx->frame.blends.size());
     return 0;
 }
 
@@ -104,6 +208,9 @@ int append_triangles(
     if (!ctx->open) {
         g_error = "triangles outside a frame";
         return -1;
+    }
+    if (ctx->scissor_empty) {
+        return 0;
     }
     // Culling is per frame in the rasterizer: draws with different cull modes cannot share a frame, so the
     // caller must end the frame (or the driver must cull before submitting). Mixed modes are refused.
@@ -130,16 +237,24 @@ int append_triangles(
     ctx->frame.triangles.resize(base + n_triangles);
     for (uint32_t t = 0; t < n_triangles; t++) {
         ttr::Triangle& tri = ctx->frame.triangles[base + t];
-        tri.viewport = 0;
+        tri.viewport = ctx->cur_viewport;
         tri.flat = shading == TTR_SHADE_FLAT && shader == 0;
         tri.perspective = shading == TTR_SHADE_PERSPECTIVE;
-        if (state) {
+        if (state || !ctx->color_write || ctx->cur_blend_ex != 0) {
             tri.own_state = true;
-            tri.depth_func = state->depth_func == TTR_DEPTH_LESS      ? ttr::DepthFunc::Less
-                             : state->depth_func == TTR_DEPTH_ALWAYS ? ttr::DepthFunc::Always
-                                                                     : ttr::DepthFunc::LessEqual;
-            tri.depth_write = state->depth_write != 0;
-            tri.blend = static_cast<ttr::BlendMode>(state->blend >= 0 && state->blend <= TTR_BLEND_ALPHA_ADD ? state->blend : 0);
+            if (state) {
+                tri.depth_func = (state->depth_func >= 0 && state->depth_func <= TTR_DEPTH_NEVER)
+                                     ? static_cast<ttr::DepthFunc>(state->depth_func)
+                                     : ttr::DepthFunc::LessEqual;
+                tri.depth_write = state->depth_write != 0;
+                tri.blend = static_cast<ttr::BlendMode>(state->blend >= 0 && state->blend <= TTR_BLEND_ALPHA_ADD ? state->blend : 0);
+            } else {
+                tri.depth_func = ctx->frame.depth_func;
+                tri.depth_write = true;
+                tri.blend = ttr::BlendMode::None;
+            }
+            tri.color_write = ctx->color_write;
+            tri.blend_ex = ctx->cur_blend_ex;
         }
         for (int k = 0; k < 3; k++) {
             const ttr_vertex& v = verts[3 * t + k];
@@ -209,7 +324,8 @@ uint32_t ttr_frame_shader(ttr_context* ctx, const ttr_shader_desc* desc) {
         // The device's program table (raster_layout.h): a header word, a directory entry per program, code and constants.
         const size_t words = ctx->table_words == 0 ? ttr::layout::kTabDirectory : ctx->table_words;
         const size_t add = ttr::layout::kTabEntryWords + p.code.size() * TTR_INSTR_WORDS + p.consts.size();
-        if (words + add > static_cast<size_t>(ttr::layout::kMaxTablePages) * ttr::layout::kTileWords || ctx->frame.shaders.size() >= 65535) {
+        const size_t blend_reserve = static_cast<size_t>(ttr::kMaxBlends) * ttr::layout::kBlendDescWords;
+        if (words + add + blend_reserve > static_cast<size_t>(ttr::layout::kMaxTablePages) * ttr::layout::kTileWords || ctx->frame.shaders.size() >= 65535) {
             g_error = "the shader programs of the frame do not fit the program table";
             return 0;
         }
@@ -453,8 +569,7 @@ int ttr_frame_depth(ttr_context* ctx, float* depth, int flip_y) {
             return -1;
         }
         const ttr::Frame& f = ctx->frame;
-        // Frames with fragment shaders always have the colour plane on the device.
-        const ttr::Framebuffer& fb = ctx->backend->render(f, ttr::kRenderDepth | (f.shaders.empty() ? 0u : ttr::kRenderColor));
+        const ttr::Framebuffer& fb = ctx->backend->render(f, ttr::kRenderDepth);
         copy_planes(fb, f.width, f.height, nullptr, 0, 0, depth, flip_y);
         return 0;
     } catch (const std::exception& e) {

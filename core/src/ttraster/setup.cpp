@@ -360,7 +360,9 @@ void setup_frame(const Frame& frame, SetupResult& res, SetupWorkspace& ws) {
             t.plane_base = plane_base;
             t.depth_func = tri.own_state ? tri.depth_func : frame.depth_func;
             t.depth_write = tri.own_state ? tri.depth_write : true;
+            t.color_write = tri.own_state ? tri.color_write : true;
             t.blend = tri.own_state ? tri.blend : BlendMode::None;
+            t.blend_ex = tri.own_state ? tri.blend_ex : 0u;
             for (int i = 0; i < 3; i++) {
                 t.x[i] = static_cast<int32_t>(pieces[k][i][0]);
                 t.y[i] = static_cast<int32_t>(pieces[k][i][1]);

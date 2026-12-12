@@ -426,9 +426,9 @@ inline void raster_triangle_impl(const volatile float* rec) {
 // (kFlagStateful). The specialized path above stays untouched for the common case.
 
 inline void load_state(TriScalars& s, uint32_t flags) {
-    s.depth_func = (flags >> ttr::layout::kDepthFuncShift) & 3u;
+    s.depth_func = (flags >> ttr::layout::kDepthFuncShift) & 7u;
     s.depth_write = (flags & ttr::layout::kFlagDepthWrite) != 0u;
-    const uint32_t mode = (flags >> ttr::layout::kBlendShift) & 7u;
+    const uint32_t mode = (flags >> ttr::layout::kBlendShift) & 31u;
     s.blend = mode != 0u;
     s.ka_c = ttr::layout::kBlendCoef[mode][0];
     s.ka_sa = ttr::layout::kBlendCoef[mode][1];

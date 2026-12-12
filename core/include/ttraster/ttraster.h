@@ -32,7 +32,16 @@ typedef struct {
     float color[4];
 } ttr_vertex;
 
-enum { TTR_DEPTH_LESS = 0, TTR_DEPTH_LEQUAL = 1, TTR_DEPTH_ALWAYS = 2 /* depth test off: later triangles win */ };
+enum {
+    TTR_DEPTH_LESS = 0,
+    TTR_DEPTH_LEQUAL = 1,
+    TTR_DEPTH_ALWAYS = 2,   /* depth test off: later triangles win */
+    TTR_DEPTH_GREATER = 3,  /* Reverse-Z */
+    TTR_DEPTH_GEQUAL = 4,   /* Reverse-Z default (Godot 4 Vulkan) */
+    TTR_DEPTH_EQUAL = 5,    /* Depth Pre-Pass + Equal shading pass */
+    TTR_DEPTH_NOTEQUAL = 6,
+    TTR_DEPTH_NEVER = 7
+};
 enum { TTR_CULL_NONE = 0, TTR_CULL_POSITIVE_AREA = 1, TTR_CULL_NEGATIVE_AREA = 2 }; /* sign of the window-space area */
 /* Colour interpolation of a batch of triangles: linear in screen space, the colour of each triangle's first vertex,
  * or perspective-correct (colour * rhw and rhw are interpolated, then divided; every vertex needs rhw > 0). */
@@ -58,6 +67,35 @@ typedef struct {
     int depth_write;  /* nonzero: passing fragments write depth */
     int blend;        /* TTR_BLEND_* */
 } ttr_state;
+
+/* Full separate RGB & Alpha blend state (matches OpenGL 4.6 / Vulkan 1.4). Pass to ttr_frame_set_blend_ex();
+ * pass NULL to revert to ttr_state::blend presets. */
+enum {
+    TTR_BF_ZERO = 0, TTR_BF_ONE = 1,
+    TTR_BF_SRC_COLOR = 2, TTR_BF_INV_SRC_COLOR = 3,
+    TTR_BF_DST_COLOR = 4, TTR_BF_INV_DST_COLOR = 5,
+    TTR_BF_SRC_ALPHA = 6, TTR_BF_INV_SRC_ALPHA = 7,
+    TTR_BF_DST_ALPHA = 8, TTR_BF_INV_DST_ALPHA = 9,
+    TTR_BF_CONST_COLOR = 10, TTR_BF_INV_CONST_COLOR = 11,
+    TTR_BF_CONST_ALPHA = 12, TTR_BF_INV_CONST_ALPHA = 13,
+    TTR_BF_SRC_ALPHA_SATURATE = 14
+};
+enum {
+    TTR_BOP_ADD = 0, TTR_BOP_SUBTRACT = 1, TTR_BOP_REVERSE_SUBTRACT = 2, TTR_BOP_MIN = 3, TTR_BOP_MAX = 4
+};
+typedef struct {
+    int rgb_src, rgb_dst, rgb_op;
+    int alpha_src, alpha_dst, alpha_op;
+    float const_color[4];
+} ttr_blend_desc;
+
+/* Optional per-draw state setters (reset to defaults on every ttr_frame_begin):
+ *   ttr_frame_set_scissor:    clip subsequent draws strictly to [x, x+w) x [y, y+h) (w==0||h==0 discards draws; full frame resets)
+ *   ttr_frame_set_color_mask: 0x0 = depth-only pre-pass (no colour/id writes), 0xF = full RGBA writes
+ *   ttr_frame_set_blend_ex:   custom separate RGB/Alpha blend (NULL = use ttr_state::blend) */
+int ttr_frame_set_scissor(ttr_context* ctx, int32_t x, int32_t y, int32_t width, int32_t height);
+int ttr_frame_set_color_mask(ttr_context* ctx, uint32_t mask);
+int ttr_frame_set_blend_ex(ttr_context* ctx, const ttr_blend_desc* desc);
 
 /* verts: 3 per triangle. shading: TTR_SHADE_*. cull: TTR_CULL_* (one mode per frame). state: NULL = the frame's
  * depth function, depth writes on, no blending. */

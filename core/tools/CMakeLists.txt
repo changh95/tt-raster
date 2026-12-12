@@ -44,4 +44,7 @@ if(TT_RASTER_BUILD_DEVICE)
 
     add_executable(ttr_tex_bench ttr_tex_bench.cpp)
     target_link_libraries(ttr_tex_bench PRIVATE ttraster_tensix)
+
+    add_executable(ttr_wave1_test ttr_wave1_test.cpp)
+    target_link_libraries(ttr_wave1_test PRIVATE ttraster_tensix ttraster)
 endif()

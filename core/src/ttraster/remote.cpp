@@ -79,9 +79,10 @@ std::vector<uint8_t> encode_frame(const Frame& f) {
             w.put_array(v.color, 4);
         }
         w.put<uint32_t>(t.viewport);
-        w.put<uint8_t>(static_cast<uint8_t>((t.flat ? 1 : 0) | (t.perspective ? 2 : 0) | (t.own_state ? 4 : 0) | (t.depth_write ? 8 : 0)));
+        w.put<uint8_t>(static_cast<uint8_t>((t.flat ? 1 : 0) | (t.perspective ? 2 : 0) | (t.own_state ? 4 : 0) | (t.depth_write ? 8 : 0) |
+                                            (!t.color_write ? 16 : 0)));
         w.put<uint8_t>(static_cast<uint8_t>(t.depth_func));
-        w.put<uint8_t>(static_cast<uint8_t>(t.blend));
+        w.put<uint8_t>(static_cast<uint8_t>(t.blend_ex != 0 ? (6u + t.blend_ex - 1u) : static_cast<uint8_t>(t.blend)));
         w.put<uint16_t>(t.shader);
         w.put<uint32_t>(t.attr_offset);
     }
@@ -113,6 +114,17 @@ std::vector<uint8_t> encode_frame(const Frame& f) {
         w.put<uint64_t>(tex.pixel_count());
         w.put_array(tex.data(), tex.pixel_count());
     }
+    w.put<uint64_t>(f.blends.size());
+    for (const BlendDesc& b : f.blends) {
+        w.put<uint8_t>(static_cast<uint8_t>(b.rgb_src));
+        w.put<uint8_t>(static_cast<uint8_t>(b.rgb_dst));
+        w.put<uint8_t>(static_cast<uint8_t>(b.rgb_op));
+        w.put<uint8_t>(static_cast<uint8_t>(b.alpha_src));
+        w.put<uint8_t>(static_cast<uint8_t>(b.alpha_dst));
+        w.put<uint8_t>(static_cast<uint8_t>(b.alpha_op));
+        w.put_array(b.const_color, 4);
+    }
+    w.put<uint8_t>(static_cast<uint8_t>(f.target_format));
     return std::move(w.buf);
 }
 
@@ -131,7 +143,7 @@ bool decode_frame(const uint8_t* data, size_t size, Frame* out, std::string* err
     if (!r.ok) return fail("truncated frame header");
     if (f.width == 0 || f.height == 0 || f.width > kMaxSide || f.height > kMaxSide || static_cast<uint64_t>(f.width) * f.height > kMaxPixels)
         return fail("frame size out of range");
-    if (depth_func > 2 || cull > 2) return fail("bad depth function or cull mode");
+    if (depth_func > 7 || cull > 2) return fail("bad depth function or cull mode");
     f.depth_func = static_cast<DepthFunc>(depth_func);
     f.cull = static_cast<CullMode>(cull);
 
@@ -150,10 +162,17 @@ bool decode_frame(const uint8_t* data, size_t size, Frame* out, std::string* err
         t.shader = r.get<uint16_t>();
         t.attr_offset = r.get<uint32_t>();
         if (!r.ok) return fail("truncated triangles");
-        if ((flags & ~15u) != 0 || tdf > 2 || blend > static_cast<uint8_t>(BlendMode::AlphaAdd)) return fail("bad triangle state");
+        if ((flags & ~31u) != 0 || tdf > 7 || blend >= 6 + kMaxBlends) return fail("bad triangle state");
         t.flat = (flags & 1) != 0; t.perspective = (flags & 2) != 0; t.own_state = (flags & 4) != 0; t.depth_write = (flags & 8) != 0;
+        t.color_write = (flags & 16) == 0;
         t.depth_func = static_cast<DepthFunc>(tdf);
-        t.blend = static_cast<BlendMode>(blend);
+        if (blend >= 6) {
+            t.blend = BlendMode::None;
+            t.blend_ex = static_cast<uint8_t>(blend - 5);
+        } else {
+            t.blend = static_cast<BlendMode>(blend);
+            t.blend_ex = 0;
+        }
     }
     const uint64_t nv = r.count(16);
     if (!r.ok) return fail("bad viewport count");
@@ -213,6 +232,22 @@ bool decode_frame(const uint8_t* data, size_t size, Frame* out, std::string* err
             tex.pixels.resize(np);
             r.get_array(tex.pixels.data(), np);
         }
+    }
+    if (r.left > 0) {
+        const uint64_t nb = r.count(22);
+        if (!r.ok || nb > kMaxBlends) return fail("bad blend count");
+        f.blends.resize(nb);
+        for (BlendDesc& b : f.blends) {
+            const uint8_t rs = r.get<uint8_t>(), rd = r.get<uint8_t>(), ro = r.get<uint8_t>();
+            const uint8_t as = r.get<uint8_t>(), ad = r.get<uint8_t>(), ao = r.get<uint8_t>();
+            r.get_array(b.const_color, 4);
+            if (!r.ok || rs > 14 || rd > 14 || ro > 4 || as > 14 || ad > 14 || ao > 4) return fail("bad blend descriptor");
+            b.rgb_src = static_cast<BlendFactor>(rs); b.rgb_dst = static_cast<BlendFactor>(rd); b.rgb_op = static_cast<BlendOp>(ro);
+            b.alpha_src = static_cast<BlendFactor>(as); b.alpha_dst = static_cast<BlendFactor>(ad); b.alpha_op = static_cast<BlendOp>(ao);
+        }
+        const uint8_t tf = r.get<uint8_t>();
+        if (!r.ok || tf > 2) return fail("bad target format");
+        f.target_format = static_cast<TargetFormat>(tf);
     }
     if (!r.ok || r.left != 0) return fail("trailing or missing bytes");
     for (const Triangle& t : f.triangles) {

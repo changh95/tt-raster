@@ -94,6 +94,18 @@ std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
         t[dir + 6] = p.uses_kill() ? 1u : 0u;
         t[dir + 7] = 0u;
     }
+    // Custom separate RGB/Alpha blend descriptors (BlendDesc, 6 words each) stored in cb_prog; word offset in t[0] hi16.
+    if (!frame.blends.empty()) {
+        const uint32_t btab = static_cast<uint32_t>(t.size());
+        t[0] |= (btab << 16);
+        for (const BlendDesc& b : frame.blends) {
+            t.push_back(static_cast<uint32_t>(b.rgb_src) | (static_cast<uint32_t>(b.rgb_dst) << 8) |
+                        (static_cast<uint32_t>(b.rgb_op) << 16));
+            t.push_back(static_cast<uint32_t>(b.alpha_src) | (static_cast<uint32_t>(b.alpha_dst) << 8) |
+                        (static_cast<uint32_t>(b.alpha_op) << 16));
+            for (int c = 0; c < 4; c++) t.push_back(float_bits(b.const_color[c]));
+        }
+    }
     if (enable_jit) {
         const size_t max_words = static_cast<size_t>(kMaxTablePages) * kTileWords;
         for (size_t k = 0; k < n; k++) {
@@ -181,10 +193,12 @@ void encode_record(
         w[at + kProgramId] = tri.shader - 1;
         flags |= kFlagShader | (ext_slots(prog.num_inputs) << kExtShift);
     }
-    if (shaded || tri.depth_func != frame_depth || !tri.depth_write || tri.blend != BlendMode::None) {
+    const uint32_t blend_code = tri.blend_ex != 0 ? (5u + tri.blend_ex) : static_cast<uint32_t>(tri.blend);
+    if (shaded || tri.depth_func != frame_depth || !tri.depth_write || !tri.color_write || blend_code != 0u) {
         // Own depth/blend state: the kernel's general path decodes it (the common case keeps the specialized path).
         flags |= kFlagStateful | (static_cast<uint32_t>(tri.depth_func) << kDepthFuncShift) |
-                 (tri.depth_write ? kFlagDepthWrite : 0u) | (static_cast<uint32_t>(tri.blend) << kBlendShift);
+                 (tri.depth_write ? kFlagDepthWrite : 0u) | (blend_code << kBlendShift) |
+                 (!tri.color_write ? kFlagNoColorWrite : 0u);
     }
     w[at + kFlags] = flags;
     const VectorClasses vc = classify_vectors(tri, tx, ty, cov);
@@ -539,11 +553,19 @@ DeviceFrame TensixRenderer::render_impl(
     const Frame& frame, const SetupResult& setup, const TileBins& bins, const std::vector<CorePlan>& plan,
     const DeviceOptions& opt, Framebuffer* target) {
     using namespace layout;
-    const bool shaded = !frame.shaders.empty();
+    bool shaded = !frame.shaders.empty() || !frame.blends.empty() || frame.target_format != TargetFormat::Rgba8 ||
+                  static_cast<uint32_t>(frame.depth_func) >= 3u;
+    if (!shaded) {
+        for (const SetupTriangle& tri : setup.tris) {
+            if (tri.blend_ex != 0 || !tri.color_write || static_cast<uint32_t>(tri.depth_func) >= 3u) {
+                shaded = true;
+                break;
+            }
+        }
+    }
     if (shaded) {
-        const uint32_t m = effective_plane_mask(opt);
-        if (opt.float_planes || !(m & 1) || opt.cover_count) {
-            throw std::runtime_error("frames with fragment shaders need the colour plane, no float planes and no coverage count");
+        if (opt.float_planes || opt.cover_count) {
+            throw std::runtime_error("frames with fragment shaders need no float planes and no coverage count");
         }
         if (frame.shaders.size() > 65535) throw std::runtime_error("too many shader programs");
     }
@@ -640,7 +662,7 @@ DeviceFrame TensixRenderer::render_impl(
                 uint32_t vis_count = 0, vis_pages = 0;
                 for (size_t i = 0; i < entries.size() && vis_count < kVisMaxRecords; i++) {
                     const SetupTriangle& tri = setup.tris[entries[i].tri];
-                    if (tri.blend != BlendMode::None) break;
+                    if (tri.color_write && (tri.blend != BlendMode::None || tri.blend_ex != 0)) break;
                     if (tri.shader != 0 && frame.shaders[tri.shader - 1].uses_kill()) break;
                     const uint32_t pg = position[i] / kRecordsPerPage + 1u;
                     if (pg > kVisMaxPages) break;

@@ -7,6 +7,72 @@
 
 namespace ttr {
 
+namespace {
+
+inline bool depth_test_pass(DepthFunc df, float z, float zo) {
+    switch (df) {
+        case DepthFunc::Less: return z < zo;
+        case DepthFunc::LessEqual: return z <= zo;
+        case DepthFunc::Always: return true;
+        case DepthFunc::Greater: return z > zo;
+        case DepthFunc::GreaterEqual: return z >= zo;
+        case DepthFunc::Equal: return z == zo;
+        case DepthFunc::NotEqual: return z != zo;
+        case DepthFunc::Never: return false;
+    }
+    return false;
+}
+
+inline float blend_factor_val(BlendFactor f, float sc, float sa, float dc, float da, float cc, float ca, bool is_alpha) {
+    switch (f) {
+        case BlendFactor::Zero: return 0.0f;
+        case BlendFactor::One: return 1.0f;
+        case BlendFactor::SrcColor: return sc;
+        case BlendFactor::InvSrcColor: return 1.0f - sc;
+        case BlendFactor::DstColor: return dc;
+        case BlendFactor::InvDstColor: return 1.0f - dc;
+        case BlendFactor::SrcAlpha: return sa;
+        case BlendFactor::InvSrcAlpha: return 1.0f - sa;
+        case BlendFactor::DstAlpha: return da;
+        case BlendFactor::InvDstAlpha: return 1.0f - da;
+        case BlendFactor::ConstColor: return cc;
+        case BlendFactor::InvConstColor: return 1.0f - cc;
+        case BlendFactor::ConstAlpha: return ca;
+        case BlendFactor::InvConstAlpha: return 1.0f - ca;
+        case BlendFactor::SrcAlphaSaturate: return is_alpha ? 1.0f : std::min(sa, 1.0f - da);
+    }
+    return 0.0f;
+}
+
+inline float blend_op_eval(BlendOp op, float s, float fs, float d, float fd) {
+    switch (op) {
+        case BlendOp::Add: return std::fmaf(s, fs, d * fd);
+        case BlendOp::Subtract: return std::fmaf(s, fs, -d * fd);
+        case BlendOp::ReverseSubtract: return std::fmaf(d, fd, -s * fs);
+        case BlendOp::Min: return std::min(s, d);
+        case BlendOp::Max: return std::max(s, d);
+    }
+    return s;
+}
+
+inline void apply_blend_desc(const BlendDesc& bd, const float src[4], const float dst[4], float out[4], bool clamp_out) {
+    const float sc[4] = {clamp_out ? clamp01(src[0]) : src[0], clamp_out ? clamp01(src[1]) : src[1],
+                         clamp_out ? clamp01(src[2]) : src[2], clamp_out ? clamp01(src[3]) : src[3]};
+    const float sa = sc[3], da = dst[3], ca = bd.const_color[3];
+    for (int ch = 0; ch < 4; ch++) {
+        const bool is_a = (ch == 3);
+        const BlendFactor fs_f = is_a ? bd.alpha_src : bd.rgb_src;
+        const BlendFactor fd_f = is_a ? bd.alpha_dst : bd.rgb_dst;
+        const BlendOp bop = is_a ? bd.alpha_op : bd.rgb_op;
+        const float fs = blend_factor_val(fs_f, sc[ch], sa, dst[ch], da, bd.const_color[ch], ca, is_a);
+        const float fd = blend_factor_val(fd_f, sc[ch], sa, dst[ch], da, bd.const_color[ch], ca, is_a);
+        const float r = blend_op_eval(bop, sc[ch], fs, dst[ch], fd);
+        out[ch] = clamp_out ? clamp01(r) : r;
+    }
+}
+
+}  // namespace
+
 Framebuffer render_reference(
     const Frame& frame, const SetupResult& setup, const TileBins& bins, const ReferenceOptions& opt,
     ReferenceStats* stats) {
@@ -29,11 +95,11 @@ Framebuffer render_reference(
 
     // Blending reads the colour already in the target. The device keeps unquantized FP32 colour planes while it
     // draws and quantizes at the end, so a frame with blended triangles keeps the same floats here. A frame with
-    // fragment shaders has an RGBA8 target instead: colour is quantized with every write and blending reads that.
+    // fragment shaders (or custom separate blends / extended depth / depth pre-pass) uses the RGBA8 shader target.
     bool any_blend = false, rgba8 = false;
     for (const SetupTriangle& t : setup.tris) {
-        any_blend |= t.blend != BlendMode::None;
-        rgba8 |= t.shader != 0;
+        any_blend |= t.blend != BlendMode::None || t.blend_ex != 0;
+        rgba8 |= t.shader != 0 || t.blend_ex != 0 || !t.color_write || static_cast<uint8_t>(t.depth_func) >= 3u;
     }
     const bool float_target = any_blend && !rgba8;
     std::vector<float> cf;
@@ -87,9 +153,14 @@ Framebuffer render_reference(
                             if (diff <= kDepthAmbiguity * std::max(std::fabs(z), std::fabs(zo))) {
                                 fb.ambiguous[idx] = 1;
                             }
-                            if (df == DepthFunc::Less ? !(z < zo) : !(z <= zo)) {
+                            if (!depth_test_pass(df, z, zo)) {
                                 continue;
                             }
+                        }
+                        if (!tri.color_write && (shader == nullptr || !shader->uses_kill())) {
+                            if (tri.depth_write) fb.depth[idx] = z;
+                            local.fragments_written++;
+                            continue;
                         }
                         float rgba[4];
                         if (shader != nullptr) {
@@ -123,7 +194,19 @@ Framebuffer render_reference(
                                 }
                             }
                         }
-                        if (tri.blend != BlendMode::None) {
+                        if (!tri.color_write) {
+                            if (tri.depth_write) fb.depth[idx] = z;
+                            local.fragments_written++;
+                            continue;
+                        }
+                        if (tri.blend_ex != 0 && tri.blend_ex <= frame.blends.size()) {
+                            float dst[4];
+                            const uint32_t packed = fb.color[idx];
+                            for (int ch = 0; ch < 4; ch++) dst[ch] = static_cast<float>((packed >> (8 * ch)) & 0xFFu) * (1.0f / 255.0f);
+                            float out[4];
+                            apply_blend_desc(frame.blends[tri.blend_ex - 1], rgba, dst, out, true);
+                            for (int ch = 0; ch < 4; ch++) rgba[ch] = out[ch];
+                        } else if (tri.blend != BlendMode::None) {
                             const float sa = clamp01(rgba[3]);
                             float dst[4];
                             if (rgba8) {

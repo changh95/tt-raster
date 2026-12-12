@@ -169,5 +169,68 @@ int main() {
         const Framebuffer fb = render_reference(f);
         CHECK(px(fb, 30, 30) == pack(0, 1, 0, 1));
     }
+
+    // Reverse-Z (clear 0.0, GREATER / GEQUAL), EQUAL, NOTEQUAL, NEVER.
+    {
+        Frame f = make_frame();
+        f.clear_depth = 0.0f;
+        rect(f, 0.2f, red, true, DepthFunc::Greater, true);
+        rect(f, 0.8f, green, true, DepthFunc::Greater, true);
+        rect(f, 0.5f, blue, true, DepthFunc::Greater, true);  // behind 0.8 -> rejected
+        const Framebuffer fb = render_reference(f);
+        CHECK(px(fb, 30, 30) == pack(0, 1, 0, 1));
+        CHECK(std::fabs(fb.depth[fb.index(30, 30)] - 0.8f) < 1e-6f);
+    }
+    {
+        Frame f = make_frame();
+        f.clear_depth = 0.0f;
+        rect(f, 0.6f, red, true, DepthFunc::GreaterEqual, true);
+        rect(f, 0.6f, green, true, DepthFunc::GreaterEqual, true);  // equal wins
+        rect(f, 0.9f, blue, true, DepthFunc::Never, true);          // never passes
+        const Framebuffer fb = render_reference(f);
+        CHECK(px(fb, 30, 30) == pack(0, 1, 0, 1));
+    }
+
+    // Depth pre-pass (color_write = false) followed by EQUAL shading pass.
+    {
+        Frame f = make_frame();
+        rect(f, 0.4f, red, true, DepthFunc::Less, true);
+        f.triangles[0].color_write = false;
+        f.triangles[1].color_write = false;
+        rect(f, 0.6f, blue, true, DepthFunc::Equal, false);   // fails EQUAL
+        rect(f, 0.4f, green, true, DepthFunc::Equal, false);  // passes EQUAL
+        const Framebuffer fb = render_reference(f);
+        CHECK(px(fb, 30, 30) == pack(0, 1, 0, 1));
+        CHECK(std::fabs(fb.depth[fb.index(30, 30)] - 0.4f) < 1e-6f);
+    }
+
+    // Separate RGB/Alpha custom blend descriptors (BlendDesc).
+    {
+        Frame f = make_frame();
+        const float dst_c[4] = {0.2f, 0.4f, 0.8f, 0.5f};
+        const float src_c[4] = {0.8f, 0.2f, 0.4f, 0.25f};
+        rect(f, 0.6f, dst_c);
+        BlendDesc bd;
+        bd.rgb_src = BlendFactor::SrcAlpha;
+        bd.rgb_dst = BlendFactor::InvSrcAlpha;
+        bd.rgb_op = BlendOp::Add;
+        bd.alpha_src = BlendFactor::One;
+        bd.alpha_dst = BlendFactor::InvSrcAlpha;
+        bd.alpha_op = BlendOp::Add;
+        f.blends.push_back(bd);
+        rect(f, 0.3f, src_c, true, DepthFunc::Less, false);
+        f.triangles[2].blend_ex = 1;
+        f.triangles[3].blend_ex = 1;
+        const Framebuffer fb = render_reference(f);
+        const uint32_t dp = pack_rgba8(dst_c);
+        const float d0 = ((dp >> 0) & 255) / 255.0f, d1 = ((dp >> 8) & 255) / 255.0f,
+                    d2 = ((dp >> 16) & 255) / 255.0f, d3 = ((dp >> 24) & 255) / 255.0f;
+        const uint32_t expected = pack(
+            0.8f * 0.25f + d0 * 0.75f,
+            0.2f * 0.25f + d1 * 0.75f,
+            0.4f * 0.25f + d2 * 0.75f,
+            0.25f * 1.0f + d3 * 0.75f);
+        CHECK(px(fb, 30, 30) == expected);
+    }
     return ttr_test::finish();
 }

@@ -51,8 +51,24 @@ typedef struct {
    float color[4];
 } ttr_vertex;
 
-enum { TTR_DEPTH_LESS = 0, TTR_DEPTH_LEQUAL = 1, TTR_DEPTH_ALWAYS = 2 };
+enum {
+   TTR_DEPTH_LESS = 0, TTR_DEPTH_LEQUAL = 1, TTR_DEPTH_ALWAYS = 2,
+   TTR_DEPTH_GREATER = 3, TTR_DEPTH_GEQUAL = 4, TTR_DEPTH_EQUAL = 5,
+   TTR_DEPTH_NOTEQUAL = 6, TTR_DEPTH_NEVER = 7
+};
 enum { TTR_BLEND_NONE = 0, TTR_BLEND_ALPHA = 1, TTR_BLEND_ADD = 2, TTR_BLEND_PREMULTIPLIED = 3, TTR_BLEND_MULTIPLY = 4, TTR_BLEND_ALPHA_ADD = 5 };
+enum {
+   TTR_BF_ZERO = 0, TTR_BF_ONE = 1, TTR_BF_SRC_COLOR = 2, TTR_BF_INV_SRC_COLOR = 3,
+   TTR_BF_DST_COLOR = 4, TTR_BF_INV_DST_COLOR = 5, TTR_BF_SRC_ALPHA = 6, TTR_BF_INV_SRC_ALPHA = 7,
+   TTR_BF_DST_ALPHA = 8, TTR_BF_INV_DST_ALPHA = 9, TTR_BF_CONST_COLOR = 10, TTR_BF_INV_CONST_COLOR = 11,
+   TTR_BF_CONST_ALPHA = 12, TTR_BF_INV_CONST_ALPHA = 13, TTR_BF_SRC_ALPHA_SATURATE = 14
+};
+enum { TTR_BOP_ADD = 0, TTR_BOP_SUBTRACT = 1, TTR_BOP_REVERSE_SUBTRACT = 2, TTR_BOP_MIN = 3, TTR_BOP_MAX = 4 };
+typedef struct {
+   int rgb_src, rgb_dst, rgb_op;
+   int alpha_src, alpha_dst, alpha_op;
+   float const_color[4];
+} ttr_blend_desc;
 typedef struct {
    int depth_func, depth_write, blend;
 } ttr_state;
@@ -90,6 +106,9 @@ struct ttr_api {
    void *(*context_create)(const char *backend, uint32_t n_chips);
    void (*context_destroy)(void *ctx);
    int (*frame_begin)(void *ctx, uint32_t w, uint32_t h, const float clear_color[4], float clear_depth, int depth_func);
+   int (*frame_set_scissor)(void *ctx, int32_t x, int32_t y, int32_t w, int32_t h);
+   int (*frame_set_color_mask)(void *ctx, uint32_t mask);
+   int (*frame_set_blend_ex)(void *ctx, const ttr_blend_desc *desc);
    int (*frame_triangles)(void *ctx, const ttr_vertex *verts, uint32_t n, int shading, int cull, const ttr_state *state);
    uint32_t (*frame_shader)(void *ctx, const ttr_shader_desc *desc);
    uint32_t (*frame_texture)(void *ctx, const ttr_texture_desc *desc);
@@ -182,9 +201,17 @@ struct lp_tensix {
    bool perspective;
    ttr_state draw_state;
    bool own_state;
+   bool draw_color_write;
+   bool draw_scissor_en;
+   int32_t draw_scissor[4];
+   bool draw_has_blend_ex;
+   ttr_blend_desc draw_blend_ex;
    bool batch_open;         /* triangles of the current draw are in `verts`; the batch keeps the state it was opened with */
    ttr_state batch_state;
    bool batch_own_state, batch_shaded, batch_flat, batch_perspective, batch_rhw_varies;
+   bool batch_color_write, batch_scissor_en, batch_has_blend_ex;
+   int32_t batch_scissor[4];
+   ttr_blend_desc batch_blend_ex;
    bool any_depth_written;  /* any submitted batch in the open frame had depth writes enabled */
    uint32_t batch_shader_id;
    ttr_vertex *verts;
@@ -221,6 +248,9 @@ load_api(struct lp_tensix *t, const char *path)
    LOAD(context_create, "ttr_context_create")
    LOAD(context_destroy, "ttr_context_destroy")
    LOAD(frame_begin, "ttr_frame_begin")
+   LOAD(frame_set_scissor, "ttr_frame_set_scissor")
+   LOAD(frame_set_color_mask, "ttr_frame_set_color_mask")
+   LOAD(frame_set_blend_ex, "ttr_frame_set_blend_ex")
    LOAD(frame_triangles, "ttr_frame_triangles")
    LOAD(frame_shader, "ttr_frame_shader")
    LOAD(frame_texture, "ttr_frame_texture")
@@ -341,17 +371,33 @@ framebuffer_ok(const struct llvmpipe_context *lp)
    const struct pipe_framebuffer_state *fb = &lp->framebuffer;
    unsigned rs;
    bool ha;
-   if (fb->nr_cbufs != 1 || !fb->cbufs[0].texture)
-      return false;   /* (a framebuffer without a depth buffer is fine: no depth test, no depth output) */
+   const bool has_color = fb->nr_cbufs == 1 && fb->cbufs[0].texture != NULL;
+   const bool depth_only = fb->nr_cbufs == 0 && fb->zsbuf.texture != NULL;
+   if (!has_color && !depth_only)
+      return false;   /* 1 colour target (with optional depth) or a depth-only target (shadow map / Z-prepass) */
    if (fb->width == 0 || fb->height == 0 || fb->width > 2048 || fb->height > 2048)
       return false;
-   if (fb->cbufs[0].first_layer != fb->cbufs[0].last_layer || (fb->zsbuf.texture && fb->zsbuf.first_layer != fb->zsbuf.last_layer))
-      return false;
-   if (fb->cbufs[0].texture->nr_samples > 1 || (fb->zsbuf.texture && fb->zsbuf.texture->nr_samples > 1) || fb->cbufs[0].nr_samples > 1)
-      return false;
-   if (fb->cbufs[0].texture->width0 != fb->width || fb->cbufs[0].texture->height0 != fb->height)
-      return false;   /* a render area smaller than the image: not worth the care */
-   return color_format_ok(fb->cbufs[0].format, &rs, &ha) && (!fb->zsbuf.texture || depth_format_ok(fb->zsbuf.format));
+   if (has_color) {
+      if (fb->cbufs[0].first_layer != fb->cbufs[0].last_layer)
+         return false;
+      if (fb->cbufs[0].texture->nr_samples > 1 || fb->cbufs[0].nr_samples > 1)
+         return false;
+      if (u_minify(fb->cbufs[0].texture->width0, fb->cbufs[0].level) != fb->width ||
+          u_minify(fb->cbufs[0].texture->height0, fb->cbufs[0].level) != fb->height)
+         return false;
+      if (!color_format_ok(fb->cbufs[0].format, &rs, &ha))
+         return false;
+   }
+   if (fb->zsbuf.texture) {
+      if (fb->zsbuf.first_layer != fb->zsbuf.last_layer || fb->zsbuf.texture->nr_samples > 1)
+         return false;
+      if (!has_color && (u_minify(fb->zsbuf.texture->width0, fb->zsbuf.level) != fb->width ||
+                         u_minify(fb->zsbuf.texture->height0, fb->zsbuf.level) != fb->height))
+         return false;
+      if (!depth_format_ok(fb->zsbuf.format))
+         return false;
+   }
+   return true;
 }
 
 /* The fragment shader must be `MOV OUT[0], IN[k]` and nothing else. Returns the fragment input index k, or -1. */
@@ -740,6 +786,45 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
    return NULL;
 }
 
+static bool
+blend_factor_ok(unsigned pf, bool has_alpha, bool is_alpha_ch, int *out)
+{
+   switch (pf) {
+   case PIPE_BLENDFACTOR_ZERO: *out = TTR_BF_ZERO; return true;
+   case PIPE_BLENDFACTOR_ONE: *out = TTR_BF_ONE; return true;
+   case PIPE_BLENDFACTOR_SRC_COLOR: *out = TTR_BF_SRC_COLOR; return true;
+   case PIPE_BLENDFACTOR_INV_SRC_COLOR: *out = TTR_BF_INV_SRC_COLOR; return true;
+   case PIPE_BLENDFACTOR_DST_COLOR: *out = TTR_BF_DST_COLOR; return true;
+   case PIPE_BLENDFACTOR_INV_DST_COLOR: *out = TTR_BF_INV_DST_COLOR; return true;
+   case PIPE_BLENDFACTOR_SRC_ALPHA: *out = TTR_BF_SRC_ALPHA; return true;
+   case PIPE_BLENDFACTOR_INV_SRC_ALPHA: *out = TTR_BF_INV_SRC_ALPHA; return true;
+   case PIPE_BLENDFACTOR_DST_ALPHA: *out = has_alpha ? TTR_BF_DST_ALPHA : TTR_BF_ONE; return true;
+   case PIPE_BLENDFACTOR_INV_DST_ALPHA: *out = has_alpha ? TTR_BF_INV_DST_ALPHA : TTR_BF_ZERO; return true;
+   case PIPE_BLENDFACTOR_CONST_COLOR: *out = TTR_BF_CONST_COLOR; return true;
+   case PIPE_BLENDFACTOR_INV_CONST_COLOR: *out = TTR_BF_INV_CONST_COLOR; return true;
+   case PIPE_BLENDFACTOR_CONST_ALPHA: *out = TTR_BF_CONST_ALPHA; return true;
+   case PIPE_BLENDFACTOR_INV_CONST_ALPHA: *out = TTR_BF_INV_CONST_ALPHA; return true;
+   case PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE:
+      *out = has_alpha ? TTR_BF_SRC_ALPHA_SATURATE : (is_alpha_ch ? TTR_BF_ONE : TTR_BF_ZERO);
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+blend_op_ok(unsigned op, int *out)
+{
+   switch (op) {
+   case PIPE_BLEND_ADD: *out = TTR_BOP_ADD; return true;
+   case PIPE_BLEND_SUBTRACT: *out = TTR_BOP_SUBTRACT; return true;
+   case PIPE_BLEND_REVERSE_SUBTRACT: *out = TTR_BOP_REVERSE_SUBTRACT; return true;
+   case PIPE_BLEND_MIN: *out = TTR_BOP_MIN; return true;
+   case PIPE_BLEND_MAX: *out = TTR_BOP_MAX; return true;
+   default: return false;
+   }
+}
+
 /* Why the current state cannot be offloaded, or NULL (and fills in the draw's description). */
 static const char *
 state_refused(struct lp_tensix *t)
@@ -754,10 +839,14 @@ state_refused(struct lp_tensix *t)
    if (r->fill_front != PIPE_POLYGON_MODE_FILL || r->fill_back != PIPE_POLYGON_MODE_FILL)
       return "polygon mode is not fill";
    if (r->scissor) {
-      /* Vulkan always has the scissor test on; a scissor that covers the whole framebuffer changes nothing. */
       const struct pipe_scissor_state *sc = &lp->scissors[0];
-      if (sc->minx > 0 || sc->miny > 0 || sc->maxx < lp->framebuffer.width || sc->maxy < lp->framebuffer.height)
-         return "scissor smaller than the framebuffer";
+      t->draw_scissor[0] = (int32_t)sc->minx;
+      t->draw_scissor[1] = (int32_t)sc->miny;
+      t->draw_scissor[2] = (int32_t)sc->maxx - (int32_t)sc->minx;
+      t->draw_scissor[3] = (int32_t)sc->maxy - (int32_t)sc->miny;
+      t->draw_scissor_en = (sc->minx > 0 || sc->miny > 0 || sc->maxx < lp->framebuffer.width || sc->maxy < lp->framebuffer.height);
+   } else {
+      t->draw_scissor_en = false;
    }
    if (r->poly_stipple_enable)
       return "polygon stipple";
@@ -775,13 +864,14 @@ state_refused(struct lp_tensix *t)
       return "layer, viewport index or facing varyings";
    if (lp->active_occlusion_queries || lp->active_statistics_queries || lp->active_primgen_queries || setup->active_binned_queries)
       return "active query";
+   const bool has_color = lp->framebuffer.nr_cbufs == 1 && lp->framebuffer.cbufs[0].texture != NULL;
    const struct pipe_blend_state *b = lp->blend;
-   if (b->logicop_enable)
+   if (has_color && b->logicop_enable)
       return "logic op";
    if (b->alpha_to_coverage || b->alpha_to_one)
       return "alpha to coverage or alpha to one";
-   if (b->rt[0].colormask != 0xf)
-      return "colour write mask";   /* (one colour attachment: independent_blend_enable makes no difference) */
+   if (has_color && b->rt[0].colormask != 0xf && b->rt[0].colormask != 0x0)
+      return "partial colour channel write mask";
    const struct pipe_depth_stencil_alpha_state *ds = lp->depth_stencil;
    if (ds->stencil[0].enabled || ds->stencil[1].enabled || ds->alpha_enabled || ds->depth_bounds_test)
       return "stencil, alpha or depth bounds test";
@@ -792,36 +882,70 @@ state_refused(struct lp_tensix *t)
       case PIPE_FUNC_LESS: st.depth_func = TTR_DEPTH_LESS; break;
       case PIPE_FUNC_LEQUAL: st.depth_func = TTR_DEPTH_LEQUAL; break;
       case PIPE_FUNC_ALWAYS: st.depth_func = TTR_DEPTH_ALWAYS; break;
+      case PIPE_FUNC_GREATER: st.depth_func = TTR_DEPTH_GREATER; break;
+      case PIPE_FUNC_GEQUAL: st.depth_func = TTR_DEPTH_GEQUAL; break;
+      case PIPE_FUNC_EQUAL: st.depth_func = TTR_DEPTH_EQUAL; break;
+      case PIPE_FUNC_NOTEQUAL: st.depth_func = TTR_DEPTH_NOTEQUAL; break;
+      case PIPE_FUNC_NEVER: st.depth_func = TTR_DEPTH_NEVER; break;
       default: return "depth function";
       }
    }
    if (!lp->framebuffer.zsbuf.texture)
       st.depth_func = TTR_DEPTH_ALWAYS, st.depth_write = 0;   /* nothing to test against or write */
-   const struct pipe_rt_blend_state *rt = &b->rt[0];
-   if (rt->blend_enable) {
-      if (rt->rgb_func != PIPE_BLEND_ADD || rt->alpha_func != PIPE_BLEND_ADD || rt->rgb_src_factor != rt->alpha_src_factor ||
-          rt->rgb_dst_factor != rt->alpha_dst_factor)
-         return "blend equation or separate alpha factors";
-      const unsigned sf = rt->rgb_src_factor, df = rt->rgb_dst_factor;
-      if (sf == PIPE_BLENDFACTOR_SRC_ALPHA && df == PIPE_BLENDFACTOR_INV_SRC_ALPHA)
-         st.blend = TTR_BLEND_ALPHA;
-      else if (sf == PIPE_BLENDFACTOR_ONE && df == PIPE_BLENDFACTOR_ONE)
-         st.blend = TTR_BLEND_ADD;
-      else if (sf == PIPE_BLENDFACTOR_ONE && df == PIPE_BLENDFACTOR_INV_SRC_ALPHA)
-         st.blend = TTR_BLEND_PREMULTIPLIED;
-      else if (sf == PIPE_BLENDFACTOR_DST_COLOR && df == PIPE_BLENDFACTOR_ZERO)
-         st.blend = TTR_BLEND_MULTIPLY;
-      else if (sf == PIPE_BLENDFACTOR_SRC_ALPHA && df == PIPE_BLENDFACTOR_ONE)
-         st.blend = TTR_BLEND_ALPHA_ADD;
-      else
-         return "blend factors";
+   t->draw_color_write = has_color && (b->rt[0].colormask == 0xf);
+   t->draw_has_blend_ex = false;
+   if (t->draw_color_write && b->rt[0].blend_enable) {
+      const struct pipe_rt_blend_state *rt = &b->rt[0];
+      unsigned rs = 0;
+      bool has_alpha = true;
+      color_format_ok(lp->framebuffer.cbufs[0].format, &rs, &has_alpha);
+      bool matched_preset = false;
+      if (rt->rgb_func == PIPE_BLEND_ADD && rt->alpha_func == PIPE_BLEND_ADD &&
+          rt->rgb_src_factor == rt->alpha_src_factor && rt->rgb_dst_factor == rt->alpha_dst_factor) {
+         const unsigned sf = rt->rgb_src_factor, df = rt->rgb_dst_factor;
+         if (sf == PIPE_BLENDFACTOR_SRC_ALPHA && df == PIPE_BLENDFACTOR_INV_SRC_ALPHA)
+            st.blend = TTR_BLEND_ALPHA, matched_preset = true;
+         else if (sf == PIPE_BLENDFACTOR_ONE && df == PIPE_BLENDFACTOR_ONE)
+            st.blend = TTR_BLEND_ADD, matched_preset = true;
+         else if (sf == PIPE_BLENDFACTOR_ONE && df == PIPE_BLENDFACTOR_INV_SRC_ALPHA)
+            st.blend = TTR_BLEND_PREMULTIPLIED, matched_preset = true;
+         else if (sf == PIPE_BLENDFACTOR_DST_COLOR && df == PIPE_BLENDFACTOR_ZERO)
+            st.blend = TTR_BLEND_MULTIPLY, matched_preset = true;
+         else if (sf == PIPE_BLENDFACTOR_SRC_ALPHA && df == PIPE_BLENDFACTOR_ONE)
+            st.blend = TTR_BLEND_ALPHA_ADD, matched_preset = true;
+      }
+      if (!matched_preset) {
+         ttr_blend_desc bd;
+         memset(&bd, 0, sizeof bd);
+         if (!blend_factor_ok(rt->rgb_src_factor, has_alpha, false, &bd.rgb_src) ||
+             !blend_factor_ok(rt->rgb_dst_factor, has_alpha, false, &bd.rgb_dst) ||
+             !blend_op_ok(rt->rgb_func, &bd.rgb_op) ||
+             !blend_factor_ok(rt->alpha_src_factor, has_alpha, true, &bd.alpha_src) ||
+             !blend_factor_ok(rt->alpha_dst_factor, has_alpha, true, &bd.alpha_dst) ||
+             !blend_op_ok(rt->alpha_func, &bd.alpha_op))
+            return "blend factors or equation";
+         memcpy(bd.const_color, lp->blend_color.color, sizeof bd.const_color);
+         t->draw_blend_ex = bd;
+         t->draw_has_blend_ex = true;
+      }
    }
    t->draw_state = st;
-   t->own_state = !(st.depth_func == TTR_DEPTH_LESS && st.depth_write && st.blend == TTR_BLEND_NONE);
+   t->own_state = !(st.depth_func == TTR_DEPTH_LESS && st.depth_write && st.blend == TTR_BLEND_NONE &&
+                    t->draw_color_write && !t->draw_has_blend_ex);
 
    const struct lp_fragment_shader *fs = lp->fs;
-   if (!fs)
+   if (!fs) {
+      if (!t->draw_color_write) {
+         t->shaded = false;
+         t->prog = NULL;
+         t->draw_n_tex = 0;
+         t->color_slot = -1;
+         t->flat = true;
+         t->perspective = false;
+         return NULL;
+      }
       return "no fragment shader";
+   }
    /* What the shader uses decides, not what is bound (lavapipe binds null descriptors whatever the shader does). */
    const nir_shader *nir = fs->base.ir.nir;
    if (!nir || BITSET_LAST_BIT(nir->info.images_used) || nir->info.num_ssbos ||
@@ -829,6 +953,16 @@ state_refused(struct lp_tensix *t)
       return "images or storage buffers";
    if (nir->info.outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) | BITFIELD64_BIT(FRAG_RESULT_STENCIL) | BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
       return "shader writes depth, stencil or sample mask";
+   /* Depth-only / Z-prepass draw with no discard and no side effects: fragment shader has no observable output. */
+   if (!t->draw_color_write && !nir->info.fs.uses_discard) {
+      t->shaded = false;
+      t->prog = NULL;
+      t->draw_n_tex = 0;
+      t->color_slot = -1;
+      t->flat = true;
+      t->perspective = false;
+      return NULL;
+   }
    const char *why = NULL;
    unsigned n_vk_tex = 0;
    const struct lp_vk_tex_loc *vk_tex = NULL;
@@ -921,6 +1055,14 @@ static void
 submit_batch(struct lp_tensix *t)
 {
    const bool persp = t->batch_perspective && t->batch_rhw_varies;
+   if (t->nverts) {
+      if (t->batch_scissor_en)
+         t->api.frame_set_scissor(t->ctx, t->batch_scissor[0], t->batch_scissor[1], t->batch_scissor[2], t->batch_scissor[3]);
+      else
+         t->api.frame_set_scissor(t->ctx, 0, 0, (int32_t)t->width, (int32_t)t->height);
+      t->api.frame_set_color_mask(t->ctx, t->batch_color_write ? 0xFu : 0x0u);
+      t->api.frame_set_blend_ex(t->ctx, t->batch_has_blend_ex ? &t->batch_blend_ex : NULL);
+   }
    if (t->nverts && t->zbuf && (!t->batch_own_state || t->batch_state.depth_write))
       t->any_depth_written = true;
    if (t->nverts && t->batch_shaded) {
@@ -988,7 +1130,7 @@ apply_clear(struct lp_tensix *t)
       c.f[i] = t->clear_color[i];
    const bool was_busy = t->busy;
    t->busy = true;   /* the clear passes through our hook */
-   lp_setup_clear(t->setup, &c, t->clear_depth, 0, PIPE_CLEAR_COLOR0 | (t->zbuf ? PIPE_CLEAR_DEPTH : 0));
+   lp_setup_clear(t->setup, &c, t->clear_depth, 0, (t->cbuf ? PIPE_CLEAR_COLOR0 : 0) | (t->zbuf ? PIPE_CLEAR_DEPTH : 0));
    t->busy = was_busy;
 }
 
@@ -1005,32 +1147,37 @@ flush_frame(struct lp_tensix *t)
    t->state = FRAME_NONE;
    if (t->batch_open)
       submit_batch(t);
-   unsigned rs;
-   bool has_alpha;
+   unsigned rs = 0;
+   bool has_alpha = true;
    const int dfmt = t->zbuf ? depth_target_format(t->zformat) : -1;
-   if (!color_format_ok(t->cformat, &rs, &has_alpha) || (t->zbuf && dfmt < 0)) {
+   if ((t->cbuf && !color_format_ok(t->cformat, &rs, &has_alpha)) || (t->zbuf && dfmt < 0)) {
       fprintf(stderr, "tensix: the surface format is not supported; frame dropped\n");
       return;
    }
    wait_rasterizer(t);
    const bool need_device_depth = t->zbuf != NULL && t->any_depth_written;
    const bool need_clear_depth = t->zbuf != NULL && !t->any_depth_written && !t->loaded;
-   uint8_t *dst = llvmpipe_resource_map(t->cbuf, t->clevel, t->cfirst, LP_TEX_USAGE_WRITE_ALL);
+   uint8_t *dst = t->cbuf ? llvmpipe_resource_map(t->cbuf, t->clevel, t->cfirst, LP_TEX_USAGE_WRITE_ALL) : NULL;
    uint8_t *zdst = (need_device_depth || need_clear_depth)
                       ? llvmpipe_resource_map(t->zbuf, t->zlevel, t->zfirst, LP_TEX_USAGE_READ_WRITE)
                       : NULL;
-   if (dst && (zdst || (!need_device_depth && !need_clear_depth))) {
+   if ((!t->cbuf || dst) && (zdst || (!need_device_depth && !need_clear_depth))) {
       const uint32_t flags = (rs != 0 ? TTR_OUT_SWAP_RB : 0) | (has_alpha ? 0 : TTR_OUT_OPAQUE);
+      const uint32_t cstride = t->cbuf ? llvmpipe_resource_stride(t->cbuf, t->clevel) : 0;
       const uint32_t zstride = t->zbuf ? llvmpipe_resource_stride(t->zbuf, t->zlevel) : 0;
       const ttr_depth_target zt = {zdst, zstride, dfmt};
-      if (t->api.frame_end_depth(t->ctx, dst, llvmpipe_resource_stride(t->cbuf, t->clevel), flags,
-                                 need_device_depth ? &zt : NULL, 0) != 0)
-         fprintf(stderr, "tensix: frame failed: %s\n", t->api.last_error());
-      else {
-         if (need_clear_depth)
-            fill_depth_clear(zdst, zstride, t->width, t->height, dfmt, t->clear_depth);
+      if (t->cbuf || need_device_depth) {
+         if (t->api.frame_end_depth(t->ctx, dst, cstride, flags, need_device_depth ? &zt : NULL, 0) != 0) {
+            fprintf(stderr, "tensix: frame failed: %s\n", t->api.last_error());
+         } else {
+            if (need_clear_depth)
+               fill_depth_clear(zdst, zstride, t->width, t->height, dfmt, t->clear_depth);
+            t->frames++;
+            DBG(t, "frame rendered (%s)", t->api.context_report(t->ctx));
+         }
+      } else if (need_clear_depth) {
+         fill_depth_clear(zdst, zstride, t->width, t->height, dfmt, t->clear_depth);
          t->frames++;
-         DBG(t, "frame rendered (%s)", t->api.context_report(t->ctx));
       }
    }
    if (zdst)
@@ -1057,13 +1204,13 @@ begin_frame_state(struct lp_tensix *t, const float color[4], float depth, bool l
    t->clear_depth = depth;
    t->width = lp->framebuffer.width;
    t->height = lp->framebuffer.height;
-   t->cbuf = lp->framebuffer.cbufs[0].texture;
+   t->cbuf = lp->framebuffer.nr_cbufs > 0 ? lp->framebuffer.cbufs[0].texture : NULL;
    t->zbuf = lp->framebuffer.zsbuf.texture;
-   t->cformat = lp->framebuffer.cbufs[0].format;
+   t->cformat = t->cbuf ? lp->framebuffer.cbufs[0].format : PIPE_FORMAT_NONE;
    t->zformat = lp->framebuffer.zsbuf.format;
-   t->clevel = lp->framebuffer.cbufs[0].level;
+   t->clevel = t->cbuf ? lp->framebuffer.cbufs[0].level : 0;
    t->zlevel = lp->framebuffer.zsbuf.level;
-   t->cfirst = lp->framebuffer.cbufs[0].first_layer;
+   t->cfirst = t->cbuf ? lp->framebuffer.cbufs[0].first_layer : 0;
    t->zfirst = lp->framebuffer.zsbuf.first_layer;
 }
 
@@ -1078,10 +1225,12 @@ lp_tensix_clear(struct lp_tensix *t, const union pipe_color_union *color, double
    t->load_attempts = 0;
    struct llvmpipe_context *lp = t->lp;
    const unsigned both = PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH;
+   const bool has_color = lp->framebuffer.nr_cbufs == 1 && lp->framebuffer.cbufs[0].texture != NULL;
    const bool has_depth = lp->framebuffer.zsbuf.texture != NULL;
-   /* A clear of the colour buffer and, if there is a depth buffer, of the depth buffer (its stencil bits are not touched). */
-   const bool full = (flags & PIPE_CLEAR_COLOR0) && (!has_depth || (flags & PIPE_CLEAR_DEPTH)) && !(flags & PIPE_CLEAR_STENCIL) &&
-                     !(flags & ~(both | PIPE_CLEAR_STENCIL));
+   /* A clear of the colour buffer (when present) and, if there is a depth buffer, of the depth buffer (stencil untouched). */
+   const bool full = (!has_color || (flags & PIPE_CLEAR_COLOR0)) && (!has_depth || (flags & PIPE_CLEAR_DEPTH)) &&
+                     !(flags & PIPE_CLEAR_STENCIL) && !(flags & ~(both | PIPE_CLEAR_STENCIL)) &&
+                     (has_color || has_depth);
    if (!full || !framebuffer_ok(lp)) {
       t->clears_not_taken++;
       DBG(t, "clear not taken (flags 0x%x%s; framebuffer %ux%u, %u colour buffers, depth buffer %s)", flags, full ? ", framebuffer not supported" : "",
@@ -1090,9 +1239,10 @@ lp_tensix_clear(struct lp_tensix *t, const union pipe_color_union *color, double
       return flags;
    }
    DBG(t, "clear taken: %ux%u, colour format %d, depth format %d", lp->framebuffer.width, lp->framebuffer.height,
-       (int)lp->framebuffer.cbufs[0].format, (int)lp->framebuffer.zsbuf.format);
+       has_color ? (int)lp->framebuffer.cbufs[0].format : -1, (int)lp->framebuffer.zsbuf.format);
    /* Everything drawn before this clear is overwritten by it: an open frame is dropped, not rendered. */
-   begin_frame_state(t, color->f, has_depth ? (float)depth : 1.0f, false);
+   const float zero_c[4] = {0, 0, 0, 1};
+   begin_frame_state(t, has_color ? color->f : zero_c, has_depth ? (float)depth : 1.0f, false);
    return 0;
 }
 
@@ -1169,10 +1319,11 @@ open_loaded_frame(struct lp_tensix *t)
       DBG(t, "no frame opened: %s", t->why);
       return;
    }
-   unsigned rs;
-   bool has_alpha;
+   unsigned rs = 0;
+   bool has_alpha = true;
    const struct pipe_framebuffer_state *fb = &lp->framebuffer;
-   if (!color_format_ok(fb->cbufs[0].format, &rs, &has_alpha))
+   const bool has_color = fb->nr_cbufs == 1 && fb->cbufs[0].texture != NULL;
+   if (has_color && !color_format_ok(fb->cbufs[0].format, &rs, &has_alpha))
       return;
    const int dfmt = fb->zsbuf.texture ? depth_target_format(fb->zsbuf.format) : -1;
    if (fb->zsbuf.texture && dfmt < 0)
@@ -1185,21 +1336,23 @@ open_loaded_frame(struct lp_tensix *t)
    wait_rasterizer(t);
    t->busy = was_busy;
 
-   bool ok = false;
+   bool ok = !has_color;
    float color[4] = {0, 0, 0, 1}, depth = 1.0f;
-   const uint8_t *c = llvmpipe_resource_map(fb->cbufs[0].texture, fb->cbufs[0].level, fb->cbufs[0].first_layer, LP_TEX_USAGE_READ);
-   if (c) {
-      uint32_t w;
-      if (uniform_surface(c, llvmpipe_resource_stride(fb->cbufs[0].texture, fb->cbufs[0].level), fb->width, fb->height, 4,
-                          has_alpha ? 0xffffffffu : 0x00ffffffu, &w)) {
-         const uint32_t b[4] = {w & 0xff, (w >> 8) & 0xff, (w >> 16) & 0xff, (w >> 24) & 0xff};
-         color[0] = (float)b[rs == 0 ? 0 : 2] / 255.0f;
-         color[1] = (float)b[1] / 255.0f;
-         color[2] = (float)b[rs == 0 ? 2 : 0] / 255.0f;
-         color[3] = has_alpha ? (float)b[3] / 255.0f : 1.0f;
-         ok = true;
+   if (has_color) {
+      const uint8_t *c = llvmpipe_resource_map(fb->cbufs[0].texture, fb->cbufs[0].level, fb->cbufs[0].first_layer, LP_TEX_USAGE_READ);
+      if (c) {
+         uint32_t w;
+         if (uniform_surface(c, llvmpipe_resource_stride(fb->cbufs[0].texture, fb->cbufs[0].level), fb->width, fb->height, 4,
+                             has_alpha ? 0xffffffffu : 0x00ffffffu, &w)) {
+            const uint32_t b[4] = {w & 0xff, (w >> 8) & 0xff, (w >> 16) & 0xff, (w >> 24) & 0xff};
+            color[0] = (float)b[rs == 0 ? 0 : 2] / 255.0f;
+            color[1] = (float)b[1] / 255.0f;
+            color[2] = (float)b[rs == 0 ? 2 : 0] / 255.0f;
+            color[3] = has_alpha ? (float)b[3] / 255.0f : 1.0f;
+            ok = true;
+         }
+         llvmpipe_resource_unmap(fb->cbufs[0].texture, fb->cbufs[0].level, fb->cbufs[0].first_layer);
       }
-      llvmpipe_resource_unmap(fb->cbufs[0].texture, fb->cbufs[0].level, fb->cbufs[0].first_layer);
    }
    if (ok && fb->zsbuf.texture) {
       ok = false;
@@ -1405,6 +1558,8 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
    /* The first triangle of a draw (or of a changed fragment shader or state): the batch of the previous one goes to the frame. */
    if (!t->batch_open) {
       const char *why = t->shaded ? register_shader(t) : NULL;
+      if (!why && t->draw_has_blend_ex && t->api.frame_set_blend_ex(t->ctx, &t->draw_blend_ex) != 0)
+         why = "too many custom blend states in frame";
       if (why) {
          refuse(t, why);
          return false;
@@ -1412,6 +1567,11 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
       t->batch_open = true;
       t->batch_state = t->draw_state;
       t->batch_own_state = t->own_state;
+      t->batch_color_write = t->draw_color_write;
+      t->batch_scissor_en = t->draw_scissor_en;
+      memcpy(t->batch_scissor, t->draw_scissor, sizeof t->batch_scissor);
+      t->batch_has_blend_ex = t->draw_has_blend_ex;
+      t->batch_blend_ex = t->draw_blend_ex;
       t->batch_shaded = t->shaded;
       t->batch_flat = t->flat;
       t->batch_perspective = t->perspective;
@@ -1455,8 +1615,10 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
             a[i] = src[t->input_slot[i]][t->prog->map[i].comp];
          }
          memset(o->color, 0, sizeof o->color);
-      } else {
+      } else if (t->color_slot >= 0) {
          memcpy(o->color, t->flat ? vprovoke[t->color_slot] : in[k][t->color_slot], 4 * sizeof(float));
+      } else {
+         memset(o->color, 0, sizeof o->color);
       }
       t->nverts++;
    }
@@ -1487,9 +1649,12 @@ lp_tensix_bind_framebuffer(struct lp_tensix *t, const struct pipe_framebuffer_st
       t->load_attempts = 0;
       return;
    }
-   if (fb->nr_cbufs == 1 && fb->cbufs[0].texture == t->cbuf && fb->zsbuf.texture == t->zbuf && fb->width == t->width &&
-       fb->height == t->height && fb->cbufs[0].format == t->cformat && fb->zsbuf.format == t->zformat && fb->cbufs[0].level == t->clevel &&
-       fb->zsbuf.level == t->zlevel && fb->cbufs[0].first_layer == t->cfirst && fb->zsbuf.first_layer == t->zfirst)
+   const struct pipe_resource *fb_cbuf = fb->nr_cbufs == 1 ? fb->cbufs[0].texture : NULL;
+   const bool same_cbuf = (fb->nr_cbufs <= 1) && (fb_cbuf == t->cbuf) &&
+                          (!fb_cbuf || (fb->cbufs[0].format == t->cformat &&
+                                        fb->cbufs[0].level == t->clevel && fb->cbufs[0].first_layer == t->cfirst));
+   if (same_cbuf && fb->zsbuf.texture == t->zbuf && fb->width == t->width && fb->height == t->height &&
+       (!t->zbuf || (fb->zsbuf.format == t->zformat && fb->zsbuf.level == t->zlevel && fb->zsbuf.first_layer == t->zfirst)))
       return;   /* the same surfaces again: the frame goes on */
    lp_tensix_flush(t);
 }

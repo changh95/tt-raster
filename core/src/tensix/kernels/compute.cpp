@@ -142,7 +142,10 @@ void kernel_main() {
             MATH({
                 uint32_t* vis_mask = reinterpret_cast<uint32_t*>(vis_meta);
                 uint16_t* rec_slot = reinterpret_cast<uint16_t*>(vis_meta + kVisMaxRecords * 4u);
+                (void)vis_mask;
+                (void)rec_slot;
                 if (vis_count > 0u && p < vis_pages) {
+#if (RASTER_PLANE_MASK & 5)
                     // Copy this page into contiguous L1 scratch so Pass 2 can shade surviving records without a second DRAM read.
                     uint32_t* dst_p = reinterpret_cast<uint32_t*>(vis_buf + p * kPageBytes);
                     const uint32_t* src_p = reinterpret_cast<const uint32_t*>(page);
@@ -152,6 +155,7 @@ void kernel_main() {
                         dst_p[w + 2] = src_p[w + 2];
                         dst_p[w + 3] = src_p[w + 3];
                     }
+#endif
                     uint32_t slot = first;
                     for (; slot < kRecordsPerPage && vis_done < vis_count && remaining > 0;) {
                         const volatile float* rec = reinterpret_cast<const volatile float*>(page + slot * kRecordBytes);
@@ -166,6 +170,7 @@ void kernel_main() {
                         remaining--;
                     }
                     if (vis_done == vis_count) {
+#if (RASTER_PLANE_MASK & 5)
                         // Pass 1 complete: wait for SFPU stores, scan Dest slot 7 (kSlotId) via Blackhole MMIO
                         // to find surviving records and their exact 32-bit vector masks, then run Pass 2 once per visible pixel.
                         // Always configure Float32 swizzled access explicitly: RISC_DEST_ACCESS_CTRL persists across kernels.
@@ -204,6 +209,7 @@ void kernel_main() {
                                 DST_SYNC_MODE, DST_ACCUM_MODE, raster_triangle_shader, 0, VectorMode::RC_custom, rec,
                                 prog_table, tile_cx, tile_cy, vm, -static_cast<float>(r + 1u), tex_mbx);
                         }
+#endif
                         // Pass 3 (same page tail): any transparent or discard records following on this page.
                         for (; slot < kRecordsPerPage && remaining > 0;) {
                             const volatile float* rec = reinterpret_cast<const volatile float*>(page + slot * kRecordBytes);
