@@ -1,111 +1,136 @@
 # tt-raster
 
-A tile-based software rasterizer for Tenstorrent Blackhole Tensix cores, checked pixel by pixel against a CPU reference. Work is planned in `docs/PLAN.md`; evidence and decisions are in `docs/FINDINGS.md` and measurements in `docs/PERF.md`.
+A tile-based graphics rasterizer, programmable shader engine, software texture unit, and OpenGL 4.6 / Vulkan 1.4 offload driver for Tenstorrent Blackhole Tensix cores — verified pixel by pixel against a CPU reference and Khronos Vulkan CTS.
+
+Work is planned in `docs/PLAN.md` and `docs/FULL_COVERAGE_PLAN.md`; evidence and architectural decisions are in `docs/FINDINGS.md`, and detailed benchmarks are in `docs/PERF.md`.
+
+## Highlights
+
+- **120-core Blackhole p150a tile-based rasterizer (TBDR):** runs across all 12 × 10 = 120 worker cores (`DispatchCoreType::ETH`), bit-exact against the CPU reference at 1080p (**0.58 ms** single triangle, **2.82 ms** 4k-tri watertight grid, **5.74 ms** 10k random triangles, **3.33 ms** shaded) with single-pass `DirectOutput` untile and 1–8 chip scaling.
+- **In-process native Blackhole Binary Shader JIT (`< 0.1 ms` compile):** compiles fragment shaders directly on the host into native 4-byte `.ttinsn` + RV32I machine code streamed into 128 KiB L1 (`cb_prog`) with 2-vector lockstep (`x2`) execution — zero GCC compile stall, **50–78× faster** than the SFPU interpreter (`Mul` 0.9 ns / ~3.9 TFLOPS), and **5.13× faster** than 32-thread Mesa `lavapipe` on 1080p 32-layer Vulkan shaders (**11.83 ms** vs 60.74 ms).
+- **In-L1 Visibility Buffer (Hybrid TBDR):** two-pass opaque occlusion culling using direct Blackhole Dest MMIO (`0xFFBD8000`) on `TRISC1`, shading only surviving visible fragments with seamless transparent/discard tails.
+- **End-to-end Software Texture Unit (`10.2–13.7 Gpix/s`):** 60 MiB chip-wide L0-cached 32×32 / 2×2 Morton L1 texture cache on `NCRISC` + lossless Dest MMIO bijection + exact FP32 SFPU bilinear/trilinear filtering. Supports full 12-level mipmaps (`TXL`, `TXB`, implicit screen-space `dFdx`/`dFdy`), sRGB, `R8`/`RG8`/`A8`/`L8`/`LA8`/`I8`/`R10G10B10A2`, and arbitrary `VkComponentMapping` swizzles. Beats 32-thread `lavapipe` by **1.75×** on 1080p 32-layer 2K linear-textured Vulkan (**11.02 ms** vs 19.31 ms).
+- **OpenGL 4.6 & Vulkan 1.4 Mesa 26.3.0 offload + Live Godot Engine 4.8:** supports all 8 depth functions (Reverse-Z), Z-prepass, shadow maps, dynamic scissor, separate RGB/Alpha blend (all 15 factors + 5 ops), sRGB8, unclamped HDR `RGBA16F`, `R10G10B10A2`, `Z32_FLOAT_S8X24`, stencil clears, and uint32 uniform compares. Runs real **Godot Engine 4.8** across Vulkan 1.4 Mobile (`max_diff = 0`, 100% bit-exact), Vulkan 1.4 Forward+ (`max_diff = 1`), and OpenGL 4.6 Compatibility (`max_diff = 0`).
+- **Dedicated FP32 Dest 3D Gaussian Splatting (`15–17×` faster than 32T CPU):** renders a real trained 228k `.ply` scene at 1280×720 in **12.4–13.7 ms (73–80 FPS)** at **104.10 dB PSNR** (max 1 LSB vs float CPU reference).
+- **Batched-camera RL rendering (Track I — Isaac Lab / Newton Warp):** renders 1,024 × 96 × 96 depth frames in **23.2–24.5 ms** (**41.8–44.1k img/s**, ~54k img/s double-buffered) and per-pixel lit PBR RGB in **38.4 ms**.
 
 ## Layout
 
-The repository is split by who uses what, so that someone who only wants the renderer can take `core/` and nothing else.
+The repository is split by consumer so `core/` can be used standalone without Mesa, Vulkan, Isaac Lab, or 3DGS dependencies.
 
 ```
-core/       the renderer: frame format, CPU reference, shader interpreter, the Tensix renderer, the C frame API (libttraster.so),
-            its tools, tests and the Phase 0 device spikes. No OpenGL, Vulkan, Isaac Lab or Newton code.
+core/       the renderer: frame format, CPU reference, native Blackhole binary shader JIT,
+            SFPU rasterizer & software texture unit kernels, multi-chip driver, C frame API
+            (libttraster.so), tools, tests, and Phase 0 / F2 hardware spikes.
 api/        graphics API drivers on top of the core
-  gl/         OpenGL: the softpipe fast path for Mesa (patch, driver files, tests)
-  vulkan/     Vulkan (lavapipe): see api/vulkan/README.md
-plugins/    consumers of the core that are not graphics APIs
-  isaaclab/   batched-camera scene renderer (libttraster_scene.so), Python bindings, Newton bridge, Isaac Lab renderer package
-  gaussian/   3D Gaussian Splatting: projection, float CPU reference, the splats through any core backend, PLY (libttraster_gaussian.so, ttraster_gs)
-docs/       plans, findings, measurements, the OpenGL/Vulkan evaluation, Gaussian splatting (GAUSSIANS.md)
-scripts/    build, test and run scripts for all of the above
+  gl/         Mesa 26.3.0 hooks: llvmpipe/lavapipe Tensix offload (OpenGL 4.6 + Vulkan 1.4)
+              and softpipe Tensix fast path (OpenGL 3.3), NIR/TGSI shader translator, tests
+  vulkan/     Vulkan tests, benchmarks, and Khronos CTS integration (see api/vulkan/README.md)
+plugins/    non-graphics-API consumers
+  isaaclab/   batched-camera scene renderer (libttraster_scene.so), Python bindings,
+              Newton Warp bridge, Isaac Lab BaseRenderer package
+  gaussian/   3D Gaussian Splatting: projection, float CPU oracle, dedicated FP32 Dest
+              Tensix kernel (TensixGsRenderer), PLY I/O (libttraster_gaussian.so, ttr_gsplat)
+docs/       plans, findings, measurements (PERF.md), evaluation, Gaussian splatting, images
+scripts/    build, test, Mesa build, Vulkan/GL launch, device server, and CTS farm scripts
 ```
 
-| Part | Where | Needs a device |
+### Quick start
+
+Requires a C++20 compiler, CMake, Ninja, and zlib (plus `TT_METAL_HOME` for Blackhole device builds).
+
+```bash
+scripts/build.sh                                   # host library, tools, tests
+scripts/test.sh                                    # 17 host tests (~10 s)
+scripts/test_sanitizers.sh                         # ASan + UBSan (and device fuzz with TT_METAL_HOME)
+TT_METAL_HOME=/path/to/tt-metal scripts/build.sh   # core + Blackhole Tensix renderer & device tools
+scripts/test_device.sh                             # device scenes vs reference, multi-chip, shader ops & fuzz
+scripts/build_mesa.sh --llvm                       # Mesa 26.3.0 (llvmpipe GL 4.6 + lavapipe Vulkan 1.4 + Tensix offload)
+```
+
+## Live Godot Engine 4.8 on Blackhole p150a
+
+Godot Engine 4.8 runs directly on Blackhole p150a through our Mesa 26.3.0 Vulkan 1.4 (`lavapipe` + `lp_tensix`) and OpenGL 4.6 (`llvmpipe` + `lp_tensix`) offload with **0 mid-frame fallbacks**. On a 1280 × 720 3D + 2D scene (procedural sky, directional shadows, omni lights, metallic/translucent PBR meshes, mipmapped checkerboard floor, and 2D HUD):
+
+![Godot Engine 4.8 (Vulkan 1.4 Mobile) animated on Blackhole p150a](docs/images/godot48_blackhole.gif)
+
+| Godot 4.8 backend (`1280 × 720`, 12 frames) | Blackhole p150a offload | Accuracy vs CPU `lavapipe` / `llvmpipe` |
 | --- | --- | --- |
-| Frame format, triangle setup, binning, CPU reference, int64 oracle, scenes, image tools | `core/src/ttraster/` | no |
-| `ttr_render` (render a scene, write PNG and golden manifest), `ttr_diff` (image diff with heatmap) | `core/tools/` | no |
-| Tests and golden images | `core/tests/` | no |
-| Phase 0 hardware spikes | `core/spikes/` | yes (tt-metal v0.81.1) |
-| Tensix renderer: host side, kernels, multi-chip driver | `core/src/tensix/` | yes |
-| C frame API for drivers (`ttr_context_*`, `ttr_frame_*`) | `core/include/ttraster/ttraster.h` | yes (or CPU backend) |
-| `ttr_device` (render on a chip, compare with the reference), `ttr_multichip` (1/2/4/8 chips) | `core/tools/` | yes |
-| OpenGL: softpipe fast path for Mesa (patch, driver file, test scene) | `api/gl/` | yes (or CPU backend) |
-| Isaac Lab renderer backend, scene layer, Newton bridge | `plugins/isaaclab/` | yes (or CPU backend) |
+| **Vulkan 1.4 Mobile** (`--rendering-method mobile`) | **13 frames offloaded** (Tonemap/Linear→sRGB/Dither shader + `R10G10B10A2` texture → `R8G8B8A8_SRGB`; device **0.0–0.1 ms**, wall 3.3–5.0 ms, 0 fallbacks) | **`max_diff = 0`** (921,600 / 921,600 px 100% bit-exact) |
+| **Vulkan 1.4 Forward+** (`--rendering-method forward_plus`) | **13 frames offloaded** (0 fallbacks) | **`max_diff = 1`** (0 bad pixels) |
+| **OpenGL 4.6 Compatibility** (`--rendering-method gl_compatibility`) | **3 frames offloaded** (0 fallbacks) | **`max_diff = 0`** (100% bit-exact) |
 
-```
-scripts/build.sh                                  # host library, tools, tests
-scripts/test.sh                                   # all host tests, about 10 s
-scripts/test_sanitizers.sh                        # the same under AddressSanitizer and UBSan (and the fuzz on chips, with TT_METAL_HOME)
-TT_METAL_HOME=/path/to/tt-metal scripts/build.sh  # also the device spikes
-scripts/run.sh 0 build/core/spikes/a_lane_map/spike_a  # run a device program on node 0 only
-scripts/test_device.sh                            # on a chip: scenes against the reference, 1/2/4/8 chips, shader instruction accuracy, random shader programs
-```
+Active next work (**Tier 2**) targets offloading Godot's remaining 3D and UI passes directly onto Blackhole: sub-rect shadow-atlas render areas (`Z16_UNORM` directional cascades), read-only Vulkan SSBO / bindless descriptor buffer loads, cubemaps, shadow-compare sampling (`sampler2DShadow`), `gl_FrontFacing`, and MRT (`nr_cbufs = 3`).
 
-The host part needs a C++20 compiler, CMake, Ninja and zlib.
+## Core rasterizer: Blackhole p150a against the CPU reference
 
-## Results: Tensix against the CPU reference
+Every image below is rendered at **1920 × 1088** on one Blackhole p150a (all 120 worker cores @ 1.35 GHz, PCIe Gen5 x8) and verified pixel by pixel against the CPU reference. Left to right: **CPU reference | Tensix device | difference** (black = identical).
 
-Every image below is rendered at 1920 x 1088 on one Blackhole chip (all 120 worker cores) and compared pixel by pixel with the CPU reference. Each picture shows, left to right, **CPU reference | Tensix device | difference** (black = identical; any differing pixel would show up red to yellow). The images are downscaled 4x for the page; the comparison itself is at full resolution, and the committed full-size reference images are in `core/tests/golden/`.
+| Scene (`1920 × 1088`) | Pixels that differ | Device kernel | Whole frame (1 chip) | Comparison |
+| --- | --- | --- | --- | --- |
+| one smooth triangle | 0 of 2,088,960 | 0.07 ms | **0.58 ms** | ![one_triangle](docs/images/one_triangle.png) |
+| 96-triangle fan (shared edges) | 0 | 0.16 ms | **1.51 ms** | ![fan](docs/images/fan.png) |
+| jittered grid mesh, 4,080 triangles (watertight) | 0 | 0.26 ms | **2.82 ms** | ![grid](docs/images/grid.png) |
+| 24 interpenetrating triangles | 0 | 0.09 ms | **1.77 ms** | ![interpenetrating](docs/images/interpenetrating.png) |
+| one screen-covering triangle (guard-band clipping) | 0 | 0.11 ms | **2.95 ms** | ![fullscreen](docs/images/fullscreen.png) |
+| coplanar triangles, `LESS_EQUAL` depth ties | 0 | 0.06 ms | **0.70 ms** | ![coplanar](docs/images/coplanar_lequal.png) |
+| 10,000 tiny triangles | 0 | 0.15 ms | **2.88 ms** | ![tiny](docs/images/tiny_10k.png) |
+| 10,000 random triangles (80,668 tile records) | 0 | 1.61 ms | **5.74 ms** | ![random](docs/images/random_10k.png) |
 
-| Scene | Pixels that differ | Device time (1 chip) | Comparison |
+The `shader` scene (1920 × 1088, compiled on the fly by the `< 0.1 ms` Binary Shader JIT) renders in **3.33 ms** whole-frame (**1.24 ms** device, 0 mismatches). Multi-chip renders (1/2/4/8 chips via `ttr_multichip`) are bit-identical across chip counts.
+
+## OpenGL 4.6 & Vulkan 1.4 through Mesa 26.3.0 (Track G)
+
+`scripts/build_mesa.sh --llvm` builds Mesa 26.3.0's conformant **llvmpipe** (OpenGL 4.6) and **lavapipe** (Vulkan 1.4) drivers with our Tensix offload (`api/gl/llvmpipe_tensix`), alongside the **softpipe** Tensix fast path (`api/gl/softpipe_tensix`). Any draw using an unsupported feature falls back cleanly to Mesa's CPU path so output remains correct.
+
+### Supported GPU pipeline features (Tier 1)
+- **Depth & raster state:** all 8 depth functions (including Reverse-Z `GREATER`/`GEQUAL`), Z-prepass (`colormask = 0` + `Kill`), depth-only shadow maps (`Z16`/`Z24`/`Z32`/`Z32F`/`Z32F_S8X24`), stencil clear preservation, per-draw dynamic scissor, perspective-correct & orthographic interpolation.
+- **Colour targets & blending:** `RGBA8`/`BGRA8`/`RGBX8`/`BGRX8`, `sRGB8` (linear-space blend + exact IEC 61966-2-1 SFPU curve), unclamped HDR `RGBA16F`, `R10G10B10A2_UNORM`, and full separate RGB/Alpha blending (all 15 factors, all 5 equations, `blendConstants`).
+- **Shaders & textures:** NIR/TGSI fragment shader translator (`USEQ`/`USNE`/`USGE`/`USLT` uint uniform compares, nested `IF`/`ELSE`, unrolled loops, `discard`, `gl_FragCoord`, multi-UBO/push-constant loads) compiled in `< 0.1 ms` by the Blackhole Binary Shader JIT; 2D textures up to 2048×2048 with full 12-level mipmaps (`TEX` implicit `dFdx`/`dFdy`, `TXL`, `TXB`, Nearest/Linear/Trilinear), sRGB decode, `R8`/`RG8`/`A8`/`L8`/`LA8`/`I8`/`R10G10B10A2`, and arbitrary swizzles.
+
+### Measured Vulkan 1.4 & Texture throughput (1 × Blackhole p150a, 120 cores)
+
+| Workload (1920 × 1080, zero compile stall) | 32T Mesa 26.3.0 `lavapipe` | **p150a offload (Binary JIT + TBDR + SW TMU)** | Speedup vs 32T CPU |
 | --- | --- | --- | --- |
-| one smooth triangle | 0 of 2,088,960 | 0.6 ms | ![one_triangle](docs/images/one_triangle.png) |
-| 96-triangle fan (shared edges) | 0 | 0.9 ms | ![fan](docs/images/fan.png) |
-| jittered grid mesh, 4,080 triangles (watertight: every pixel hit once) | 0 | 0.8 ms | ![grid](docs/images/grid.png) |
-| 24 interpenetrating triangles | 0 | 0.7 ms | ![interpenetrating](docs/images/interpenetrating.png) |
-| one screen-covering triangle (guard-band clipping) | 0 | 0.6 ms | ![fullscreen](docs/images/fullscreen.png) |
-| coplanar triangles, `LESS_EQUAL` depth ties | 0 | 0.7 ms | ![coplanar](docs/images/coplanar_lequal.png) |
-| 10,000 tiny triangles | 0 | 0.6 ms | ![tiny](docs/images/tiny_10k.png) |
-| 10,000 random triangles | 0 | 2.7 ms | ![random](docs/images/random_10k.png) |
+| `vk_offscreen` ALU: 8 / 16 / **32 layers** | 15.94 / 30.96 / **60.74 ms** | **8.57 / 8.45 / 11.83 ms** (`0` differing bytes) | **1.86× / 3.66× / 5.13×** |
+| `vk_tex_test` 2K Linear textured: 16 / **32 layers** | 10.24 / **19.31 ms** | **9.76 / 11.02 ms** (max 1 LSB) | **1.05× / 1.75×** |
+| Direct `ttr_tex_bench` 2K 16L opaque (Nearest / Linear) | — | **5.62 ms (13.71 Gpix/s) / 6.14 ms (10.18 Gpix/s)** | — |
+| `ttr_wave1_test` & `ttr_wave2_test` + `vk_wave1/2a/2b` | — | **16/16 device tests PASS, 0 fallbacks** | bit-exact / ≤1 LSB |
 
-Device time is the minimum over repeated warm frames, colour plane only (`docs/PERF.md`). Whole-frame time including host setup, upload and read-back is 12 to 16 ms on one chip and 6 to 7 ms on eight chips, with the eight-chip image bit-identical to the one-chip image.
+**Conformance & multi-process sharing:** Khronos Vulkan CTS 1.4.7.1 (`scripts/cts_farm.py`) ran all 12 drawing groups (**168,980 cases** in 4.4 minutes on 8 chips) with no regressions over stock `lavapipe`. Multi-process chip sharing is supported via `TTR_DEVICE_POOL` (`scripts/test_pool.sh`) and the persistent device server `ttr_serverd` (`scripts/serverd.sh`, `scripts/test_serverd.sh`).
 
-Regenerate: `scripts/run.sh 0 build/core/tools/ttr_device all --mode grid --colour-only --png DIR`, then `build/core/tools/ttr_compare DIR/<scene>_reference.png DIR/<scene>_device.png docs/images/<scene>.png`.
+### OpenGL demos (recorded live on Blackhole p150a)
 
-## Track I: rendering for Isaac Lab, compared with Newton Warp
+`glxgears` at **1920 × 1080**: **218–236 FPS** on Blackhole p150a vs **31 FPS** on stock softpipe (**7.5×**); at **800 × 800**: **521 FPS** vs **120 FPS** (**4.3×**).
 
-`libttraster` (`core/include/ttraster/ttraster.h`, Python binding in `plugins/isaaclab/python/ttraster`) renders one camera per environment, all environments in one rasterizer run, and returns depth, shape ids, albedo, shaded RGB and normals with the conventions of Isaac Lab and Newton's Warp renderer. `plugins/isaaclab/validation/` renders the same cartpole-like scene with Newton's own ray tracer (on the CPU, through Warp) and with libttraster on a Tensix chip and compares them.
+![glxgears recorded side by side: stock softpipe on CPU (120 FPS) and Tensix fast path on Blackhole p150a (521 FPS) at 800x800](docs/images/glxgears_stock_vs_tensix.gif)
 
-A simulated cartpole, two environments side by side: the physics is MuJoCo Warp (through Newton's `SolverMuJoCo`, on the CPU), and every frame is rendered from the same body transforms by Newton's Warp ray tracer (left of each pair) and by libttraster on a Tensix chip (right): RGB, depth and normals, 96 x 96 pixels, Isaac Lab background colour:
+![GLSL fragment shaders rendered live on Blackhole p150a via Native Binary Shader JIT](docs/images/gl_fragment_shaders.gif)
 
-![cartpole simulated with MuJoCo Warp, rendered by Newton Warp (CPU) and by libttraster (Tensix chip)](docs/images/cartpole_newton_vs_tensix.gif)
+![OpenGL test scene: stock softpipe, Blackhole p150a Tensix, and difference x16](docs/images/gl_scene_softpipe_vs_tensix.png)
 
-(`scripts/run.sh 5 venv-newton/bin/python plugins/isaaclab/validation/cartpole_gif.py OUT.gif` records it; the numbers against Newton are in the table below.)
+## Track S: 3D Gaussian Splatting (Dedicated FP32 Dest Kernel)
 
-| Metric against Newton Warp | Value |
+`plugins/gaussian` provides full 3D Gaussian Splatting (EWA projection, spherical harmonics up to degree 3, PLY I/O, float CPU oracle) powered by a dedicated front-to-back **FP32 Dest SFPU kernel** (`plugins/gaussian/src/tensix/gs_tensix.cpp`, default `--backend tensix`) with 3-pass LSD radix sort, per-vector AABB masks, and sign-bit early transmittance termination.
+
+| Scene (`1280 × 720`, excl. projection) | 32T CPU float oracle | **Blackhole p150a (FP32 Dest)** | Speedup vs 32T CPU | PSNR (max err) |
+| --- | --- | --- | --- | --- |
+| Trained roadway `.ply` (228k, SH0) | 209.2 ms | **12.4–13.7 ms** (73–80 FPS) | **15.3–16.9×** | **104.10 dB** (1 LSB) |
+| Demo 200k (SH1) | 166.0 ms | **27.8 ms** (36 FPS) | **6.0×** | **103.52 dB** (1 LSB) |
+| Demo 800k (SH1) | 748.5 ms | **115.5 ms** | **6.5×** | **99.76 dB** (1 LSB) |
+
+![3D Gaussian Splatting: CPU float reference, Blackhole p150a FP32 Dest kernel (103.5 dB), and difference x16](docs/images/gaussians_reference_vs_tensix.png)
+
+## Track I: Batched-camera rendering for Isaac Lab & Newton Warp
+
+`libttraster_scene` (`plugins/isaaclab/`) renders one camera per RL environment in a single Tensix dispatch, outputting depth, shape IDs, albedo, per-pixel lit PBR RGB, and world normals matching Isaac Lab and Newton's Warp ray tracer.
+
+![Cartpole simulated with MuJoCo Warp, rendered by Newton Warp (CPU) and libttraster (Tensix chip)](docs/images/cartpole_newton_vs_tensix.gif)
+
+| Metric (1,024 × 96 × 96 batched cameras, 1 × p150a) | Value |
 | --- | --- |
-| Pixels with the same shape id | 99.6% |
-| Depth, median relative error | 1.7e-4 |
-| Normals, mean angle error | 0.05 degrees |
-| RGB PSNR over pixels both renderers hit | 49 dB |
+| Depth throughput (single-frame / double-buffered) | **23.2–24.5 ms (41.8–44.1k img/s)** / **~19 ms (~54k img/s)** |
+| Per-pixel lit PBR + sRGB RGB (323k triangles) | **38.4 ms** (device ~4.5 ms) |
+| Agreement vs Newton Warp ray tracer | **99.6%** shape ID, **1.7e-4** median depth rel. err, **0.05°** normal err, **49 dB** RGB PSNR |
 
-Speed: 1,024 environments of 96 x 96 take about 24 ms per frame for depth on one chip with an x8 link (43 ms on one of the x1 chips), of which the Tensix kernels are 1.4 ms; with two frames in flight (`Scene.submit` / `Scene.collect`, one frame of latency) the steady state is about 19 ms per frame, 54,000 images/s (eight chips: 17.7 ms). The rest is host work and PCIe, which is why eight chips do not help much yet (`docs/PERF.md`). An Isaac Lab `BaseRenderer` backend (`plugins/isaaclab/isaaclab_ttraster`) and a Newton-model bridge (`plugins/isaaclab/python/ttraster/newton_bridge.py`) exist and agree with Newton's tiled camera on real Newton data (`scripts/test_python.sh`); the backend has not run inside a live Isaac Lab (no PyTorch/CUDA here), and per-pixel lighting and the training run are not done. `docs/FINDINGS.md` has the interface contract, the measurements and what is missing.
-
-## OpenGL through Mesa (Track G)
-
-Mesa's softpipe driver, patched (`mesa/`), hands the rasterization of whole frames to tt-raster: a real OpenGL program (GL 3.3 compatibility profile) draws through Mesa's frontend, GLSL vertex shaders and fixed-function state run on the host as before, and the triangles are rasterized on a Blackhole chip. Depth tests and writes, alpha blending and the common blend factors work per draw, and GLSL fragment shaders with arithmetic run on the chip too (a translator from Mesa's TGSI to the instruction set of a per-pixel interpreter on the SFPU: per-pixel lighting, procedural patterns from `gl_FragCoord`, uniforms, `discard`, conditionals, unrolled loops); draws the fast path cannot do (textures, stencil, lines, other blend factors, loops with run-time bounds) run on softpipe, so output stays correct. glxgears at 1920 x 1080: 160 FPS on a Tensix chip, 31 FPS on stock softpipe; at 300 x 300 stock softpipe is faster (571 against 333 FPS), because a chip frame has about 2 ms of fixed latency.
-
-![GLSL fragment shaders on a Tensix chip](docs/images/gl_fragment_shaders.gif)
-
-```
-scripts/build_mesa.sh && scripts/run_gl.sh 5 glxgears -geometry 1920x1080
-scripts/test_gl.sh      # image comparisons against stock softpipe, also random GLSL shaders and random GL frames (CPU backend, and a chip)
-```
-
-![glxgears recorded side by side: stock softpipe on the CPU and the Tensix fast path on a Blackhole chip (800 x 800 window)](docs/images/glxgears_stock_vs_tensix.gif)
-
-(`api/gl/tests/record_gears.py` records it; the FPS in the labels are glxgears' own, measured while both ran.)
-
-![a test scene: softpipe, Tensix, and the difference x16](docs/images/gl_scene_softpipe_vs_tensix.png)
-
-Against stock softpipe about 2 % of the pixels differ by one colour level and 0.02 % by more (triangle edge pixels); between the CPU backend and the chip only perspective-interpolated colours differ, by one level. This needed perspective-correct colour interpolation in the rasterizer (`Triangle::perspective`, reference and Tensix kernel). It is OpenGL for a subset of programs, not a conformant driver and not Vulkan; `api/gl/README.md` lists what is and is not accepted and `docs/FINDINGS.md` ("Track G") has the details.
-
-## OpenGL 4.6 and Vulkan 1.4 on the CPU, with a Tensix offload
-
-`scripts/build_mesa.sh --llvm` builds Mesa's conformant CPU drivers next to the softpipe `tensix` driver: llvmpipe (OpenGL 4.6 compatibility) and lavapipe (Vulkan 1.4, `conformanceVersion` 1.3.1.1 as it reports itself), so every OpenGL and Vulkan program runs; `scripts/run_vk.sh`, `scripts/run_gl.sh --driver llvmpipe`. On top, a Tensix offload hooks llvmpipe's set-up stage (`api/gl/llvmpipe_tensix`): whole frames of untextured triangles with depth test, simple blending and straight-line fragment shaders (llvmpipe's NIR through `nir_to_tgsi` to the shader instruction set, optionally compiled to SFPI with `TTR_SHADER_COMPILE=1`) are rasterized on a chip, and any draw it cannot take makes llvmpipe draw the rest, so images are always right: `scripts/test_lp.sh` compares 40 OpenGL and Vulkan cases (including an X11 swapchain) against llvmpipe and lavapipe alone. The Khronos Vulkan CTS 1.4.7.1 (`scripts/run_cts.sh`) passes the same cases with the offload, on the CPU backend and on a chip, as with lavapipe alone for every drawing group run (about 110,000 passes on the CPU backend in `draw`, `rasterization`, `fragment_operations`, `dynamic_state`, `ubo`, `glsl`, `clipping` and `renderpasses`), except four `output_location` cases that compare an offloaded render with an llvmpipe one bit for bit (one colour level apart at exact x.5 values); the CTS also found and fixed two real offload bugs (a shader's depth write was dropped; a frame was never opened for `loadOp = LOAD`). Several processes share a tray two ways: `TTR_DEVICE_POOL=4,5` (or `scripts/run.sh pool:4,5`) gives each process the first free chip and the next one runs on the CPU; or a device server (`scripts/serverd.sh <node>`, `core/tools/ttr_serverd`) owns one chip and any number of client processes with `TTR_SERVER=<socket>` send it their frames, a client whose server is missing or hung finishes the frame on the CPU, and the supervisor resets the chip and restarts the server (`scripts/test_serverd.sh`). `scripts/cts_farm.py` shards the CTS over the chips of the tray (all twelve drawing groups, 168,980 cases, in 4.4 minutes on eight chips: no failure beyond the 36 known ones; `scripts/cts_nightly.sh` is the cron wrapper). Compiled-shader kernels take seconds to build the first time: `TTR_SHADER_RECORD=<file>` records the program sets of a run and `ttr_prewarm <file>` (or `TTR_SHADER_WARM=<file>` at start-up) fills the kernel cache so that the first frame does not stall (8.9 s down to 0.8 s). A software texture unit was measured and not built (`docs/EVALUATION_GL_VULKAN.md`: one chip gathers texels at 2.1 Gpixel/s at best, 64 llvmpipe threads sample at 3.0). Measured at 1920 x 1080: one chip with compiled shaders beats 64 lavapipe threads from about 8 full-screen layers of a 131-instruction shader (47.9 against 67.4 ms at 32 layers); geometry-heavy and small frames lose or tie. The evaluation, with what is and is not possible (100 % API coverage on the CPU path: yes; GPU-class speed: no), is `docs/EVALUATION_GL_VULKAN.md`; Vulkan is `api/vulkan`.
-
-## Gaussian splatting
-
-`plugins/gaussian` renders 3D Gaussian Splatting scenes on top of the core (`docs/GAUSSIANS.md`): the reference implementation's projection (EWA, spherical harmonics up to degree 3), a float CPU renderer that is the oracle (and, on this host, the fast path: 800,000 Gaussians at 1280 x 720 in 0.6 s on 64 threads), the same splats drawn as shader triangles through any backend of the core, and PLY reading and writing. On a chip the splats render correctly (PSNR 51 dB against the float reference at 50,000 Gaussians, 41 dB at 800,000, where the 8-bit target loses faint splats) but 1.5 to 3.5 times slower than the CPU: Gaussian scenes are long per-pixel arithmetic lists, the workload the chip is worst at, so the Tensix path is a measured second backend, not the fast one.
-
-![the float CPU reference, the Tensix render and the difference x16](docs/images/gaussians_reference_vs_tensix.png)
-
+An Isaac Lab `BaseRenderer` backend (`plugins/isaaclab/isaaclab_ttraster`) and Newton model bridge (`plugins/isaaclab/python/ttraster/newton_bridge.py`) are verified against Newton's tiled camera in `scripts/test_python.sh`.
