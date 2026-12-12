@@ -166,7 +166,7 @@ index ae0fba4..a5be3ac 100644
        lp_setup_print_triangle(setup, v0, v1, v2);
  
 +   /* Triangles of draws the Tensix offload takes go to libttraster instead of the binner. */
-+   if (lp_tensix_tri(setup->tensix, v0, v1, v2))
++   if (lp_tensix_tri(setup->tensix, v0, v1, v2, front))
 +      return;
 +
     if (lp_setup_zero_sample_mask(setup)) {

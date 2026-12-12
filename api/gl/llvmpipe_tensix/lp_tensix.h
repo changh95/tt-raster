@@ -37,9 +37,9 @@ void lp_tensix_set_prim(struct lp_tensix *t, enum mesa_prim prim);
 /** Called when the setup state is brought up to date before a draw's vertices arrive: decides where this draw's triangles go. */
 void lp_tensix_update(struct lp_tensix *t);
 
-/** Called with every triangle that survived culling (vertices in counter-clockwise order, v0 or v2 the provoking vertex).
- *  Returns true if the offload took it. */
-bool lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], const float (*v2)[4]);
+/** Called with every triangle that survived culling (vertices in counter-clockwise order, v0 or v2 the provoking vertex;
+ *  `front` is true for front-facing triangles). Returns true if the offload took it. */
+bool lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], const float (*v2)[4], bool front);
 
 /** Render the pending frame into the surfaces (llvmpipe has no scene using them that is still being rasterized: the caller waits).
  *  Called whenever llvmpipe flushes. */

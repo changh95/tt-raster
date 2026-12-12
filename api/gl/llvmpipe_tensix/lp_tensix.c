@@ -37,6 +37,7 @@
 #include "lp_tensix_shader.h"
 #include "ttraster_isa.h"
 #include "nir.h"
+#include "nir_builder.h"
 #include "nir/nir_to_tgsi.h"
 #include "tgsi/tgsi_dump.h"
 #include "tgsi/tgsi_parse.h"
@@ -135,6 +136,20 @@ struct lp_vk_tex_loc {
    uint32_t samp_cbuf, samp_offset;
 };
 
+struct lp_vk_buf_loc {
+   uint32_t desc_cbuf, desc_offset;
+   bool is_ssbo;   /* true: lp_jit_buffer.num_elements is bytes; false: 4-byte floats */
+};
+
+enum { LP_VIRT_NONE = 0, LP_VIRT_LOW_F16 = 1, LP_VIRT_HIGH_F16 = 2, LP_VIRT_BIT_NZ = 3, LP_VIRT_FACE = 4 };
+#define LP_MAX_VIRT_IN 16
+struct lp_virt_in {
+   unsigned src_input;   /* original fs->inputs[] index */
+   uint8_t src_comp;     /* 0..3 */
+   uint8_t op;           /* LP_VIRT_* */
+   uint32_t mask;        /* for LP_VIRT_BIT_NZ */
+};
+
 struct lp_resolved_tex {
    const uint8_t *pixels;
    uint32_t width, height, stride;
@@ -182,7 +197,10 @@ struct lp_tensix {
    float clear_depth;
    unsigned clear_stencil;
    bool has_stencil_clear;
-   uint32_t width, height;                  /* of the open frame */
+   uint32_t origin_x, origin_y;             /* sub-rect origin inside the bound surfaces (0, 0 for full frame) */
+   uint32_t width, height;                  /* active size of the open frame (<= 2048) */
+   uint32_t pending_ox, pending_oy;         /* sub-rect computed by state_refused() for open_loaded_frame() */
+   uint32_t pending_rw, pending_rh;
    struct pipe_resource *cbuf, *zbuf;       /* the surfaces the open frame writes */
    unsigned clevel, zlevel, cfirst, zfirst;
    enum pipe_format cformat, zformat;
@@ -197,6 +215,11 @@ struct lp_tensix {
       const char *why;
       unsigned n_vk_tex;
       struct lp_vk_tex_loc vk_tex[TTR_MAX_TEXTURES];
+      unsigned n_vk_buf;
+      struct lp_vk_buf_loc vk_buf[TTR_MAX_CBUFS];
+      unsigned n_virt_in;
+      unsigned virt_base_in;
+      struct lp_virt_in virt_in[LP_MAX_VIRT_IN];
    } shaders[32];
    unsigned n_shaders, next_shader;
 
@@ -206,6 +229,8 @@ struct lp_tensix {
    const char *why;         /* otherwise why not */
    bool shaded;             /* the fragment shader is a translated program (otherwise a colour pass-through) */
    const struct lp_ttr_prog *prog;
+   unsigned draw_n_vk_buf;
+   const struct lp_vk_buf_loc *draw_vk_buf;
    unsigned draw_n_tex;
    struct lp_resolved_tex draw_tex[TTR_MAX_TEXTURES];
    unsigned frame_n_tex;
@@ -215,6 +240,9 @@ struct lp_tensix {
    uint32_t shader_id;      /* its id in the open frame */
    int input_slot[32];      /* per program input component: the vertex slot of the fragment input, and its interpolation mode */
    int input_interp[32];
+   uint8_t input_virt_op[32];
+   uint8_t input_virt_comp[32];
+   uint32_t input_virt_mask[32];
    float *attrs;            /* varyings of the batch: num_inputs floats per vertex */
    size_t attrs_cap;
    int color_slot;          /* vertex slot of the colour varying */
@@ -409,7 +437,7 @@ format_has_stencil(enum pipe_format f)
 }
 
 static bool
-framebuffer_ok(const struct llvmpipe_context *lp)
+framebuffer_surfaces_ok(const struct llvmpipe_context *lp)
 {
    const struct pipe_framebuffer_state *fb = &lp->framebuffer;
    unsigned rs;
@@ -419,15 +447,15 @@ framebuffer_ok(const struct llvmpipe_context *lp)
    const bool depth_only = fb->nr_cbufs == 0 && fb->zsbuf.texture != NULL;
    if (!has_color && !depth_only)
       return false;   /* 1 colour target (with optional depth) or a depth-only target (shadow map / Z-prepass) */
-   if (fb->width == 0 || fb->height == 0 || fb->width > 2048 || fb->height > 2048)
+   if (fb->width == 0 || fb->height == 0)
       return false;
    if (has_color) {
       if (fb->cbufs[0].first_layer != fb->cbufs[0].last_layer)
          return false;
       if (fb->cbufs[0].texture->nr_samples > 1 || fb->cbufs[0].nr_samples > 1)
          return false;
-      if (u_minify(fb->cbufs[0].texture->width0, fb->cbufs[0].level) != fb->width ||
-          u_minify(fb->cbufs[0].texture->height0, fb->cbufs[0].level) != fb->height)
+      if (u_minify(fb->cbufs[0].texture->width0, fb->cbufs[0].level) < fb->width ||
+          u_minify(fb->cbufs[0].texture->height0, fb->cbufs[0].level) < fb->height)
          return false;
       if (!color_format_ok(fb->cbufs[0].format, &rs, &ha, &tfmt))
          return false;
@@ -435,13 +463,46 @@ framebuffer_ok(const struct llvmpipe_context *lp)
    if (fb->zsbuf.texture) {
       if (fb->zsbuf.first_layer != fb->zsbuf.last_layer || fb->zsbuf.texture->nr_samples > 1)
          return false;
-      if (!has_color && (u_minify(fb->zsbuf.texture->width0, fb->zsbuf.level) != fb->width ||
-                         u_minify(fb->zsbuf.texture->height0, fb->zsbuf.level) != fb->height))
+      if (depth_only && format_has_stencil(fb->zsbuf.format))
+         return false;   /* depth-stencil-only FBOs are Z-prepasses whose EQUAL pass may fall back to llvmpipe */
+      if (u_minify(fb->zsbuf.texture->width0, fb->zsbuf.level) < fb->width ||
+          u_minify(fb->zsbuf.texture->height0, fb->zsbuf.level) < fb->height)
          return false;
       if (!depth_format_ok(fb->zsbuf.format))
          return false;
    }
    return true;
+}
+
+static bool
+framebuffer_ok(const struct llvmpipe_context *lp)
+{
+   const struct pipe_framebuffer_state *fb = &lp->framebuffer;
+   return framebuffer_surfaces_ok(lp) && fb->width <= 2048 && fb->height <= 2048;
+}
+
+static bool
+compute_subrect(const struct llvmpipe_context *lp, uint32_t *ox, uint32_t *oy, uint32_t *rw, uint32_t *rh)
+{
+   const struct pipe_framebuffer_state *fb = &lp->framebuffer;
+   const struct pipe_rasterizer_state *r = lp->rasterizer;
+   if (r && r->scissor) {
+      const struct pipe_scissor_state *sc = &lp->scissors[0];
+      const uint32_t x0 = MIN2((uint32_t)sc->minx, fb->width);
+      const uint32_t y0 = MIN2((uint32_t)sc->miny, fb->height);
+      const uint32_t x1 = MIN2((uint32_t)sc->maxx, fb->width);
+      const uint32_t y1 = MIN2((uint32_t)sc->maxy, fb->height);
+      if (x1 <= x0 || y1 <= y0)
+         return false;
+      if (fb->width <= 2048 && fb->height <= 2048 && x0 == 0 && y0 == 0 && x1 == fb->width && y1 == fb->height) {
+         *ox = 0; *oy = 0; *rw = fb->width; *rh = fb->height;
+         return true;
+      }
+      *ox = x0; *oy = y0; *rw = x1 - x0; *rh = y1 - y0;
+      return *rw > 0 && *rh > 0 && *rw <= 2048 && *rh <= 2048;
+   }
+   *ox = 0; *oy = 0; *rw = fb->width; *rh = fb->height;
+   return *rw <= 2048 && *rh <= 2048;
 }
 
 /* The fragment shader must be `MOV OUT[0], IN[k]` and nothing else. Returns the fragment input index k, or -1. */
@@ -526,7 +587,7 @@ extract_lvp_desc_loc(nir_def *def, uint32_t *out_cbuf, uint32_t *out_off)
  * emits standard TGSI_OPCODE_TEX instructions shared with OpenGL. Returns false if an unsupported texture op
  * or non-constant handle is encountered. */
 static bool
-lower_lvp_tex_handles(nir_shader *nir, struct lp_vk_tex_loc vk_tex[TTR_MAX_TEXTURES], unsigned *out_n_vk_tex)
+lower_lvp_tex_handles(struct lp_tensix *t, nir_shader *nir, struct lp_vk_tex_loc vk_tex[TTR_MAX_TEXTURES], unsigned *out_n_vk_tex)
 {
    unsigned n_vk = 0;
    nir_foreach_function_impl(impl, nir) {
@@ -536,8 +597,11 @@ lower_lvp_tex_handles(nir_shader *nir, struct lp_vk_tex_loc vk_tex[TTR_MAX_TEXTU
                continue;
             nir_tex_instr *tex = nir_instr_as_tex(instr);
             if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array || tex->is_shadow ||
-                (tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb))
+                (tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb)) {
+               DBG(t, "tex op refused: dim=%u array=%u shadow=%u op=%u",
+                   (unsigned)tex->sampler_dim, tex->is_array, tex->is_shadow, (unsigned)tex->op);
                return false;
+            }
             int th = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
             int sh = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
             if (th < 0 && sh < 0)
@@ -580,6 +644,278 @@ lower_lvp_tex_handles(nir_shader *nir, struct lp_vk_tex_loc vk_tex[TTR_MAX_TEXTU
    return true;
 }
 
+/* Rewrite lavapipe's descriptor-set UBO and read-only SSBO loads (`load_const_buf_base_addr_lvp(set+1) + offset`)
+ * to classic constant buffer slots 1..15 so nir_to_tgsi emits standard TGSI `LOAD CONST[slot][0], offset`. */
+static bool
+lower_lvp_buf_handles(nir_shader *nir, struct lp_vk_buf_loc vk_buf[TTR_MAX_CBUFS], unsigned *out_n_vk_buf)
+{
+   unsigned n_vk = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_ubo && intr->intrinsic != nir_intrinsic_load_ssbo)
+               continue;
+            if (nir_src_is_const(intr->src[0]))
+               continue;   /* classic integer cbuf slot (push constants or OpenGL UBO) */
+            if (intr->def.bit_size != 32)
+               return false;
+            const bool is_ssbo = (intr->intrinsic == nir_intrinsic_load_ssbo);
+            if (is_ssbo && nir->info.writes_memory)
+               return false;
+            struct lp_vk_buf_loc loc;
+            loc.is_ssbo = is_ssbo;
+            if (!extract_lvp_desc_loc(intr->src[0].ssa, &loc.desc_cbuf, &loc.desc_offset))
+               return false;
+            int slot = -1;
+            for (unsigned k = 0; k < n_vk; k++) {
+               if (vk_buf[k].desc_cbuf == loc.desc_cbuf && vk_buf[k].desc_offset == loc.desc_offset &&
+                   vk_buf[k].is_ssbo == loc.is_ssbo) {
+                  slot = (int)k + 1;
+                  break;
+               }
+            }
+            if (slot < 0) {
+               if (n_vk >= TTR_MAX_CBUFS - 1)
+                  return false;
+               vk_buf[n_vk] = loc;
+               slot = (int)(++n_vk);
+            }
+            b.cursor = nir_before_instr(instr);
+            nir_def *repl = nir_load_ubo(&b, intr->num_components, 32,
+                                         nir_imm_int(&b, slot), intr->src[1].ssa,
+                                         .align_mul = nir_intrinsic_align_mul(intr),
+                                         .align_offset = nir_intrinsic_align_offset(intr),
+                                         .range_base = 0, .range = ~0u);
+            nir_def_rewrite_uses(&intr->def, repl);
+            nir_instr_remove(instr);
+         }
+      }
+   }
+   *out_n_vk_buf = n_vk;
+   return true;
+}
+
+/* Trace `(def, comp)` back through mov/vecN swizzles to a flat shader_in variable `(driver_location, comp)`. */
+static bool
+trace_flat_in(nir_def *def, unsigned comp, unsigned *out_driver_loc, uint8_t *out_comp)
+{
+   for (int depth = 0; depth < 12 && def; depth++) {
+      nir_instr *ins = nir_def_instr(def);
+      if (ins->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+         if (intr->intrinsic == nir_intrinsic_load_deref) {
+            nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            if (deref && deref->deref_type == nir_deref_type_var && deref->var &&
+                deref->var->data.mode == nir_var_shader_in &&
+                deref->var->data.interpolation == INTERP_MODE_FLAT && comp < 4) {
+               *out_driver_loc = deref->var->data.driver_location;
+               *out_comp = (uint8_t)comp;
+               return true;
+            }
+         }
+         return false;
+      }
+      if (ins->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(ins);
+      if (alu->op == nir_op_mov) {
+         comp = alu->src[0].swizzle[comp];
+         def = alu->src[0].src.ssa;
+         continue;
+      }
+      if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 || alu->op == nir_op_vec4) {
+         const unsigned n = alu->op == nir_op_vec2 ? 2u : alu->op == nir_op_vec3 ? 3u : 4u;
+         if (comp >= n) return false;
+         const unsigned sw = alu->src[comp].swizzle[0];
+         def = alu->src[comp].src.ssa;
+         comp = sw;
+         continue;
+      }
+      return false;
+   }
+   return false;
+}
+
+/* Trace `(def, comp)` through `u2u16` (+ optional `ushr 16`) back to a flat shader_in uint32 component. */
+static bool
+trace_flat_half16(nir_def *def, unsigned comp, unsigned *out_driver_loc, uint8_t *out_comp, uint8_t *out_op)
+{
+   for (int depth = 0; depth < 8 && def; depth++) {
+      nir_instr *ins = nir_def_instr(def);
+      if (ins->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(ins);
+      if (alu->op == nir_op_mov) {
+         comp = alu->src[0].swizzle[comp];
+         def = alu->src[0].src.ssa;
+         continue;
+      }
+      if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 || alu->op == nir_op_vec4) {
+         const unsigned n = alu->op == nir_op_vec2 ? 2u : alu->op == nir_op_vec3 ? 3u : 4u;
+         if (comp >= n) return false;
+         const unsigned sw = alu->src[comp].swizzle[0];
+         def = alu->src[comp].src.ssa;
+         comp = sw;
+         continue;
+      }
+      if (alu->op == nir_op_u2u16) {
+         nir_def *s = alu->src[0].src.ssa;
+         unsigned sc = alu->src[0].swizzle[comp];
+         nir_instr *sins = nir_def_instr(s);
+         if (sins->type == nir_instr_type_alu) {
+            nir_alu_instr *salu = nir_instr_as_alu(sins);
+            if (salu->op == nir_op_ushr && nir_src_is_const(salu->src[1].src) &&
+                nir_src_comp_as_uint(salu->src[1].src, salu->src[1].swizzle[sc]) == 16u) {
+               if (trace_flat_in(salu->src[0].src.ssa, salu->src[0].swizzle[sc], out_driver_loc, out_comp)) {
+                  *out_op = LP_VIRT_HIGH_F16;
+                  return true;
+               }
+            }
+         }
+         if (trace_flat_in(s, sc, out_driver_loc, out_comp)) {
+            *out_op = LP_VIRT_LOW_F16;
+            return true;
+         }
+         return false;
+      }
+      return false;
+   }
+   return false;
+}
+
+/* Lower unpackHalf2x16 (`f2f32(u2u16(flat_in [>> 16]))`) and constant bit-mask tests (`(flat_in & imm) !=/== 0`)
+ * on flat integer inputs into virtual flat float inputs computed per triangle on the host in lp_tensix_tri(). */
+static void
+lower_flat_unpack_and_bitmask(nir_shader *nir, unsigned base_in,
+                              struct lp_virt_in virt_in[LP_MAX_VIRT_IN], unsigned *out_n_virt)
+{
+   unsigned n_virt = 0;
+   nir_variable *virt_vars[LP_MAX_VIRT_IN];
+   uint32_t used_var_slots = 0;
+   nir_foreach_shader_in_variable(v, nir) {
+      if (v->data.location >= VARYING_SLOT_VAR0 && v->data.location < VARYING_SLOT_VAR0 + 32)
+         used_var_slots |= 1u << (v->data.location - VARYING_SLOT_VAR0);
+   }
+
+   /* Helper lambda-equivalent via macro: reuse or allocate a virtual flat float input variable. */
+#define GET_VIRT_VAR(SRC_IN, SRC_COMP, OP, MASK, OUT_VAR) do {                              \
+      (OUT_VAR) = NULL;                                                                     \
+      for (unsigned _k = 0; _k < n_virt; _k++) {                                            \
+         if (virt_in[_k].src_input == (SRC_IN) && virt_in[_k].src_comp == (SRC_COMP) &&     \
+             virt_in[_k].op == (OP) && virt_in[_k].mask == (MASK)) {                        \
+            (OUT_VAR) = virt_vars[_k];                                                      \
+            break;                                                                          \
+         }                                                                                  \
+      }                                                                                     \
+      if (!(OUT_VAR) && n_virt < LP_MAX_VIRT_IN) {                                          \
+         int _free_slot = -1;                                                               \
+         for (int _s = 0; _s < 32; _s++) {                                                  \
+            if (!(used_var_slots & (1u << _s))) { _free_slot = _s; break; }                 \
+         }                                                                                  \
+         if (_free_slot >= 0) {                                                             \
+            used_var_slots |= 1u << _free_slot;                                             \
+            nir_variable *_nv = nir_variable_create(nir, nir_var_shader_in,                 \
+                                                    glsl_float_type(), "ttr_virt_flat");    \
+            _nv->data.location = VARYING_SLOT_VAR0 + _free_slot;                            \
+            _nv->data.driver_location = base_in + n_virt;                                   \
+            _nv->data.interpolation = INTERP_MODE_FLAT;                                     \
+            virt_in[n_virt].src_input = (SRC_IN);                                           \
+            virt_in[n_virt].src_comp = (SRC_COMP);                                          \
+            virt_in[n_virt].op = (OP);                                                      \
+            virt_in[n_virt].mask = (MASK);                                                  \
+            virt_vars[n_virt] = _nv;                                                        \
+            (OUT_VAR) = _nv;                                                                \
+            n_virt++;                                                                       \
+         }                                                                                  \
+      }                                                                                     \
+   } while (0)
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_front_face) {
+                  nir_variable *vv = NULL;
+                  GET_VIRT_VAR(0u, 0u, LP_VIRT_FACE, 0u, vv);
+                  if (vv) {
+                     b.cursor = nir_before_instr(instr);
+                     nir_def *lv = nir_load_var(&b, vv);
+                     nir_def *repl = nir_fneu(&b, lv, nir_imm_float(&b, 0.0f));
+                     nir_def_rewrite_uses(&intr->def, repl);
+                     nir_instr_remove(instr);
+                  }
+               }
+               continue;
+            }
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_f2f32 && alu->def.num_components == 1 && alu->src[0].src.ssa->bit_size == 16) {
+               unsigned src_in = 0;
+               uint8_t src_comp = 0, op = 0;
+               if (trace_flat_half16(alu->src[0].src.ssa, alu->src[0].swizzle[0], &src_in, &src_comp, &op)) {
+                  nir_variable *vv = NULL;
+                  GET_VIRT_VAR(src_in, src_comp, op, 0u, vv);
+                  if (vv) {
+                     b.cursor = nir_before_instr(instr);
+                     nir_def *repl = nir_load_var(&b, vv);
+                     nir_def_rewrite_uses(&alu->def, repl);
+                     nir_instr_remove(instr);
+                  }
+               }
+            } else if ((alu->op == nir_op_ine || alu->op == nir_op_ieq) && alu->def.num_components == 1 &&
+                       alu->src[0].src.ssa->bit_size == 32 && alu->src[1].src.ssa->bit_size == 32) {
+               /* Match `(flat_in & imm_mask) != 0` or `== 0`. */
+               int zero_idx = -1;
+               if (nir_src_is_const(alu->src[1].src) && nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[0]) == 0u)
+                  zero_idx = 1;
+               else if (nir_src_is_const(alu->src[0].src) && nir_src_comp_as_uint(alu->src[0].src, alu->src[0].swizzle[0]) == 0u)
+                  zero_idx = 0;
+               if (zero_idx >= 0) {
+                  const int other = 1 - zero_idx;
+                  nir_def *odef = alu->src[other].src.ssa;
+                  unsigned ocomp = alu->src[other].swizzle[0];
+                  nir_instr *oins = nir_def_instr(odef);
+                  if (oins->type == nir_instr_type_alu && nir_instr_as_alu(oins)->op == nir_op_iand) {
+                     nir_alu_instr *and_alu = nir_instr_as_alu(oins);
+                     int c_idx = -1;
+                     if (nir_src_is_const(and_alu->src[1].src)) c_idx = 1;
+                     else if (nir_src_is_const(and_alu->src[0].src)) c_idx = 0;
+                     if (c_idx >= 0) {
+                        const uint32_t mask = nir_src_comp_as_uint(and_alu->src[c_idx].src, and_alu->src[c_idx].swizzle[ocomp]);
+                        const int v_idx = 1 - c_idx;
+                        unsigned src_in = 0;
+                        uint8_t src_comp = 0;
+                        if (trace_flat_in(and_alu->src[v_idx].src.ssa, and_alu->src[v_idx].swizzle[ocomp], &src_in, &src_comp)) {
+                           nir_variable *vv = NULL;
+                           GET_VIRT_VAR(src_in, src_comp, LP_VIRT_BIT_NZ, mask, vv);
+                           if (vv) {
+                              b.cursor = nir_before_instr(instr);
+                              nir_def *lv = nir_load_var(&b, vv);
+                              nir_def *repl = (alu->op == nir_op_ine)
+                                 ? nir_fneu(&b, lv, nir_imm_float(&b, 0.0f))
+                                 : nir_feq(&b, lv, nir_imm_float(&b, 0.0f));
+                              nir_def_rewrite_uses(&alu->def, repl);
+                              nir_instr_remove(instr);
+                           }
+                        }
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+#undef GET_VIRT_VAR
+   *out_n_virt = n_virt;
+}
+
 static const char *shader_nir_refused(struct lp_tensix *t, const nir_shader *nir);
 
 /* The translated program of a fragment shader (cached by llvmpipe's shader number; a refusal is cached too, with its reason). llvmpipe
@@ -587,21 +923,33 @@ static const char *shader_nir_refused(struct lp_tensix *t, const nir_shader *nir
  * that only passes a colour through needs no program: *why is then "passthrough". */
 static const struct lp_ttr_prog *
 get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char **why,
-            unsigned *out_n_vk_tex, const struct lp_vk_tex_loc **out_vk_tex)
+            unsigned *out_n_vk_tex, const struct lp_vk_tex_loc **out_vk_tex,
+            unsigned *out_n_vk_buf, const struct lp_vk_buf_loc **out_vk_buf,
+            unsigned *out_n_virt_in, unsigned *out_virt_base_in, const struct lp_virt_in **out_virt_in)
 {
    for (unsigned i = 0; i < t->n_shaders; i++) {
       if (t->shaders[i].no == fs->no) {
          *why = t->shaders[i].why;
          if (out_n_vk_tex) *out_n_vk_tex = t->shaders[i].n_vk_tex;
          if (out_vk_tex) *out_vk_tex = t->shaders[i].vk_tex;
+         if (out_n_vk_buf) *out_n_vk_buf = t->shaders[i].n_vk_buf;
+         if (out_vk_buf) *out_vk_buf = t->shaders[i].vk_buf;
+         if (out_n_virt_in) *out_n_virt_in = t->shaders[i].n_virt_in;
+         if (out_virt_base_in) *out_virt_base_in = t->shaders[i].virt_base_in;
+         if (out_virt_in) *out_virt_in = t->shaders[i].virt_in;
          return t->shaders[i].prog;
       }
    }
    const char *reason = NULL;
    struct lp_ttr_prog *prog = NULL;
-   unsigned n_vk_tex = 0;
+   unsigned n_vk_tex = 0, n_vk_buf = 0, n_virt_in = 0;
+   const unsigned virt_base_in = fs->info.base.num_inputs;
    struct lp_vk_tex_loc vk_tex[TTR_MAX_TEXTURES];
+   struct lp_vk_buf_loc vk_buf[TTR_MAX_CBUFS];
+   struct lp_virt_in virt_in[LP_MAX_VIRT_IN];
    memset(vk_tex, 0, sizeof vk_tex);
+   memset(vk_buf, 0, sizeof vk_buf);
+   memset(virt_in, 0, sizeof virt_in);
    if (!fs->base.ir.nir) {
       reason = "fragment shader without NIR";
    } else {
@@ -613,10 +961,14 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
       }
       NIR_PASS(_, clone, nir_lower_global_vars_to_local);
       NIR_PASS(_, clone, nir_lower_vars_to_ssa);
-      if (!lower_lvp_tex_handles(clone, vk_tex, &n_vk_tex)) {
+      if (!lower_lvp_tex_handles(t, clone, vk_tex, &n_vk_tex)) {
          reason = "unsupported texture sampling";
          ralloc_free(clone);
+      } else if (!lower_lvp_buf_handles(clone, vk_buf, &n_vk_buf)) {
+         reason = "unsupported uniform or storage buffer access";
+         ralloc_free(clone);
       } else {
+         lower_flat_unpack_and_bitmask(clone, virt_base_in, virt_in, &n_virt_in);
          NIR_PASS(_, clone, nir_opt_dce);
          reason = shader_nir_refused(t, clone);
          if (reason) {
@@ -648,9 +1000,19 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
    t->shaders[slot].why = reason;
    t->shaders[slot].n_vk_tex = n_vk_tex;
    memcpy(t->shaders[slot].vk_tex, vk_tex, sizeof vk_tex);
+   t->shaders[slot].n_vk_buf = n_vk_buf;
+   memcpy(t->shaders[slot].vk_buf, vk_buf, sizeof vk_buf);
+   t->shaders[slot].n_virt_in = n_virt_in;
+   t->shaders[slot].virt_base_in = virt_base_in;
+   memcpy(t->shaders[slot].virt_in, virt_in, sizeof virt_in);
    *why = reason;
    if (out_n_vk_tex) *out_n_vk_tex = n_vk_tex;
    if (out_vk_tex) *out_vk_tex = t->shaders[slot].vk_tex;
+   if (out_n_vk_buf) *out_n_vk_buf = n_vk_buf;
+   if (out_vk_buf) *out_vk_buf = t->shaders[slot].vk_buf;
+   if (out_n_virt_in) *out_n_virt_in = n_virt_in;
+   if (out_virt_base_in) *out_virt_base_in = virt_base_in;
+   if (out_virt_in) *out_virt_in = t->shaders[slot].virt_in;
    return prog;
 }
 
@@ -662,6 +1024,22 @@ shader_nir_refused(struct lp_tensix *t, const nir_shader *nir)
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu) {
+               const nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->def.bit_size != 32 && alu->def.bit_size != 1) {
+                  DBG(t, "shader refused for %u-bit ALU op %s", alu->def.bit_size, nir_op_infos[alu->op].name);
+                  return "non-32-bit ALU operation";
+               }
+               const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+               for (unsigned i = 0; i < nsrc; i++) {
+                  const unsigned bs = alu->src[i].src.ssa->bit_size;
+                  if (bs != 32 && bs != 1) {
+                     DBG(t, "shader refused for %u-bit ALU src on %s", bs, nir_op_infos[alu->op].name);
+                     return "non-32-bit ALU operation";
+                  }
+               }
+               continue;
+            }
             if (instr->type == nir_instr_type_tex) {
                const nir_tex_instr *tex = nir_instr_as_tex(instr);
                if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array || tex->is_shadow ||
@@ -964,8 +1342,8 @@ state_refused(struct lp_tensix *t)
 {
    struct llvmpipe_context *lp = t->lp;
    struct lp_setup_context *setup = t->setup;
-   if (!framebuffer_ok(lp)) {
-      const struct pipe_framebuffer_state *fb = &lp->framebuffer;
+   const struct pipe_framebuffer_state *fb = &lp->framebuffer;
+   if (!framebuffer_surfaces_ok(lp)) {
       DBG(t, "fb refused: %ux%u nr_cbufs=%u cfmt=%s zfmt=%s ctex=%ux%u",
           fb->width, fb->height, fb->nr_cbufs,
           (fb->nr_cbufs > 0 && fb->cbufs[0].texture) ? util_format_name(fb->cbufs[0].format) : "none",
@@ -979,15 +1357,43 @@ state_refused(struct lp_tensix *t)
    const struct pipe_rasterizer_state *r = lp->rasterizer;
    if (r->fill_front != PIPE_POLYGON_MODE_FILL || r->fill_back != PIPE_POLYGON_MODE_FILL)
       return "polygon mode is not fill";
-   if (r->scissor) {
-      const struct pipe_scissor_state *sc = &lp->scissors[0];
-      t->draw_scissor[0] = (int32_t)sc->minx;
-      t->draw_scissor[1] = (int32_t)sc->miny;
-      t->draw_scissor[2] = (int32_t)sc->maxx - (int32_t)sc->minx;
-      t->draw_scissor[3] = (int32_t)sc->maxy - (int32_t)sc->miny;
-      t->draw_scissor_en = (sc->minx > 0 || sc->miny > 0 || sc->maxx < lp->framebuffer.width || sc->maxy < lp->framebuffer.height);
-   } else {
+   uint32_t eff_ox = 0, eff_oy = 0, eff_rw = 0, eff_rh = 0;
+   if (t->state == FRAME_NONE) {
+      if (!compute_subrect(lp, &eff_ox, &eff_oy, &eff_rw, &eff_rh)) {
+         DBG(t, "fb subrect refused: fb=%ux%u scissor_en=%d sc=(%u,%u..%u,%u)",
+             fb->width, fb->height, r->scissor,
+             r->scissor ? lp->scissors[0].minx : 0, r->scissor ? lp->scissors[0].miny : 0,
+             r->scissor ? lp->scissors[0].maxx : 0, r->scissor ? lp->scissors[0].maxy : 0);
+         return "framebuffer format or size";
+      }
+      t->pending_ox = eff_ox;
+      t->pending_oy = eff_oy;
+      t->pending_rw = eff_rw;
+      t->pending_rh = eff_rh;
       t->draw_scissor_en = false;
+   } else {
+      eff_ox = t->origin_x;
+      eff_oy = t->origin_y;
+      eff_rw = t->width;
+      eff_rh = t->height;
+      if (r->scissor) {
+         const struct pipe_scissor_state *sc = &lp->scissors[0];
+         const uint32_t x0 = MIN2((uint32_t)sc->minx, fb->width);
+         const uint32_t y0 = MIN2((uint32_t)sc->miny, fb->height);
+         const uint32_t x1 = MIN2((uint32_t)sc->maxx, fb->width);
+         const uint32_t y1 = MIN2((uint32_t)sc->maxy, fb->height);
+         if (x0 < eff_ox || y0 < eff_oy || x1 > eff_ox + eff_rw || y1 > eff_oy + eff_rh)
+            return "scissor outside open sub-rect";
+         t->draw_scissor[0] = (int32_t)(x0 - eff_ox);
+         t->draw_scissor[1] = (int32_t)(y0 - eff_oy);
+         t->draw_scissor[2] = (int32_t)(x1 - x0);
+         t->draw_scissor[3] = (int32_t)(y1 - y0);
+         t->draw_scissor_en = (x0 > eff_ox || y0 > eff_oy || x1 < eff_ox + eff_rw || y1 < eff_oy + eff_rh);
+      } else {
+         if (eff_ox != 0 || eff_oy != 0 || eff_rw < fb->width || eff_rh < fb->height)
+            return "scissor outside open sub-rect";
+         t->draw_scissor_en = false;
+      }
    }
    if (r->poly_stipple_enable)
       return "polygon stipple";
@@ -1001,8 +1407,8 @@ state_refused(struct lp_tensix *t)
       return "pixel centres at integer coordinates";
    if (!r->depth_clip_near || !r->depth_clip_far)
       return "depth clamp";
-   if (setup->viewport_index_slot >= 0 || setup->layer_slot >= 0 || setup->face_slot >= 0)
-      return "layer, viewport index or facing varyings";
+   if (setup->viewport_index_slot >= 0 || setup->layer_slot >= 0)
+      return "layer or viewport index varyings";
    if (lp->active_occlusion_queries || lp->active_statistics_queries || lp->active_primgen_queries || setup->active_binned_queries)
       return "active query";
    const bool has_color = lp->framebuffer.nr_cbufs == 1 && lp->framebuffer.cbufs[0].texture != NULL;
@@ -1090,7 +1496,7 @@ state_refused(struct lp_tensix *t)
    }
    /* What the shader uses decides, not what is bound (lavapipe binds null descriptors whatever the shader does). */
    const nir_shader *nir = fs->base.ir.nir;
-   if (!nir || BITSET_LAST_BIT(nir->info.images_used) || nir->info.num_ssbos ||
+   if (!nir || BITSET_LAST_BIT(nir->info.images_used) ||
        nir->info.num_images || nir->info.fs.uses_fbfetch_output || nir->info.writes_memory)
       return "images or storage buffers";
    if (nir->info.outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) | BITFIELD64_BIT(FRAG_RESULT_STENCIL) | BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
@@ -1100,18 +1506,25 @@ state_refused(struct lp_tensix *t)
       t->shaded = false;
       t->prog = NULL;
       t->draw_n_tex = 0;
+      t->draw_n_vk_buf = 0;
+      t->draw_vk_buf = NULL;
       t->color_slot = -1;
       t->flat = true;
       t->perspective = false;
       return NULL;
    }
    const char *why = NULL;
-   unsigned n_vk_tex = 0;
+   unsigned n_vk_tex = 0, n_vk_buf = 0, n_virt_in = 0, virt_base_in = 0;
    const struct lp_vk_tex_loc *vk_tex = NULL;
-   const struct lp_ttr_prog *prog = get_program(t, fs, &why, &n_vk_tex, &vk_tex);
+   const struct lp_vk_buf_loc *vk_buf = NULL;
+   const struct lp_virt_in *virt_in = NULL;
+   const struct lp_ttr_prog *prog = get_program(t, fs, &why, &n_vk_tex, &vk_tex, &n_vk_buf, &vk_buf,
+                                                &n_virt_in, &virt_base_in, &virt_in);
    t->shaded = false;
    t->prog = NULL;
    t->draw_n_tex = 0;
+   t->draw_n_vk_buf = 0;
+   t->draw_vk_buf = NULL;
    if (!prog) {
       if (!why || strcmp(why, "passthrough") != 0)
          return why ? why : "fragment shader";
@@ -1132,19 +1545,41 @@ state_refused(struct lp_tensix *t)
          return "colour varying interpolation mode";
       return NULL;
    }
+   if ((eff_ox != 0 || eff_oy != 0) && prog->fragcoord_reg >= 0)
+      return "fragcoord on offset sub-rect";
    bool any_persp = false, any_linear = false;
    for (unsigned i = 0; i < prog->num_inputs; i++) {
       const unsigned j = prog->map[i].input;
+      if (j >= virt_base_in && j < virt_base_in + n_virt_in) {
+         const struct lp_virt_in *vi = &virt_in[j - virt_base_in];
+         if (vi->op == LP_VIRT_FACE) {
+            t->input_slot[i] = -1;
+            t->input_interp[i] = LP_INTERP_CONSTANT;
+            t->input_virt_op[i] = LP_VIRT_FACE;
+            t->input_virt_comp[i] = 0;
+            t->input_virt_mask[i] = 0;
+            continue;
+         }
+         if (vi->src_input >= fs->info.base.num_inputs)
+            return "fragment shader input out of range";
+         t->input_slot[i] = fs->inputs[vi->src_input].src_index;
+         t->input_interp[i] = LP_INTERP_CONSTANT;
+         t->input_virt_op[i] = vi->op;
+         t->input_virt_comp[i] = vi->src_comp;
+         t->input_virt_mask[i] = vi->mask;
+         continue;
+      }
       if (j >= fs->info.base.num_inputs)
          return "fragment shader input out of range";
       unsigned mode = fs->inputs[j].interp;
       if (mode == LP_INTERP_COLOR)
          mode = r->flatshade ? LP_INTERP_CONSTANT : LP_INTERP_PERSPECTIVE;
-      t->input_slot[i] = fs->inputs[j].src_index;
+      t->input_slot[i] = mode == LP_INTERP_FACING ? -1 : fs->inputs[j].src_index;
       t->input_interp[i] = mode;
+      t->input_virt_op[i] = LP_VIRT_NONE;
       any_persp |= mode == LP_INTERP_PERSPECTIVE;
       any_linear |= mode == LP_INTERP_LINEAR;
-      if (mode != LP_INTERP_PERSPECTIVE && mode != LP_INTERP_LINEAR && mode != LP_INTERP_CONSTANT)
+      if (mode != LP_INTERP_PERSPECTIVE && mode != LP_INTERP_LINEAR && mode != LP_INTERP_CONSTANT && mode != LP_INTERP_FACING)
          return "fragment input interpolation mode";
    }
    if (any_persp && any_linear)
@@ -1154,6 +1589,8 @@ state_refused(struct lp_tensix *t)
       return tex_why;
    t->shaded = true;
    t->prog = prog;
+   t->draw_n_vk_buf = n_vk_buf;
+   t->draw_vk_buf = vk_buf;
    t->flat = false;
    t->perspective = any_persp;
    return NULL;
@@ -1328,7 +1765,11 @@ flush_frame(struct lp_tensix *t)
    const bool need_device_depth = t->zbuf != NULL && t->any_depth_written;
    const bool need_clear_depth = t->zbuf != NULL && !t->any_depth_written && !t->loaded;
    const bool need_clear_stencil = t->zbuf != NULL && t->has_stencil_clear && format_has_stencil(t->zformat);
-   uint8_t *dst = t->cbuf ? llvmpipe_resource_map(t->cbuf, t->clevel, t->cfirst, LP_TEX_USAGE_WRITE_ALL) : NULL;
+   const bool partial_color = t->cbuf && (t->origin_x != 0 || t->origin_y != 0 ||
+                                          t->width < u_minify(t->cbuf->width0, t->clevel) ||
+                                          t->height < u_minify(t->cbuf->height0, t->clevel));
+   uint8_t *dst = t->cbuf ? llvmpipe_resource_map(t->cbuf, t->clevel, t->cfirst,
+                                                  partial_color ? LP_TEX_USAGE_READ_WRITE : LP_TEX_USAGE_WRITE_ALL) : NULL;
    uint8_t *zdst = (need_device_depth || need_clear_depth || need_clear_stencil)
                       ? llvmpipe_resource_map(t->zbuf, t->zlevel, t->zfirst, LP_TEX_USAGE_READ_WRITE)
                       : NULL;
@@ -1337,24 +1778,32 @@ flush_frame(struct lp_tensix *t)
                              (t->cformat == PIPE_FORMAT_R10G10B10A2_UNORM ? TTR_OUT_RGB10A2 : 0);
       const uint32_t cstride = t->cbuf ? llvmpipe_resource_stride(t->cbuf, t->clevel) : 0;
       const uint32_t zstride = t->zbuf ? llvmpipe_resource_stride(t->zbuf, t->zlevel) : 0;
-      const ttr_depth_target zt = {zdst, zstride, dfmt};
+      const size_t cbpp = (tfmt == TTR_TARGET_RGBA16F && t->cformat != PIPE_FORMAT_R10G10B10A2_UNORM) ? 8u : 4u;
+      const size_t zbpp = dfmt == TTR_DEPTH_U16 ? 2u : dfmt == TTR_DEPTH_F32_S8X24 ? 8u : 4u;
+      uint8_t *dst_sub = dst ? dst + (size_t)t->origin_y * cstride + (size_t)t->origin_x * cbpp : NULL;
+      uint8_t *zdst_sub = zdst ? zdst + (size_t)t->origin_y * zstride + (size_t)t->origin_x * zbpp : NULL;
+      const ttr_depth_target zt = {zdst_sub, zstride, dfmt};
       if (t->cbuf || need_device_depth) {
-         if (t->api.frame_end_depth(t->ctx, dst, cstride, flags, need_device_depth ? &zt : NULL, 0) != 0) {
+         if (t->api.frame_end_depth(t->ctx, dst_sub, cstride, flags, need_device_depth ? &zt : NULL, 0) != 0) {
             fprintf(stderr, "tensix: frame failed: %s\n", t->api.last_error());
          } else {
             if (need_clear_depth)
-               fill_depth_clear(zdst, zstride, t->width, t->height, dfmt, t->clear_depth);
+               fill_depth_clear(zdst_sub, zstride, t->width, t->height, dfmt, t->clear_depth);
             if (need_clear_stencil)
-               fill_stencil_clear(zdst, zstride, t->width, t->height, t->zformat, t->clear_stencil);
+               fill_stencil_clear(zdst_sub, zstride, t->width, t->height, t->zformat, t->clear_stencil);
             t->frames++;
+            t->load_attempts = 0;
+            t->load_blocked = false;
             DBG(t, "frame rendered (%s)", t->api.context_report(t->ctx));
          }
       } else if (need_clear_depth || need_clear_stencil) {
          if (need_clear_depth)
-            fill_depth_clear(zdst, zstride, t->width, t->height, dfmt, t->clear_depth);
+            fill_depth_clear(zdst_sub, zstride, t->width, t->height, dfmt, t->clear_depth);
          if (need_clear_stencil)
-            fill_stencil_clear(zdst, zstride, t->width, t->height, t->zformat, t->clear_stencil);
+            fill_stencil_clear(zdst_sub, zstride, t->width, t->height, t->zformat, t->clear_stencil);
          t->frames++;
+         t->load_attempts = 0;
+         t->load_blocked = false;
       }
    }
    if (zdst)
@@ -1368,7 +1817,8 @@ flush_frame(struct lp_tensix *t)
 /* The frame the next triangles go to starts with this content (`loaded`: the surfaces already hold it; otherwise a clear is pending). */
 static void
 begin_frame_state(struct lp_tensix *t, const float color[4], float depth,
-                  unsigned stencil, bool has_stencil_clear, bool loaded)
+                  unsigned stencil, bool has_stencil_clear, bool loaded,
+                  uint32_t ox, uint32_t oy, uint32_t rw, uint32_t rh)
 {
    struct llvmpipe_context *lp = t->lp;
    t->state = FRAME_CLEARED;
@@ -1382,8 +1832,10 @@ begin_frame_state(struct lp_tensix *t, const float color[4], float depth,
    t->clear_depth = depth;
    t->clear_stencil = stencil;
    t->has_stencil_clear = has_stencil_clear;
-   t->width = lp->framebuffer.width;
-   t->height = lp->framebuffer.height;
+   t->origin_x = ox;
+   t->origin_y = oy;
+   t->width = rw;
+   t->height = rh;
    t->cbuf = lp->framebuffer.nr_cbufs > 0 ? lp->framebuffer.cbufs[0].texture : NULL;
    t->zbuf = lp->framebuffer.zsbuf.texture;
    t->cformat = t->cbuf ? lp->framebuffer.cbufs[0].format : PIPE_FORMAT_NONE;
@@ -1422,7 +1874,8 @@ lp_tensix_clear(struct lp_tensix *t, const union pipe_color_union *color, double
    /* Everything drawn before this clear is overwritten by it: an open frame is dropped, not rendered. */
    const float zero_c[4] = {0, 0, 0, 1};
    const bool clear_s = (flags & PIPE_CLEAR_STENCIL) != 0 && has_stencil;
-   begin_frame_state(t, has_color ? color->f : zero_c, has_depth ? (float)depth : 1.0f, stencil, clear_s, false);
+   begin_frame_state(t, has_color ? color->f : zero_c, has_depth ? (float)depth : 1.0f, stencil, clear_s, false,
+                     0, 0, lp->framebuffer.width, lp->framebuffer.height);
    return 0;
 }
 
@@ -1555,10 +2008,11 @@ open_loaded_frame(struct lp_tensix *t)
    int tfmt = TTR_TARGET_RGBA8;
    const struct pipe_framebuffer_state *fb = &lp->framebuffer;
    const bool has_color = fb->nr_cbufs == 1 && fb->cbufs[0].texture != NULL;
-   /* Avoid offloading a standalone depth-only pass opened on loaded content (e.g. a Z-prepass
-    * sharing a depth buffer across FBOs): if a subsequent EQUAL colour pass falls back to
-    * llvmpipe, snapped vs unsnapped depth planes disagree by ~1 LSB and produce Z-fighting. */
-   if (!has_color || !t->draw_color_write) {
+   /* Pure-depth targets (Z16/Z32F shadow maps) are safe to open on loaded content; combined
+    * depth-stencil Z-prepasses without colour risk cross-driver EQUAL Z-fighting if the
+    * subsequent colour pass falls back to llvmpipe. */
+   const bool is_shadow_depth = !has_color && fb->zsbuf.texture != NULL && !format_has_stencil(fb->zsbuf.format);
+   if ((!has_color && !is_shadow_depth) || (has_color && !t->draw_color_write)) {
       DBG(t, "no frame opened: standalone depth-only pass on loaded content");
       return;
    }
@@ -1567,6 +2021,7 @@ open_loaded_frame(struct lp_tensix *t)
    const int dfmt = fb->zsbuf.texture ? depth_target_format(fb->zsbuf.format) : -1;
    if (fb->zsbuf.texture && dfmt < 0)
       return;
+   const uint32_t ox = t->pending_ox, oy = t->pending_oy, rw = t->pending_rw, rh = t->pending_rh;
    t->load_attempts++;
 
    const bool was_busy = t->busy;
@@ -1581,9 +2036,11 @@ open_loaded_frame(struct lp_tensix *t)
       const uint8_t *c = llvmpipe_resource_map(fb->cbufs[0].texture, fb->cbufs[0].level, fb->cbufs[0].first_layer, LP_TEX_USAGE_READ);
       if (c) {
          const size_t stride = llvmpipe_resource_stride(fb->cbufs[0].texture, fb->cbufs[0].level);
+         const size_t cbpp = (tfmt == TTR_TARGET_RGBA16F && fb->cbufs[0].format != PIPE_FORMAT_R10G10B10A2_UNORM) ? 8u : 4u;
+         const uint8_t *csub = c + (size_t)oy * stride + (size_t)ox * cbpp;
          if (fb->cbufs[0].format == PIPE_FORMAT_R10G10B10A2_UNORM) {
             uint32_t w;
-            if (uniform_surface(c, stride, fb->width, fb->height, 4, 0xffffffffu, &w)) {
+            if (uniform_surface(csub, stride, rw, rh, 4, 0xffffffffu, &w)) {
                color[0] = (float)(w & 0x3ffu) / 1023.0f;
                color[1] = (float)((w >> 10) & 0x3ffu) / 1023.0f;
                color[2] = (float)((w >> 20) & 0x3ffu) / 1023.0f;
@@ -1592,7 +2049,7 @@ open_loaded_frame(struct lp_tensix *t)
             }
          } else if (tfmt == TTR_TARGET_RGBA16F) {
             uint64_t w64;
-            if (uniform_surface64(c, stride, fb->width, fb->height, &w64)) {
+            if (uniform_surface64(csub, stride, rw, rh, &w64)) {
                uint16_t h[4];
                memcpy(h, &w64, 8);
                bool finite = true;
@@ -1604,7 +2061,7 @@ open_loaded_frame(struct lp_tensix *t)
             }
          } else {
             uint32_t w;
-            if (uniform_surface(c, stride, fb->width, fb->height, 4,
+            if (uniform_surface(csub, stride, rw, rh, 4,
                                 has_alpha ? 0xffffffffu : 0x00ffffffu, &w)) {
                const uint32_t b[4] = {w & 0xff, (w >> 8) & 0xff, (w >> 16) & 0xff, (w >> 24) & 0xff};
                color[0] = (float)b[rs == 0 ? 0 : 2] / 255.0f;
@@ -1624,13 +2081,15 @@ open_loaded_frame(struct lp_tensix *t)
       ok = false;
       const uint8_t *z = llvmpipe_resource_map(fb->zsbuf.texture, fb->zsbuf.level, fb->zsbuf.first_layer, LP_TEX_USAGE_READ);
       if (z) {
+         const size_t zstride = llvmpipe_resource_stride(fb->zsbuf.texture, fb->zsbuf.level);
          const unsigned bytes = dfmt == TTR_DEPTH_U16 ? 2 : dfmt == TTR_DEPTH_F32_S8X24 ? 8 : 4;
          const uint32_t mask = dfmt == TTR_DEPTH_U16 ? 0xffffu
                                : dfmt == TTR_DEPTH_U24_LOW || dfmt == TTR_DEPTH_U24_LOW_X ? 0x00ffffffu
                                : dfmt == TTR_DEPTH_U24_HIGH || dfmt == TTR_DEPTH_U24_HIGH_X ? 0xffffff00u
                                                                                             : 0xffffffffu;
+         const uint8_t *zsub = z + (size_t)oy * zstride + (size_t)ox * bytes;
          uint32_t w;
-         ok = uniform_surface(z, llvmpipe_resource_stride(fb->zsbuf.texture, fb->zsbuf.level), fb->width, fb->height, bytes, mask, &w) &&
+         ok = uniform_surface(zsub, zstride, rw, rh, bytes, mask, &w) &&
               depth_from_word(dfmt, w, &depth);
          llvmpipe_resource_unmap(fb->zsbuf.texture, fb->zsbuf.level, fb->zsbuf.first_layer);
       }
@@ -1640,8 +2099,9 @@ open_loaded_frame(struct lp_tensix *t)
       DBG(t, "surfaces are not one value everywhere: llvmpipe draws");
       return;
    }
-   DBG(t, "frame opened on loaded content: colour %g %g %g %g, depth %g", color[0], color[1], color[2], color[3], depth);
-   begin_frame_state(t, color, depth, 0, false, true);
+   DBG(t, "frame opened on loaded content (%ux%u @ %u,%u): colour %g %g %g %g, depth %g",
+       rw, rh, ox, oy, color[0], color[1], color[2], color[3], depth);
+   begin_frame_state(t, color, depth, 0, false, true, ox, oy, rw, rh);
    t->loads++;
 }
 
@@ -1672,6 +2132,15 @@ lp_tensix_update(struct lp_tensix *t)
    if (t->batch_open)
       submit_batch(t);
    t->why = state_refused(t);
+   if (t->why && strcmp(t->why, "scissor outside open sub-rect") == 0) {
+      /* Previous sub-rect region (e.g. a shadow atlas cascade) is complete: flush it and open the next sub-rect cleanly. */
+      const bool was_busy = t->busy;
+      t->busy = true;
+      flush_frame(t);
+      t->busy = was_busy;
+      open_loaded_frame(t);
+      return;
+   }
    t->state_ok = t->why == NULL;
    DBG(t, "update: %s", t->why ? t->why : "draw acceptable");
 }
@@ -1702,14 +2171,34 @@ register_shader(struct lp_tensix *t)
     * (lavapipe binds descriptor-set UBOs to the constant buffer slots). */
    struct lp_ttr_prog_cbuf bufs[TTR_MAX_CBUFS];
    memset(bufs, 0, sizeof bufs);
-   for (unsigned b = 0; b < TTR_MAX_CBUFS && b < PIPE_MAX_CONSTANT_BUFFERS; b++) {
-      const struct pipe_constant_buffer *cb = &t->lp->constants[MESA_SHADER_FRAGMENT][b];
-      if (cb->user_buffer) {
-         bufs[b].data = cb->user_buffer;
-         bufs[b].bytes = cb->buffer_size;
-      } else if (cb->buffer) {
-         bufs[b].data = (const float *)((const uint8_t *)llvmpipe_resource_data(cb->buffer) + cb->buffer_offset);
-         bufs[b].bytes = cb->buffer_size;
+   if (t->draw_n_vk_buf > 0) {
+      const struct pipe_constant_buffer *cb0 = &t->lp->constants[MESA_SHADER_FRAGMENT][0];
+      if (cb0->user_buffer) {
+         bufs[0].data = cb0->user_buffer;
+         bufs[0].bytes = cb0->buffer_size;
+      } else if (cb0->buffer) {
+         bufs[0].data = (const float *)((const uint8_t *)llvmpipe_resource_data(cb0->buffer) + cb0->buffer_offset);
+         bufs[0].bytes = cb0->buffer_size;
+      }
+      for (unsigned k = 0; k < t->draw_n_vk_buf && k + 1 < TTR_MAX_CBUFS; k++) {
+         const struct lp_vk_buf_loc *loc = &t->draw_vk_buf[k];
+         const struct lp_buffer_descriptor *bd = (const struct lp_buffer_descriptor *)
+            cbuf_ptr_checked(t->lp, loc->desc_cbuf, loc->desc_offset, sizeof(struct lp_buffer_descriptor));
+         if (!bd || !bd->jit.f)
+            return "missing uniform or storage buffer descriptor";
+         bufs[k + 1].data = bd->jit.f;
+         bufs[k + 1].bytes = loc->is_ssbo ? bd->jit.num_elements : (bd->jit.num_elements * 4u);
+      }
+   } else {
+      for (unsigned b = 0; b < TTR_MAX_CBUFS && b < PIPE_MAX_CONSTANT_BUFFERS; b++) {
+         const struct pipe_constant_buffer *cb = &t->lp->constants[MESA_SHADER_FRAGMENT][b];
+         if (cb->user_buffer) {
+            bufs[b].data = cb->user_buffer;
+            bufs[b].bytes = cb->buffer_size;
+         } else if (cb->buffer) {
+            bufs[b].data = (const float *)((const uint8_t *)llvmpipe_resource_data(cb->buffer) + cb->buffer_offset);
+            bufs[b].bytes = cb->buffer_size;
+         }
       }
    }
    if (!lp_ttr_prog_constants_multi(p, bufs, t->lp->framebuffer.height, consts))
@@ -1855,7 +2344,7 @@ register_shader(struct lp_tensix *t)
 }
 
 bool
-lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], const float (*v2)[4])
+lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], const float (*v2)[4], bool front)
 {
    if (!t || t->busy)
       return false;
@@ -1933,15 +2422,30 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
    for (int k = 0; k < 3; k++) {
       ttr_vertex *o = &t->verts[t->nverts];
       const float *p = in[k][0];   /* slot 0: window position, w holds 1/w */
-      o->x = p[0];
-      o->y = p[1];
+      o->x = p[0] - (float)t->origin_x;
+      o->y = p[1] - (float)t->origin_y;
       o->z = p[2];
       o->rhw = p[3];
       if (t->shaded) {
          float *a = &t->attrs[t->nverts * (size_t)t->prog->num_inputs];
          for (unsigned i = 0; i < t->prog->num_inputs; i++) {
-            const float (*src)[4] = t->input_interp[i] == LP_INTERP_CONSTANT ? vprovoke : in[k];
-            a[i] = src[t->input_slot[i]][t->prog->map[i].comp];
+            if (t->input_interp[i] == LP_INTERP_FACING) {
+               a[i] = t->prog->map[i].comp == 0 ? (front ? 1.0f : -1.0f) : 0.0f;
+            } else if (t->input_virt_op[i] == LP_VIRT_FACE) {
+               a[i] = front ? 1.0f : 0.0f;
+            } else if (t->input_virt_op[i] != LP_VIRT_NONE) {
+               uint32_t raw;
+               memcpy(&raw, &vprovoke[t->input_slot[i]][t->input_virt_comp[i]], 4);
+               if (t->input_virt_op[i] == LP_VIRT_LOW_F16)
+                  a[i] = lp_f16_to_f32((uint16_t)(raw & 0xFFFFu));
+               else if (t->input_virt_op[i] == LP_VIRT_HIGH_F16)
+                  a[i] = lp_f16_to_f32((uint16_t)(raw >> 16));
+               else
+                  a[i] = (raw & t->input_virt_mask[i]) != 0u ? 1.0f : 0.0f;
+            } else {
+               const float (*src)[4] = t->input_interp[i] == LP_INTERP_CONSTANT ? vprovoke : in[k];
+               a[i] = src[t->input_slot[i]][t->prog->map[i].comp];
+            }
          }
          memset(o->color, 0, sizeof o->color);
       } else if (t->color_slot >= 0) {

@@ -32,6 +32,8 @@ struct ttr_prog {
    float *consts;           /* immediates first (n_imm), then one slot per uniform component the program reads */
    uint32_t n_imm, n_consts;
    uint32_t *uniform_index; /* for const slot n_imm + k: (constant buffer << 24) | float index in it (HEIGHT_MARK: the framebuffer height) */
+   uint32_t *uniform_mask;  /* for UNI_UINT_BIT slots: bitmask applied after shift ((raw >> shift) & mask) */
+   uint8_t *uniform_shift;  /* for UNI_UINT_BIT slots: right-shift count (0..31) before mask */
    uint32_t num_inputs;     /* varying components: program input register k is (map[k].input, map[k].comp) */
    struct ttr_prog_input map[32];
    uint32_t num_regs, out_reg;
