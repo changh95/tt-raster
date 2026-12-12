@@ -452,6 +452,19 @@ namespace {
 
 // Copy rows of a rendered plane into the caller's buffer on the worker pool. `color` fixes up the packed RGBA8 words
 // (R in the low byte) for the destination format on the way; the depth plane is copied as it is.
+inline uint32_t pack_rgb10a2_from_f16(uint32_t rg, uint32_t ba, bool opaque) {
+    auto qn = [](float v, float mx) -> uint32_t {
+        if (!(v > 0.0f)) return 0u;
+        if (v >= 1.0f) return static_cast<uint32_t>(mx);
+        return static_cast<uint32_t>(std::floor(v * mx + 0.5f));
+    };
+    const uint32_t r = qn(ttr::f16_to_float(static_cast<uint16_t>(rg & 0xFFFFu)), 1023.0f);
+    const uint32_t g = qn(ttr::f16_to_float(static_cast<uint16_t>(rg >> 16)), 1023.0f);
+    const uint32_t b = qn(ttr::f16_to_float(static_cast<uint16_t>(ba & 0xFFFFu)), 1023.0f);
+    const uint32_t a = opaque ? 3u : qn(ttr::f16_to_float(static_cast<uint16_t>(ba >> 16)), 3.0f);
+    return r | (g << 10) | (b << 20) | (a << 30);
+}
+
 void copy_planes(
     const ttr::Framebuffer& fb, ttr::TargetFormat fmt, uint32_t width, uint32_t height, uint8_t* rgba, uint32_t pitch,
     uint32_t color_flags, float* depth, int flip_y) {
@@ -469,16 +482,22 @@ void copy_planes(
                     uint32_t* out32 = reinterpret_cast<uint32_t*>(dst);
                     const bool swap_rb = (color_flags & TTR_OUT_SWAP_RB) != 0u;
                     const bool opaque = (color_flags & TTR_OUT_OPAQUE) != 0u;
-                    for (uint32_t x = 0; x < width; x++) {
-                        uint32_t rg = src[x], ba = src_hi[x];
-                        if (swap_rb) {
-                            const uint32_t r = rg & 0xFFFFu, g = rg >> 16, b = ba & 0xFFFFu, a = ba >> 16;
-                            rg = b | (g << 16);
-                            ba = r | (a << 16);
+                    if (color_flags & TTR_OUT_RGB10A2) {
+                        for (uint32_t x = 0; x < width; x++) {
+                            out32[x] = pack_rgb10a2_from_f16(src[x], src_hi[x], opaque);
                         }
-                        if (opaque) ba = (ba & 0xFFFFu) | (0x3C00u << 16);
-                        out32[2 * x + 0] = rg;
-                        out32[2 * x + 1] = ba;
+                    } else {
+                        for (uint32_t x = 0; x < width; x++) {
+                            uint32_t rg = src[x], ba = src_hi[x];
+                            if (swap_rb) {
+                                const uint32_t r = rg & 0xFFFFu, g = rg >> 16, b = ba & 0xFFFFu, a = ba >> 16;
+                                rg = b | (g << 16);
+                                ba = r | (a << 16);
+                            }
+                            if (opaque) ba = (ba & 0xFFFFu) | (0x3C00u << 16);
+                            out32[2 * x + 0] = rg;
+                            out32[2 * x + 1] = ba;
+                        }
                     }
                 } else if (color_flags == 0) {
                     std::memcpy(dst, src, static_cast<size_t>(width) * 4);
@@ -521,6 +540,10 @@ void write_depth_rows(const ttr::Framebuffer& fb, uint32_t width, uint32_t heigh
                 std::memcpy(row, src, static_cast<size_t>(width) * 4);
                 continue;
             }
+            if (d.format == TTR_DEPTH_F32_S8X24) {
+                for (uint32_t x = 0; x < width; x++) std::memcpy(row + static_cast<size_t>(x) * 8u, &src[x], 4);
+                continue;
+            }
             uint32_t* d32 = reinterpret_cast<uint32_t*>(row);
             uint16_t* d16 = reinterpret_cast<uint16_t*>(row);
             for (uint32_t x = 0; x < width; x++) {
@@ -550,7 +573,7 @@ int ttr_frame_end_depth(
         }
         ctx->open = false;
         const ttr::Frame& f = ctx->frame;
-        const uint32_t bpp = f.target_format == ttr::TargetFormat::Rgba16F ? 8u : 4u;
+        const uint32_t bpp = (f.target_format == ttr::TargetFormat::Rgba16F && !(color_flags & TTR_OUT_RGB10A2)) ? 8u : 4u;
         const uint32_t pitch = stride_bytes != 0 ? stride_bytes : f.width * bpp;
         const auto t0 = std::chrono::steady_clock::now();
         ttr::DirectOutput dout;
@@ -600,7 +623,7 @@ int ttr_frame_end_ex(ttr_context* ctx, uint8_t* rgba, uint32_t stride_bytes, uin
         }
         ctx->open = false;
         const ttr::Frame& f = ctx->frame;
-        const uint32_t bpp = f.target_format == ttr::TargetFormat::Rgba16F ? 8u : 4u;
+        const uint32_t bpp = (f.target_format == ttr::TargetFormat::Rgba16F && !(color_flags & TTR_OUT_RGB10A2)) ? 8u : 4u;
         const uint32_t pitch = stride_bytes != 0 ? stride_bytes : f.width * bpp;
         const auto t0 = std::chrono::steady_clock::now();
         ttr::DirectOutput dout;

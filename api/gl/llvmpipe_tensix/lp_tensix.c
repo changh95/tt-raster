@@ -73,9 +73,9 @@ typedef struct {
    int depth_func, depth_write, blend;
 } ttr_state;
 enum { TTR_SHADE_LINEAR = 0, TTR_SHADE_FLAT = 1, TTR_SHADE_PERSPECTIVE = 2 };
-enum { TTR_OUT_SWAP_RB = 1, TTR_OUT_OPAQUE = 2 };
+enum { TTR_OUT_SWAP_RB = 1, TTR_OUT_OPAQUE = 2, TTR_OUT_RGB10A2 = 4 };
 
-enum { TTR_DEPTH_F32, TTR_DEPTH_U32, TTR_DEPTH_U16, TTR_DEPTH_U24_LOW, TTR_DEPTH_U24_HIGH, TTR_DEPTH_U24_LOW_X, TTR_DEPTH_U24_HIGH_X };
+enum { TTR_DEPTH_F32, TTR_DEPTH_U32, TTR_DEPTH_U16, TTR_DEPTH_U24_LOW, TTR_DEPTH_U24_HIGH, TTR_DEPTH_U24_LOW_X, TTR_DEPTH_U24_HIGH_X, TTR_DEPTH_F32_S8X24 };
 typedef struct {
    uint8_t *data;
    uint32_t stride_bytes;
@@ -180,6 +180,8 @@ struct lp_tensix {
    enum frame_state state;
    float clear_color[4];
    float clear_depth;
+   unsigned clear_stencil;
+   bool has_stencil_clear;
    uint32_t width, height;                  /* of the open frame */
    struct pipe_resource *cbuf, *zbuf;       /* the surfaces the open frame writes */
    unsigned clevel, zlevel, cfirst, zfirst;
@@ -373,6 +375,9 @@ color_format_ok(enum pipe_format f, unsigned *r_shift, bool *has_alpha, int *tar
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
       *r_shift = 0, *has_alpha = true, *target_fmt = TTR_TARGET_RGBA16F;
       return true;
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+      *r_shift = 0, *has_alpha = true, *target_fmt = TTR_TARGET_RGBA16F;
+      return true;
    default:
       return false;
    }
@@ -388,6 +393,7 @@ depth_format_ok(enum pipe_format f)
    case PIPE_FORMAT_X8Z24_UNORM:
    case PIPE_FORMAT_Z32_UNORM:
    case PIPE_FORMAT_Z32_FLOAT:
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
    case PIPE_FORMAT_Z16_UNORM:
       return true;
    default:
@@ -398,7 +404,8 @@ depth_format_ok(enum pipe_format f)
 static bool
 format_has_stencil(enum pipe_format f)
 {
-   return f == PIPE_FORMAT_Z24_UNORM_S8_UINT || f == PIPE_FORMAT_S8_UINT_Z24_UNORM;
+   return f == PIPE_FORMAT_Z24_UNORM_S8_UINT || f == PIPE_FORMAT_S8_UINT_Z24_UNORM ||
+          f == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
 }
 
 static bool
@@ -666,8 +673,10 @@ shader_nir_refused(struct lp_tensix *t, const nir_shader *nir)
                continue;
             const char *name = nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].name;
             if (strstr(name, "image") || strstr(name, "bindless") || strstr(name, "ssbo") || strstr(name, "fbfetch") ||
-                strstr(name, "const_buf_base_addr"))
+                strstr(name, "const_buf_base_addr")) {
+               DBG(t, "shader refused for intrinsic %s", name);
                return "textures, images or storage buffers";
+            }
             if (strstr(name, "global") || strstr(name, "shared") || strstr(name, "atomic") || strstr(name, "barrier") ||
                 strstr(name, "scratch") || strstr(name, "sample_") || strstr(name, "ballot") || strstr(name, "subgroup") ||
                 strstr(name, "vote") || strstr(name, "shuffle") || strstr(name, "quad")) {
@@ -742,6 +751,7 @@ tex_format_swizzle_ok(enum pipe_format f, unsigned swz_r, unsigned swz_g, unsign
    case PIPE_FORMAT_L8_UNORM:       bpp = 1; ch[0] = 0; ch[1] = 0; ch[2] = 0; ch[3] = 5; break;
    case PIPE_FORMAT_L8A8_UNORM:     bpp = 2; ch[0] = 0; ch[1] = 0; ch[2] = 0; ch[3] = 1; break;
    case PIPE_FORMAT_I8_UNORM:       bpp = 1; ch[0] = 0; ch[1] = 0; ch[2] = 0; ch[3] = 0; break;
+   case PIPE_FORMAT_R10G10B10A2_UNORM: bpp = 10; ch[0] = 0; ch[1] = 1; ch[2] = 2; ch[3] = 3; break;
    default:
       return false;
    }
@@ -868,8 +878,12 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
          if (sv->target != PIPE_TEXTURE_2D || sv->texture->nr_samples > 1 ||
              sv->u.tex.first_layer != sv->u.tex.last_layer ||
              !tex_format_swizzle_ok(sv->format, sv->swizzle_r, sv->swizzle_g, sv->swizzle_b, sv->swizzle_a,
-                                    &rt->bpp, rt->eff_src, &rt->srgb))
+                                    &rt->bpp, rt->eff_src, &rt->srgb)) {
+            DBG(t, "tex refused (gl): fmt=%s target=%u layers=%u..%u swz=%u,%u,%u,%u",
+                util_format_name(sv->format), sv->target, sv->u.tex.first_layer, sv->u.tex.last_layer,
+                sv->swizzle_r, sv->swizzle_g, sv->swizzle_b, sv->swizzle_a);
             return "unsupported texture format or target";
+         }
          if (ss->compare_mode || ss->unnormalized_coords || ss->max_anisotropy > 1)
             return "unsupported sampler state";
          if (!wrap_mode_ok(ss->wrap_s, &rt->wrap_s) || !wrap_mode_ok(ss->wrap_t, &rt->wrap_t) ||
@@ -950,8 +964,16 @@ state_refused(struct lp_tensix *t)
 {
    struct llvmpipe_context *lp = t->lp;
    struct lp_setup_context *setup = t->setup;
-   if (!framebuffer_ok(lp))
+   if (!framebuffer_ok(lp)) {
+      const struct pipe_framebuffer_state *fb = &lp->framebuffer;
+      DBG(t, "fb refused: %ux%u nr_cbufs=%u cfmt=%s zfmt=%s ctex=%ux%u",
+          fb->width, fb->height, fb->nr_cbufs,
+          (fb->nr_cbufs > 0 && fb->cbufs[0].texture) ? util_format_name(fb->cbufs[0].format) : "none",
+          fb->zsbuf.texture ? util_format_name(fb->zsbuf.format) : "none",
+          (fb->nr_cbufs > 0 && fb->cbufs[0].texture) ? fb->cbufs[0].texture->width0 : 0,
+          (fb->nr_cbufs > 0 && fb->cbufs[0].texture) ? fb->cbufs[0].texture->height0 : 0);
       return "framebuffer format or size";
+   }
    if (lp->gs || lp->tes || lp->tcs || lp->num_so_targets > 0)
       return "geometry, tessellation or stream output";
    const struct pipe_rasterizer_state *r = lp->rasterizer;
@@ -1150,6 +1172,7 @@ depth_target_format(enum pipe_format f)
    case PIPE_FORMAT_X8Z24_UNORM: return TTR_DEPTH_U24_HIGH_X;
    case PIPE_FORMAT_Z32_UNORM: return TTR_DEPTH_U32;
    case PIPE_FORMAT_Z32_FLOAT: return TTR_DEPTH_F32;
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT: return TTR_DEPTH_F32_S8X24;
    case PIPE_FORMAT_Z16_UNORM: return TTR_DEPTH_U16;
    default: return -1;
    }
@@ -1200,7 +1223,7 @@ submit_batch(struct lp_tensix *t)
 }
 
 /* Fill a depth surface with a constant clear depth (matches ttr_frame_end_depth's format conversion bit-for-bit,
- * preserving stencil bits on combined Z24S8/S8Z24 formats) so frames with no depth writes skip depth read-back. */
+ * preserving stencil bits on combined Z24S8/S8Z24/Z32F_S8X24 formats) so frames with no depth writes skip depth read-back. */
 static void
 fill_depth_clear(uint8_t *dst, uint32_t stride, uint32_t width, uint32_t height, int dfmt, float clear_depth)
 {
@@ -1208,7 +1231,8 @@ fill_depth_clear(uint8_t *dst, uint32_t stride, uint32_t width, uint32_t height,
    uint32_t w32 = 0;
    uint16_t w16 = 0;
    switch (dfmt) {
-   case TTR_DEPTH_F32: memcpy(&w32, &clear_depth, 4); break;
+   case TTR_DEPTH_F32:
+   case TTR_DEPTH_F32_S8X24: memcpy(&w32, &clear_depth, 4); break;
    case TTR_DEPTH_U32: w32 = (uint32_t)(z * 4294967295.0 + 0.5); break;
    case TTR_DEPTH_U16: w16 = (uint16_t)(z * 65535.0 + 0.5); break;
    case TTR_DEPTH_U24_LOW:
@@ -1222,6 +1246,8 @@ fill_depth_clear(uint8_t *dst, uint32_t stride, uint32_t width, uint32_t height,
       if (dfmt == TTR_DEPTH_U16) {
          uint16_t *p = (uint16_t *)row;
          for (uint32_t x = 0; x < width; x++) p[x] = w16;
+      } else if (dfmt == TTR_DEPTH_F32_S8X24) {
+         for (uint32_t x = 0; x < width; x++) memcpy(row + (size_t)x * 8u, &w32, 4);
       } else if (dfmt == TTR_DEPTH_U24_LOW) {
          uint32_t *p = (uint32_t *)row;
          for (uint32_t x = 0; x < width; x++) p[x] = (p[x] & 0xff000000u) | w32;
@@ -1232,6 +1258,26 @@ fill_depth_clear(uint8_t *dst, uint32_t stride, uint32_t width, uint32_t height,
          uint32_t *p = (uint32_t *)row;
          for (uint32_t x = 0; x < width; x++) p[x] = w32;
       }
+   }
+}
+
+/* Fill only the stencil byte of a combined depth-stencil surface without modifying depth bits. */
+static void
+fill_stencil_clear(uint8_t *dst, uint32_t stride, uint32_t width, uint32_t height,
+                   enum pipe_format zformat, unsigned clear_stencil)
+{
+   const uint8_t s = (uint8_t)(clear_stencil & 0xffu);
+   size_t step = 0, byte_off = 0;
+   switch (zformat) {
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT: step = 4; byte_off = 3; break;
+   case PIPE_FORMAT_S8_UINT_Z24_UNORM: step = 4; byte_off = 0; break;
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT: step = 8; byte_off = 4; break;
+   default: return;
+   }
+   for (uint32_t y = 0; y < height; y++) {
+      uint8_t *p = dst + (size_t)y * stride + byte_off;
+      for (uint32_t x = 0; x < width; x++)
+         p[(size_t)x * step] = s;
    }
 }
 
@@ -1250,7 +1296,10 @@ apply_clear(struct lp_tensix *t)
       c.f[i] = t->clear_color[i];
    const bool was_busy = t->busy;
    t->busy = true;   /* the clear passes through our hook */
-   lp_setup_clear(t->setup, &c, t->clear_depth, 0, (t->cbuf ? PIPE_CLEAR_COLOR0 : 0) | (t->zbuf ? PIPE_CLEAR_DEPTH : 0));
+   lp_setup_clear(t->setup, &c, t->clear_depth, t->clear_stencil,
+                  (t->cbuf ? PIPE_CLEAR_COLOR0 : 0) |
+                  (t->zbuf ? PIPE_CLEAR_DEPTH : 0) |
+                  (t->has_stencil_clear ? PIPE_CLEAR_STENCIL : 0));
    t->busy = was_busy;
 }
 
@@ -1278,12 +1327,14 @@ flush_frame(struct lp_tensix *t)
    wait_rasterizer(t);
    const bool need_device_depth = t->zbuf != NULL && t->any_depth_written;
    const bool need_clear_depth = t->zbuf != NULL && !t->any_depth_written && !t->loaded;
+   const bool need_clear_stencil = t->zbuf != NULL && t->has_stencil_clear && format_has_stencil(t->zformat);
    uint8_t *dst = t->cbuf ? llvmpipe_resource_map(t->cbuf, t->clevel, t->cfirst, LP_TEX_USAGE_WRITE_ALL) : NULL;
-   uint8_t *zdst = (need_device_depth || need_clear_depth)
+   uint8_t *zdst = (need_device_depth || need_clear_depth || need_clear_stencil)
                       ? llvmpipe_resource_map(t->zbuf, t->zlevel, t->zfirst, LP_TEX_USAGE_READ_WRITE)
                       : NULL;
-   if ((!t->cbuf || dst) && (zdst || (!need_device_depth && !need_clear_depth))) {
-      const uint32_t flags = (rs != 0 ? TTR_OUT_SWAP_RB : 0) | (has_alpha ? 0 : TTR_OUT_OPAQUE);
+   if ((!t->cbuf || dst) && (zdst || (!need_device_depth && !need_clear_depth && !need_clear_stencil))) {
+      const uint32_t flags = (rs != 0 ? TTR_OUT_SWAP_RB : 0) | (has_alpha ? 0 : TTR_OUT_OPAQUE) |
+                             (t->cformat == PIPE_FORMAT_R10G10B10A2_UNORM ? TTR_OUT_RGB10A2 : 0);
       const uint32_t cstride = t->cbuf ? llvmpipe_resource_stride(t->cbuf, t->clevel) : 0;
       const uint32_t zstride = t->zbuf ? llvmpipe_resource_stride(t->zbuf, t->zlevel) : 0;
       const ttr_depth_target zt = {zdst, zstride, dfmt};
@@ -1293,11 +1344,16 @@ flush_frame(struct lp_tensix *t)
          } else {
             if (need_clear_depth)
                fill_depth_clear(zdst, zstride, t->width, t->height, dfmt, t->clear_depth);
+            if (need_clear_stencil)
+               fill_stencil_clear(zdst, zstride, t->width, t->height, t->zformat, t->clear_stencil);
             t->frames++;
             DBG(t, "frame rendered (%s)", t->api.context_report(t->ctx));
          }
-      } else if (need_clear_depth) {
-         fill_depth_clear(zdst, zstride, t->width, t->height, dfmt, t->clear_depth);
+      } else if (need_clear_depth || need_clear_stencil) {
+         if (need_clear_depth)
+            fill_depth_clear(zdst, zstride, t->width, t->height, dfmt, t->clear_depth);
+         if (need_clear_stencil)
+            fill_stencil_clear(zdst, zstride, t->width, t->height, t->zformat, t->clear_stencil);
          t->frames++;
       }
    }
@@ -1311,7 +1367,8 @@ flush_frame(struct lp_tensix *t)
 
 /* The frame the next triangles go to starts with this content (`loaded`: the surfaces already hold it; otherwise a clear is pending). */
 static void
-begin_frame_state(struct lp_tensix *t, const float color[4], float depth, bool loaded)
+begin_frame_state(struct lp_tensix *t, const float color[4], float depth,
+                  unsigned stencil, bool has_stencil_clear, bool loaded)
 {
    struct llvmpipe_context *lp = t->lp;
    t->state = FRAME_CLEARED;
@@ -1323,6 +1380,8 @@ begin_frame_state(struct lp_tensix *t, const float color[4], float depth, bool l
    for (int i = 0; i < 4; i++)
       t->clear_color[i] = color[i];
    t->clear_depth = depth;
+   t->clear_stencil = stencil;
+   t->has_stencil_clear = has_stencil_clear;
    t->width = lp->framebuffer.width;
    t->height = lp->framebuffer.height;
    t->cbuf = lp->framebuffer.nr_cbufs > 0 ? lp->framebuffer.cbufs[0].texture : NULL;
@@ -1338,20 +1397,19 @@ begin_frame_state(struct lp_tensix *t, const float color[4], float depth, bool l
 unsigned
 lp_tensix_clear(struct lp_tensix *t, const union pipe_color_union *color, double depth, unsigned stencil, unsigned flags)
 {
-   (void)stencil;
    if (!t || t->busy)
       return flags;
    t->clears_seen++;
    t->load_blocked = false;
    t->load_attempts = 0;
    struct llvmpipe_context *lp = t->lp;
-   const unsigned both = PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH;
+   const unsigned allowed = PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL;
    const bool has_color = lp->framebuffer.nr_cbufs == 1 && lp->framebuffer.cbufs[0].texture != NULL;
    const bool has_depth = lp->framebuffer.zsbuf.texture != NULL;
-   /* A clear of the colour buffer (when present) and, if there is a depth buffer, of the depth buffer (stencil untouched). */
+   const bool has_stencil = has_depth && format_has_stencil(lp->framebuffer.zsbuf.format);
+   /* A full clear of colour (when present), depth (when present), and optionally stencil on combined depth-stencil targets. */
    const bool full = (!has_color || (flags & PIPE_CLEAR_COLOR0)) && (!has_depth || (flags & PIPE_CLEAR_DEPTH)) &&
-                     !(flags & PIPE_CLEAR_STENCIL) && !(flags & ~(both | PIPE_CLEAR_STENCIL)) &&
-                     (has_color || has_depth);
+                     !(flags & ~allowed) && (has_color || has_depth);
    if (!full || !framebuffer_ok(lp)) {
       t->clears_not_taken++;
       DBG(t, "clear not taken (flags 0x%x%s; framebuffer %ux%u, %u colour buffers, depth buffer %s)", flags, full ? ", framebuffer not supported" : "",
@@ -1363,13 +1421,14 @@ lp_tensix_clear(struct lp_tensix *t, const union pipe_color_union *color, double
        has_color ? (int)lp->framebuffer.cbufs[0].format : -1, (int)lp->framebuffer.zsbuf.format);
    /* Everything drawn before this clear is overwritten by it: an open frame is dropped, not rendered. */
    const float zero_c[4] = {0, 0, 0, 1};
-   begin_frame_state(t, has_color ? color->f : zero_c, has_depth ? (float)depth : 1.0f, false);
+   const bool clear_s = (flags & PIPE_CLEAR_STENCIL) != 0 && has_stencil;
+   begin_frame_state(t, has_color ? color->f : zero_c, has_depth ? (float)depth : 1.0f, stencil, clear_s, false);
    return 0;
 }
 
 /* ---- frames that start from what the surfaces hold ----------------------------------------------------------- */
 
-/* True if every pixel's `(word & mask)` is the same (`bytes` is 2 or 4); *value is that word. */
+/* True if every pixel's `(word & mask)` is the same (`bytes` is 2, 4, or 8 reading low 4 bytes); *value is that word. */
 static bool
 uniform_surface(const uint8_t *base, size_t stride, unsigned width, unsigned height, unsigned bytes, uint32_t mask, uint32_t *value)
 {
@@ -1380,6 +1439,8 @@ uniform_surface(const uint8_t *base, size_t stride, unsigned width, unsigned hei
          uint32_t w;
          if (bytes == 4)
             memcpy(&w, row + (size_t)x * 4, 4);
+         else if (bytes == 8)
+            memcpy(&w, row + (size_t)x * 8, 4);
          else {
             uint16_t h;
             memcpy(&h, row + (size_t)x * 2, 2);
@@ -1404,7 +1465,8 @@ depth_from_word(int dfmt, uint32_t w, float *z)
    double max;
    uint32_t v;
    switch (dfmt) {
-   case TTR_DEPTH_F32: {
+   case TTR_DEPTH_F32:
+   case TTR_DEPTH_F32_S8X24: {
       float f;
       memcpy(&f, &w, 4);
       if (!(f >= 0.0f && f <= 1.0f))
@@ -1493,6 +1555,13 @@ open_loaded_frame(struct lp_tensix *t)
    int tfmt = TTR_TARGET_RGBA8;
    const struct pipe_framebuffer_state *fb = &lp->framebuffer;
    const bool has_color = fb->nr_cbufs == 1 && fb->cbufs[0].texture != NULL;
+   /* Avoid offloading a standalone depth-only pass opened on loaded content (e.g. a Z-prepass
+    * sharing a depth buffer across FBOs): if a subsequent EQUAL colour pass falls back to
+    * llvmpipe, snapped vs unsnapped depth planes disagree by ~1 LSB and produce Z-fighting. */
+   if (!has_color || !t->draw_color_write) {
+      DBG(t, "no frame opened: standalone depth-only pass on loaded content");
+      return;
+   }
    if (has_color && !color_format_ok(fb->cbufs[0].format, &rs, &has_alpha, &tfmt))
       return;
    const int dfmt = fb->zsbuf.texture ? depth_target_format(fb->zsbuf.format) : -1;
@@ -1512,7 +1581,16 @@ open_loaded_frame(struct lp_tensix *t)
       const uint8_t *c = llvmpipe_resource_map(fb->cbufs[0].texture, fb->cbufs[0].level, fb->cbufs[0].first_layer, LP_TEX_USAGE_READ);
       if (c) {
          const size_t stride = llvmpipe_resource_stride(fb->cbufs[0].texture, fb->cbufs[0].level);
-         if (tfmt == TTR_TARGET_RGBA16F) {
+         if (fb->cbufs[0].format == PIPE_FORMAT_R10G10B10A2_UNORM) {
+            uint32_t w;
+            if (uniform_surface(c, stride, fb->width, fb->height, 4, 0xffffffffu, &w)) {
+               color[0] = (float)(w & 0x3ffu) / 1023.0f;
+               color[1] = (float)((w >> 10) & 0x3ffu) / 1023.0f;
+               color[2] = (float)((w >> 20) & 0x3ffu) / 1023.0f;
+               color[3] = (float)((w >> 30) & 0x3u) / 3.0f;
+               ok = true;
+            }
+         } else if (tfmt == TTR_TARGET_RGBA16F) {
             uint64_t w64;
             if (uniform_surface64(c, stride, fb->width, fb->height, &w64)) {
                uint16_t h[4];
@@ -1546,7 +1624,7 @@ open_loaded_frame(struct lp_tensix *t)
       ok = false;
       const uint8_t *z = llvmpipe_resource_map(fb->zsbuf.texture, fb->zsbuf.level, fb->zsbuf.first_layer, LP_TEX_USAGE_READ);
       if (z) {
-         const unsigned bytes = dfmt == TTR_DEPTH_U16 ? 2 : 4;
+         const unsigned bytes = dfmt == TTR_DEPTH_U16 ? 2 : dfmt == TTR_DEPTH_F32_S8X24 ? 8 : 4;
          const uint32_t mask = dfmt == TTR_DEPTH_U16 ? 0xffffu
                                : dfmt == TTR_DEPTH_U24_LOW || dfmt == TTR_DEPTH_U24_LOW_X ? 0x00ffffffu
                                : dfmt == TTR_DEPTH_U24_HIGH || dfmt == TTR_DEPTH_U24_HIGH_X ? 0xffffff00u
@@ -1563,7 +1641,7 @@ open_loaded_frame(struct lp_tensix *t)
       return;
    }
    DBG(t, "frame opened on loaded content: colour %g %g %g %g, depth %g", color[0], color[1], color[2], color[3], depth);
-   begin_frame_state(t, color, depth, true);
+   begin_frame_state(t, color, depth, 0, false, true);
    t->loads++;
 }
 
@@ -1705,13 +1783,31 @@ register_shader(struct lp_tensix *t)
                for (uint32_t y = 0; y < mh; y++) {
                   const uint8_t *srow = rt->level_pixels[l] + (size_t)y * rt->level_strides[l];
                   uint8_t *drow = dst_base + (size_t)y * mw * 4u;
-                  for (uint32_t x = 0; x < mw; x++) {
-                     const uint8_t *sp = srow + (size_t)x * bpp;
-                     uint8_t *dp = drow + (size_t)x * 4u;
-                     dp[0] = e0 < 4 ? sp[e0] : (e0 == 5 ? 0xFFu : 0x00u);
-                     dp[1] = e1 < 4 ? sp[e1] : (e1 == 5 ? 0xFFu : 0x00u);
-                     dp[2] = e2 < 4 ? sp[e2] : (e2 == 5 ? 0xFFu : 0x00u);
-                     dp[3] = e3 < 4 ? sp[e3] : (e3 == 5 ? 0xFFu : 0x00u);
+                  if (bpp == 10) {
+                     for (uint32_t x = 0; x < mw; x++) {
+                        uint32_t w;
+                        memcpy(&w, srow + (size_t)x * 4u, 4);
+                        const uint8_t ch[4] = {
+                           (uint8_t)(((w & 0x3ffu) * 255u + 511u) / 1023u),
+                           (uint8_t)((((w >> 10) & 0x3ffu) * 255u + 511u) / 1023u),
+                           (uint8_t)((((w >> 20) & 0x3ffu) * 255u + 511u) / 1023u),
+                           (uint8_t)(((w >> 30) & 0x3u) * 85u),
+                        };
+                        uint8_t *dp = drow + (size_t)x * 4u;
+                        dp[0] = e0 < 4 ? ch[e0] : (e0 == 5 ? 0xFFu : 0x00u);
+                        dp[1] = e1 < 4 ? ch[e1] : (e1 == 5 ? 0xFFu : 0x00u);
+                        dp[2] = e2 < 4 ? ch[e2] : (e2 == 5 ? 0xFFu : 0x00u);
+                        dp[3] = e3 < 4 ? ch[e3] : (e3 == 5 ? 0xFFu : 0x00u);
+                     }
+                  } else {
+                     for (uint32_t x = 0; x < mw; x++) {
+                        const uint8_t *sp = srow + (size_t)x * bpp;
+                        uint8_t *dp = drow + (size_t)x * 4u;
+                        dp[0] = e0 < 4 ? sp[e0] : (e0 == 5 ? 0xFFu : 0x00u);
+                        dp[1] = e1 < 4 ? sp[e1] : (e1 == 5 ? 0xFFu : 0x00u);
+                        dp[2] = e2 < 4 ? sp[e2] : (e2 == 5 ? 0xFFu : 0x00u);
+                        dp[3] = e3 < 4 ? sp[e3] : (e3 == 5 ? 0xFFu : 0x00u);
+                     }
                   }
                }
                lvl_ptrs[l] = dst_base;

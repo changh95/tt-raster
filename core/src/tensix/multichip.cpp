@@ -115,7 +115,19 @@ MultiChipFrame MultiChipRenderer::render(
         }
         uint32_t clear_c = clear_bits[1];
         uint32_t clear_hi = clear_bits[2];
-        if (is_f16) {
+        const bool to_rgb10a2 = is_f16 && ((dout.color_flags & 4u) != 0u);
+        if (to_rgb10a2) {
+            auto qn = [](float v, float mx) -> uint32_t {
+                if (!(v > 0.0f)) return 0u;
+                if (v >= 1.0f) return static_cast<uint32_t>(mx);
+                return static_cast<uint32_t>(std::floor(v * mx + 0.5f));
+            };
+            const uint32_t rv = qn(frame.clear_color[0], 1023.0f);
+            const uint32_t gv = qn(frame.clear_color[1], 1023.0f);
+            const uint32_t bv = qn(frame.clear_color[2], 1023.0f);
+            const uint32_t av = (dout.color_flags & 2u) ? 3u : qn(frame.clear_color[3], 3.0f);
+            clear_c = rv | (gv << 10) | (bv << 20) | (av << 30);
+        } else if (is_f16) {
             if (dout.color_flags & 1u) {
                 const uint32_t r = clear_c & 0xFFFFu, g = clear_c >> 16, b = clear_hi & 0xFFFFu, a = clear_hi >> 16;
                 clear_c = b | (g << 16);
@@ -132,7 +144,7 @@ MultiChipFrame MultiChipRenderer::render(
         uint32_t clear_d32 = 0;
         uint16_t clear_d16 = 0;
         switch (dout.depth_format) {
-            case 0: clear_d32 = clear_bits[0]; break;
+            case 0: case 7: clear_d32 = clear_bits[0]; break;
             case 1: clear_d32 = static_cast<uint32_t>(zd * 4294967295.0 + 0.5); break;
             case 2: clear_d16 = static_cast<uint16_t>(zd * 65535.0 + 0.5); break;
             case 3: case 5: clear_d32 = static_cast<uint32_t>(zd * 16777215.0 + 0.5); break;
@@ -149,7 +161,7 @@ MultiChipFrame MultiChipRenderer::render(
             for (uint32_t j = 0; j < ch; j++) {
                 const uint32_t dy = dout.flip_y ? (fh - 1u - (ty + j)) : (ty + j);
                 if (dout.rgba != nullptr) {
-                    if (is_f16) {
+                    if (is_f16 && !to_rgb10a2) {
                         uint32_t* row = reinterpret_cast<uint32_t*>(
                             dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride + static_cast<size_t>(tx) * 8u);
                         for (uint32_t i = 0; i < cw; i++) {
@@ -163,7 +175,9 @@ MultiChipFrame MultiChipRenderer::render(
                 }
                 if (dout.depth != nullptr) {
                     uint8_t* row = dout.depth + static_cast<size_t>(dy) * dout.depth_stride;
-                    if (dout.depth_format == 2) {
+                    if (dout.depth_format == 7) {
+                        for (uint32_t i = 0; i < cw; i++) std::memcpy(row + static_cast<size_t>(tx + i) * 8u, &clear_d32, 4u);
+                    } else if (dout.depth_format == 2) {
                         std::fill_n(reinterpret_cast<uint16_t*>(row) + tx, cw, clear_d16);
                     } else if (dout.depth_format == 3) {
                         uint32_t* p = reinterpret_cast<uint32_t*>(row) + tx;

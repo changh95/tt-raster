@@ -1050,6 +1050,12 @@ DeviceFrame TensixRenderer::render_impl(
                         const uint32_t ba_rank = (mask & 2u) ? 2u : 1u;
                         const uint32_t* tile_ba = &raw[(static_cast<size_t>(block) * planes + ba_rank) * kTileWords];
                         const bool opq16 = (cflags & 2u) != 0u;
+                        const bool to_rgb10a2 = (cflags & 4u) != 0u;
+                        auto qn = [](float v, float mx) -> uint32_t {
+                            if (!(v > 0.0f)) return 0u;
+                            if (v >= 1.0f) return static_cast<uint32_t>(mx);
+                            return static_cast<uint32_t>(std::floor(v * mx + 0.5f));
+                        };
                         for (uint32_t face = 0; face < 4; face++) {
                             const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
                             if (px >= fw) continue;
@@ -1060,6 +1066,19 @@ DeviceFrame TensixRenderer::render_impl(
                                 const uint32_t* src_rg = tile + face * 256u + r * 16u;
                                 const uint32_t* src_ba = tile_ba + face * 256u + r * 16u;
                                 const uint32_t dy = dout.flip_y ? (fh - 1u - (py0 + r)) : (py0 + r);
+                                if (to_rgb10a2) {
+                                    uint32_t* out32 = reinterpret_cast<uint32_t*>(
+                                        dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride + static_cast<size_t>(px) * 4u);
+                                    for (uint32_t i = 0; i < count; i++) {
+                                        const uint32_t rg = src_rg[i], ba = src_ba[i];
+                                        const uint32_t rv = qn(f16_to_float(static_cast<uint16_t>(rg & 0xFFFFu)), 1023.0f);
+                                        const uint32_t gv = qn(f16_to_float(static_cast<uint16_t>(rg >> 16)), 1023.0f);
+                                        const uint32_t bv = qn(f16_to_float(static_cast<uint16_t>(ba & 0xFFFFu)), 1023.0f);
+                                        const uint32_t av = opq16 ? 3u : qn(f16_to_float(static_cast<uint16_t>(ba >> 16)), 3.0f);
+                                        out32[i] = rv | (gv << 10) | (bv << 20) | (av << 30);
+                                    }
+                                    continue;
+                                }
                                 uint32_t* out32 = reinterpret_cast<uint32_t*>(
                                     dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride + static_cast<size_t>(px) * 8u);
                                 if (cflags == 0u) {
@@ -1122,6 +1141,10 @@ DeviceFrame TensixRenderer::render_impl(
                             uint8_t* row = dout.depth + static_cast<size_t>(dy) * dout.depth_stride;
                             if (dout.depth_format == 0) {
                                 std::memcpy(row + static_cast<size_t>(px) * 4u, src, static_cast<size_t>(count) * 4u);
+                            } else if (dout.depth_format == 7) {
+                                for (uint32_t i = 0; i < count; i++) {
+                                    std::memcpy(row + static_cast<size_t>(px + i) * 8u, &src[i], 4u);
+                                }
                             } else if (dout.depth_format == 2) {
                                 uint16_t* d16 = reinterpret_cast<uint16_t*>(row) + px;
                                 for (uint32_t i = 0; i < count; i++) {

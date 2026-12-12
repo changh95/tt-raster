@@ -42,6 +42,7 @@ enum { K_NONE = 0, K_REG, K_IMM, K_UNI, K_RAW };
 
 /* A uniform slot holding the framebuffer height (minus half a pixel for an integer pixel centre), filled per draw. */
 #define HEIGHT_MARK 0xFFFFFFFFu
+#define UNI_UINT_BIT 0x80000000u   /* bit 31 of uniform_index[k]: convert raw uint32 uniform word to float */
 
 struct opnd {
    uint8_t kind, neg, abs;
@@ -74,6 +75,8 @@ struct xl {
     * the property is limited to, -1 for all lanes). */
    uint8_t *is_bool;
    int32_t *bool_scope;
+   int32_t *uni_src;   /* uniform key if vreg was loaded directly from a constant buffer (for USEQ/USNE on uint uniforms), else -1 */
+   int32_t *uni_scope; /* enclosing IF mask where uni_src holds (-1 = all lanes) */
    int next_scratch;
    int in_slot[MAX_IN_DECL][4];
    unsigned n_in;
@@ -200,6 +203,8 @@ emit_ex(struct xl *x, uint8_t op, int dst, struct opnd a, struct opnd b, struct 
       x->defined[dst] = 1;
       x->is_bool[dst] = 0;   /* the instruction translators that produce a comparison result say so afterwards */
       x->bool_scope[dst] = -1;
+      x->uni_src[dst] = -1;
+      x->uni_scope[dst] = -1;
    }
 }
 
@@ -235,6 +240,19 @@ bool_now(const struct xl *x, int v)
       if (x->stack[i].mask == x->bool_scope[v])
          return true;
    return false;
+}
+
+static int32_t
+uni_src_now(const struct xl *x, int v)
+{
+   if (x->uni_src[v] < 0)
+      return -1;
+   if (x->uni_scope[v] < 0)
+      return x->uni_src[v];
+   for (int i = 0; i < x->depth; i++)
+      if (x->stack[i].mask == x->uni_scope[v])
+         return x->uni_src[v];
+   return -1;
 }
 
 /* The fragment coordinate as softpipe gives it to TGSI (sp_setup.c, setup_fragcoord_coeff): x + 0.5 or x for an integer pixel
@@ -438,21 +456,79 @@ f_load(struct xl *x, const struct tgsi_full_instruction *inst, unsigned lane, in
    const uint32_t bytes = x->timm[o->Register.Index][swz4[lane]];
    if (bytes % 4 || bytes / 4 + lane >= (1u << 24))
       return fail(x, "unaligned constant load");
-   emit(x, TTR_OP_MOV, dst, uni_op(x, (buf << 24) | (bytes / 4 + lane)), none(), none(), sat);
+   const uint32_t ukey = (buf << 24) | (bytes / 4 + lane);
+   emit(x, TTR_OP_MOV, dst, uni_op(x, ukey), none(), none(), sat);
+   if (!sat) {
+      x->uni_src[dst] = (int32_t)ukey;
+      x->uni_scope[dst] = -1;
+   }
    return true;
 }
 
-/* A move keeps the comparison-result property of its source. */
+/* A move keeps the comparison-result and uniform-source properties of its source. */
 static bool
 f_mov(struct xl *x, const struct tgsi_full_instruction *inst, unsigned lane, int dst, bool sat)
 {
    SRC(0, lane, a)
+   int32_t us = -1;
+   if (!a.neg && !a.abs && !sat) {
+      if (a.kind == K_REG)
+         us = uni_src_now(x, a.id);
+      else if (a.kind == K_UNI && x->uni[a.id] != HEIGHT_MARK)
+         us = (int32_t)x->uni[a.id];
+   }
    emit(x, TTR_OP_MOV, dst, a, none(), none(), sat);
    if (!a.neg && !a.abs && !sat &&
        ((a.kind == K_REG && bool_now(x, a.id)) || (a.kind == K_IMM && (x->imm[a.id] == 0u || x->imm[a.id] == 0x3f800000u))))
       x->is_bool[dst] = 1;
+   x->uni_src[dst] = us;
+   x->uni_scope[dst] = -1;
    return true;
 }
+
+/* Convert an unsigned-integer compare operand (a uint32 uniform or small immediate < 2^24, or a bool result) to exact float. */
+static bool
+uint_cmp_operand(struct xl *x, struct opnd *o)
+{
+   if (o->neg || o->abs)
+      return false;
+   if (o->kind == K_REG) {
+      const int32_t us = uni_src_now(x, o->id);
+      if (us >= 0) {
+         *o = uni_op(x, (uint32_t)us | UNI_UINT_BIT);
+         return true;
+      }
+      return bool_now(x, o->id);
+   }
+   if (o->kind == K_UNI && x->uni[o->id] != HEIGHT_MARK) {
+      *o = uni_op(x, x->uni[o->id] | UNI_UINT_BIT);
+      return true;
+   }
+   if (o->kind == K_IMM) {
+      const uint32_t u = x->imm[o->id];
+      if (u < 16777216u) {
+         *o = imm_f(x, (float)u);
+         return true;
+      }
+   }
+   return false;
+}
+
+#define LANE_UCMP(name, op, swap)                                                                           \
+   static bool name(struct xl *x, const struct tgsi_full_instruction *inst, unsigned lane, int dst, bool sat) \
+   {                                                                                                        \
+      SRC(0, lane, a)                                                                                       \
+      SRC(1, lane, b)                                                                                       \
+      if (!uint_cmp_operand(x, &a) || !uint_cmp_operand(x, &b))                                             \
+         return fail(x, "integer comparison on non-uniform operand");                                       \
+      emit(x, op, dst, swap ? b : a, swap ? a : b, none(), sat);                                            \
+      x->is_bool[dst] = 1;                                                                                  \
+      return true;                                                                                          \
+   }
+LANE_UCMP(f_useq, TTR_OP_SEQ, false)
+LANE_UCMP(f_usne, TTR_OP_SNE, false)
+LANE_UCMP(f_usge, TTR_OP_SGE, false)
+LANE_UCMP(f_uslt, TTR_OP_SLT, false)
 LANE_OP1(f_frc, TTR_OP_FRC)
 LANE_OP1(f_flr, TTR_OP_FLR)
 LANE_OP2(f_add, TTR_OP_ADD)
@@ -632,6 +708,7 @@ store_lane(struct xl *x, int dst, int value)
 {
    const int m = cur_mask(x);
    const bool value_bool = x->is_bool[value];
+   const int32_t value_uni = uni_src_now(x, value);
    if (m >= 0) {
       const bool old_bool = !x->defined[dst] || bool_now(x, dst);   /* an unwritten register reads as 0 */
       int scope = x->defined[dst] && x->is_bool[dst] ? x->bool_scope[dst] : -1;
@@ -648,9 +725,15 @@ store_lane(struct xl *x, int dst, int value)
          x->is_bool[dst] = 1;
          x->bool_scope[dst] = scope;
       }
+      if (value_uni >= 0) {
+         x->uni_src[dst] = value_uni;
+         x->uni_scope[dst] = m;
+      }
    } else {
       emit(x, TTR_OP_MOV, dst, reg(value), none(), none(), false);
       x->is_bool[dst] = value_bool;
+      x->uni_src[dst] = value_uni;
+      x->uni_scope[dst] = -1;
    }
 }
 
@@ -860,6 +943,10 @@ translate_inst(struct xl *x, const struct tgsi_full_instruction *inst)
    case TGSI_OPCODE_FSEQ: return tr_lanes(x, inst, f_seq);
    case TGSI_OPCODE_SNE:
    case TGSI_OPCODE_FSNE: return tr_lanes(x, inst, f_sne);
+   case TGSI_OPCODE_USEQ: return tr_lanes(x, inst, f_useq);
+   case TGSI_OPCODE_USNE: return tr_lanes(x, inst, f_usne);
+   case TGSI_OPCODE_USGE: return tr_lanes(x, inst, f_usge);
+   case TGSI_OPCODE_USLT: return tr_lanes(x, inst, f_uslt);
    case TGSI_OPCODE_SGT: return tr_lanes(x, inst, f_sgt);
    case TGSI_OPCODE_SLE: return tr_lanes(x, inst, f_sle);
    case TGSI_OPCODE_CMP: return tr_lanes(x, inst, f_cmp);
@@ -1263,14 +1350,22 @@ ttr_prog_translate_ex(const struct tgsi_token *tokens, const char **why, bool or
    x->defined = CALLOC(MAX_VREGS, 1);
    x->is_bool = CALLOC(MAX_VREGS, 1);
    x->bool_scope = CALLOC(MAX_VREGS, sizeof(int32_t));
-   if (!x->v || !x->defined || !x->is_bool || !x->bool_scope) {
+   x->uni_src = MALLOC(MAX_VREGS * sizeof(int32_t));
+   x->uni_scope = MALLOC(MAX_VREGS * sizeof(int32_t));
+   if (!x->v || !x->defined || !x->is_bool || !x->bool_scope || !x->uni_src || !x->uni_scope) {
       FREE(x->v);
       FREE(x->defined);
       FREE(x->is_bool);
       FREE(x->bool_scope);
+      FREE(x->uni_src);
+      FREE(x->uni_scope);
       FREE(x);
       *why = oom;
       return NULL;
+   }
+   for (int j = 0; j < MAX_VREGS; j++) {
+      x->uni_src[j] = -1;
+      x->uni_scope[j] = -1;
    }
    x->next_scratch = V_SCRATCH;
    x->position_input = -1;
@@ -1360,6 +1455,8 @@ out:
    FREE(x->defined);
    FREE(x->is_bool);
    FREE(x->bool_scope);
+   FREE(x->uni_src);
+   FREE(x->uni_scope);
    FREE(x);
    return result;
 }
@@ -1385,11 +1482,18 @@ ttr_prog_constants_multi(const struct ttr_prog *p, const struct ttr_prog_cbuf *b
          out[p->n_imm + k] = (float)fb_height - p->height_offset;
          continue;
       }
-      const struct ttr_prog_cbuf *cb = &bufs[key >> 24];
+      const bool as_uint = (key & UNI_UINT_BIT) != 0u;
+      const struct ttr_prog_cbuf *cb = &bufs[(key >> 24) & 0x7fu];
       const uint32_t idx = key & 0xffffffu;
       if (!cb->data || (size_t)(idx + 1) * sizeof(float) > cb->bytes)
          return false;
-      out[p->n_imm + k] = cb->data[idx];
+      if (as_uint) {
+         uint32_t raw;
+         memcpy(&raw, &cb->data[idx], 4);
+         out[p->n_imm + k] = (float)raw;
+      } else {
+         out[p->n_imm + k] = cb->data[idx];
+      }
    }
    return true;
 }

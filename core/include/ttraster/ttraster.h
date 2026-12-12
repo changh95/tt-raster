@@ -167,7 +167,11 @@ int ttr_frame_end(ttr_context* ctx, uint8_t* rgba, uint32_t stride_bytes, float*
 /* ttr_frame_end() with a destination format for the colour: `color_flags` is a combination of TTR_OUT_* (0 = RGBA bytes, as
  * above). The rows are converted while they are copied, on the host thread pool, so a caller whose surface has another
  * layout (a BGRA window) needs no second pass. depth may be NULL, and then the depth plane is not read back at all. */
-enum { TTR_OUT_SWAP_RB = 1 /* the word is B, G, R, A in memory order */, TTR_OUT_OPAQUE = 2 /* alpha forced to 255 */ };
+enum {
+    TTR_OUT_SWAP_RB = 1, /* the word is B, G, R, A in memory order */
+    TTR_OUT_OPAQUE = 2,  /* alpha forced to 255 (or 1.0h / 3) */
+    TTR_OUT_RGB10A2 = 4  /* quantize TTR_TARGET_RGBA16F output to 4 B/px R10G10B10A2_UNORM */
+};
 int ttr_frame_end_ex(ttr_context* ctx, uint8_t* rgba, uint32_t stride_bytes, uint32_t color_flags, float* depth, int flip_y);
 /* The same, with the depth plane written straight into a depth surface of a graphics driver, converted on the way (on the host thread
  * pool, like the colour). `bits_kept` formats keep the stencil bits of the words they write into: the surface is read and written. */
@@ -178,7 +182,8 @@ enum {
     TTR_DEPTH_U24_LOW = 3,    /* 24-bit unorm in bits 0..23 of a 32-bit word, bits 24..31 (stencil) kept */
     TTR_DEPTH_U24_HIGH = 4,   /* 24-bit unorm in bits 8..31, bits 0..7 (stencil) kept */
     TTR_DEPTH_U24_LOW_X = 5,  /* in bits 0..23, bits 24..31 zero */
-    TTR_DEPTH_U24_HIGH_X = 6  /* in bits 8..31, bits 0..7 zero */
+    TTR_DEPTH_U24_HIGH_X = 6, /* in bits 8..31, bits 0..7 zero */
+    TTR_DEPTH_F32_S8X24 = 7   /* 8 B/px: 32-bit float in bytes 0..3, bytes 4..7 (stencil) kept */
 };
 typedef struct {
     uint8_t* data;
