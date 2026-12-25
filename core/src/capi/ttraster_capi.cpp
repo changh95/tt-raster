@@ -491,6 +491,10 @@ void copy_planes(
                         for (uint32_t x = 0; x < width; x++) {
                             out32[x] = pack_rgb10a2_from_f16(src[x], src_hi[x], opaque);
                         }
+                    } else if (color_flags & TTR_OUT_R11G11B10F) {
+                        for (uint32_t x = 0; x < width; x++) {
+                            out32[x] = ttr::pack_r11g11b10f_from_f16(src[x], src_hi[x]);
+                        }
                     } else {
                         for (uint32_t x = 0; x < width; x++) {
                             uint32_t rg = src[x], ba = src_hi[x];
@@ -578,7 +582,7 @@ int ttr_frame_end_depth(
         }
         ctx->open = false;
         const ttr::Frame& f = ctx->frame;
-        const uint32_t bpp = (f.target_format == ttr::TargetFormat::Rgba16F && !(color_flags & TTR_OUT_RGB10A2)) ? 8u : 4u;
+        const uint32_t bpp = (f.target_format == ttr::TargetFormat::Rgba16F && !(color_flags & (TTR_OUT_RGB10A2 | TTR_OUT_R11G11B10F))) ? 8u : 4u;
         const uint32_t pitch = stride_bytes != 0 ? stride_bytes : f.width * bpp;
         const auto t0 = std::chrono::steady_clock::now();
         ttr::DirectOutput dout;
@@ -628,7 +632,7 @@ int ttr_frame_end_ex(ttr_context* ctx, uint8_t* rgba, uint32_t stride_bytes, uin
         }
         ctx->open = false;
         const ttr::Frame& f = ctx->frame;
-        const uint32_t bpp = (f.target_format == ttr::TargetFormat::Rgba16F && !(color_flags & TTR_OUT_RGB10A2)) ? 8u : 4u;
+        const uint32_t bpp = (f.target_format == ttr::TargetFormat::Rgba16F && !(color_flags & (TTR_OUT_RGB10A2 | TTR_OUT_R11G11B10F))) ? 8u : 4u;
         const uint32_t pitch = stride_bytes != 0 ? stride_bytes : f.width * bpp;
         const auto t0 = std::chrono::steady_clock::now();
         ttr::DirectOutput dout;

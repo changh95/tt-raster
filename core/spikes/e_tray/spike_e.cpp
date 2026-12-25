@@ -128,7 +128,7 @@ int main(int argc, char** argv) {
         ok &= same;
         std::ostringstream cs;
         cs << coord;
-        std::printf("%-8s %-10d %14.2f %14.2f %s\n", cs.str().c_str(), mesh->get_device(coord)->id(), median(w),
+        std::printf("%-8s %-10d %14.2f %14.2f %s\n", cs.str().c_str(), mesh->get_device(coord[0], coord[1])->id(), median(w),
                     median(r), same ? "" : " MISMATCH");
     }
 

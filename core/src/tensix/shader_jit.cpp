@@ -278,7 +278,7 @@ uint32_t scratch_needed_x1(uint32_t op) {
         case kOpMin: case kOpMax: return 3;
         case kOpFrc: case kOpFlr: return 4;   // d, a, t, e
         case kOpRcp: return 4;                // d, a, na, e
-        case kOpRsq: case kOpSqrt: return 5;  // d, ax, hx, t, c15
+        case kOpRsq: case kOpSqrt: return 6;  // d, a, ax, hx, t, c15
         case kOpSlt: case kOpSge: case kOpSeq: case kOpSne: return 5;  // d, a, b, ta, tb
         case kOpCmp: case kOpSel: return 5;   // d, a, b, c, ta
         case kOpKill: return 1;

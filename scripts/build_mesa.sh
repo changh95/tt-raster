@@ -70,6 +70,14 @@ if git -C "$src" apply --reverse --check "$patch2" 2>/dev/null; then
 else
     git -C "$src" apply "$patch2"
 fi
+if [[ $llvm == 1 ]]; then
+    patch3="$root/api/gl/patches/0003-lavapipe-ue58-compat.patch"
+    if git -C "$src" apply --reverse --check "$patch3" 2>/dev/null; then
+        echo "lavapipe compat patch already applied"
+    else
+        git -C "$src" apply "$patch3"
+    fi
+fi
 lpdir="$src/src/gallium/drivers/llvmpipe"
 cp "$root/api/gl/llvmpipe_tensix/"lp_tensix.[ch] "$root/core/include/ttraster/ttraster_isa.h" "$lpdir/"
 sed 's/ttr_prog/lp_ttr_prog/g; s/SP_TENSIX_SHADER_H/LP_TENSIX_SHADER_H/g; s/sp_tensix_shader\.h/lp_tensix_shader.h/g' \

@@ -90,10 +90,10 @@ constexpr uint32_t kHdrTileY = 2;
 constexpr uint32_t kHdrPages = 3;   // pages of the block (in shader frames the pages are not derived from the record count)
 constexpr uint32_t kHdrCx = 4;      // shader frames: centre of the tile in window pixels, as float bits (tx * 32 + 16)
 constexpr uint32_t kHdrCy = 5;
-constexpr uint32_t kHdrVisCount = 6;   // shader frames: leading opaque non-blend non-kill records for 2-pass L1 visibility buffer (0: off)
-constexpr uint32_t kHdrVisPages = 7;   // pages spanned by those kHdrVisCount records (<= kVisMaxPages)
-constexpr uint32_t kVisMaxPages = 32;  // 128 KiB L1 scratch for tile records in visibility-buffer pass
-constexpr uint32_t kVisMaxRecords = 1024;
+constexpr uint32_t kHdrVisCount = 6;   // shader frames: leading opaque non-blend non-kill records for chunked 2-pass L1 visibility buffer (0: off)
+constexpr uint32_t kHdrVisPages = 7;   // total pages spanned by those kHdrVisCount records (streamed in <= kVisMaxPages chunks)
+constexpr uint32_t kVisMaxPages = 64;  // 256 KiB L1 scratch per chunk for tile records in visibility-buffer pass
+constexpr uint32_t kVisMaxRecords = 2048;
 
 // Software Texture Unit (Workstream 2, RASTER_TEXTURES):
 //   tex_buf_ page 0: 16 TexDesc entries (8 words each = 128 words, rest padded to 4 KiB).
@@ -130,6 +130,7 @@ constexpr uint32_t kTexMbxMip = 3;
 constexpr uint32_t kTexMbxCoords = 4;
 constexpr uint32_t kTexMbxTaps = 36;
 constexpr uint32_t kTexMbxUvScratch = 164;
+constexpr uint32_t kTexMbxActiveMask = 228;
 constexpr uint32_t kTexMbxDescs = 256;
 constexpr uint32_t kTexMbxLodParams = 384;
 constexpr uint32_t kTexMbxMips = 448;

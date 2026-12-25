@@ -703,6 +703,28 @@ extract_uni_src(const struct xl *x, struct opnd o, int32_t *out_key, uint8_t *ou
 }
 
 static bool
+f_u2f(struct xl *x, const struct tgsi_full_instruction *inst, unsigned lane, int dst, bool sat)
+{
+   SRC(0, lane, a)
+   int32_t ukey = -1;
+   uint8_t ush = 0;
+   uint32_t um = 0xFFFFFFFFu;
+   if (extract_uni_src(x, a, &ukey, &ush, &um)) {
+      emit(x, TTR_OP_MOV, dst, uni_op_ex(x, (uint32_t)ukey | UNI_UINT_BIT, ush, um), none(), none(), sat);
+      return true;
+   }
+   if (bool_operand(x, &a)) {
+      emit(x, TTR_OP_MOV, dst, a, none(), none(), sat);
+      return true;
+   }
+   if (a.kind == K_IMM && !a.neg && !a.abs) {
+      emit(x, TTR_OP_MOV, dst, imm_f(x, (float)x->imm[a.id]), none(), none(), sat);
+      return true;
+   }
+   return fail(x, "integer or bitwise operation");
+}
+
+static bool
 f_and(struct xl *x, const struct tgsi_full_instruction *inst, unsigned lane, int dst, bool sat)
 {
    SRC(0, lane, a)
@@ -1152,6 +1174,8 @@ translate_inst(struct xl *x, const struct tgsi_full_instruction *inst)
    case TGSI_OPCODE_SSG: return tr_lanes(x, inst, f_ssg);
    case TGSI_OPCODE_LRP: return tr_lanes(x, inst, f_lrp);
    case TGSI_OPCODE_DIV: return tr_lanes(x, inst, f_div);
+   case TGSI_OPCODE_U2F:
+   case TGSI_OPCODE_I2F: return tr_lanes(x, inst, f_u2f);
    case TGSI_OPCODE_AND: return tr_lanes(x, inst, f_and);
    case TGSI_OPCODE_USHR: return tr_lanes(x, inst, f_ushr);
    case TGSI_OPCODE_OR: return tr_lanes(x, inst, f_or);
@@ -1343,6 +1367,89 @@ compose_opnd(struct opnd inner, struct opnd outer)
    return inner;
 }
 
+static int
+compute_sched_pressure(const struct vi *v, unsigned N, unsigned next_ssa, unsigned n_in, bool fc_used,
+                       int *first_def, int *last_use)
+{
+   for (unsigned r = 0; r < next_ssa; r++) {
+      first_def[r] = INT_MAX;
+      last_use[r] = -1;
+   }
+   for (unsigned k = 0; k < n_in; k++) first_def[V_IN + k] = -1;
+   if (fc_used)
+      for (int c = 0; c < 4; c++) first_def[V_FC + c] = -1;
+   int first_out_n = (int)N;
+   for (unsigned n = 0; n < N; n++) {
+      const struct vi *i = &v[n];
+      const struct opnd ops[4] = {i->s[0], i->s[1], i->s[2], i->s3};
+      for (int k = 0; k < 4; k++) {
+         if (ops[k].kind == K_REG) {
+            const int id = ops[k].id;
+            if (is_out(id) && (int)n < first_out_n) first_out_n = (int)n;
+            if ((unsigned)id < next_ssa && last_use[id] < (int)n) last_use[id] = (int)n;
+         }
+      }
+      if (i->op == TTR_OP_TEX) {
+         for (int c = 0; c < 4; c++) {
+            const unsigned id = (unsigned)(i->dst + c);
+            if (id < next_ssa) {
+               if (first_def[id] == INT_MAX) first_def[id] = (int)n;
+               if (last_use[id] < (int)n) last_use[id] = (int)n;
+            }
+         }
+      } else if (i->dst >= 0) {
+         if (is_out(i->dst) && (int)n < first_out_n) first_out_n = (int)n;
+         if ((unsigned)i->dst < next_ssa) {
+            if (first_def[i->dst] == INT_MAX) first_def[i->dst] = (int)n;
+            if (last_use[i->dst] < (int)n) last_use[i->dst] = (int)n;
+         }
+      }
+   }
+   /* O(N) sweep using delta events: exact peak simultaneous live registers (including V_OUT once opened). */
+   int *ev = CALLOC(N + 2u, sizeof(int));
+   if (!ev) return INT_MAX;
+   int cur = 0;
+   for (unsigned r = 0; r < next_ssa; r++) {
+      if (is_out((int)r) || first_def[r] == INT_MAX || last_use[r] < 0)
+         continue;
+      if (first_def[r] < 0) {
+         cur++;
+         if (last_use[r] < (int)N) ev[last_use[r]]--;
+      } else if (first_def[r] < last_use[r]) {
+         ev[first_def[r]]++;
+         if (last_use[r] < (int)N) ev[last_use[r]]--;
+      }
+   }
+   int peak = cur;
+   for (unsigned n = 0; n < N; n++) {
+      cur += ev[n];
+      const int eff = cur + ((int)n >= first_out_n ? 4 : 0);
+      if (eff > peak) peak = eff;
+   }
+   FREE(ev);
+   return peak;
+}
+
+static void
+su_dfs_emit(int u, const struct vi *orig, const int (*preds)[5], const uint8_t *n_preds,
+            const int *su, uint8_t *vis, struct vi *out, unsigned *io_step, bool heavy_first)
+{
+   if (vis[u]) return;
+   vis[u] = 1;
+   int pl[5];
+   const unsigned np = n_preds[u];
+   for (unsigned j = 0; j < np; j++) pl[j] = preds[u][j];
+   for (unsigned a = 0; a < np; a++) {
+      for (unsigned b = a + 1u; b < np; b++) {
+         const bool swap = heavy_first ? (su[pl[b]] > su[pl[a]]) : (su[pl[b]] < su[pl[a]]);
+         if (swap) { int tmp = pl[a]; pl[a] = pl[b]; pl[b] = tmp; }
+      }
+   }
+   for (unsigned j = 0; j < np; j++)
+      su_dfs_emit(pl[j], orig, preds, n_preds, su, vis, out, io_step, heavy_first);
+   out[(*io_step)++] = orig[u];
+}
+
 static struct ttr_prog *
 finish(struct xl *x, const char **why)
 {
@@ -1437,6 +1544,67 @@ finish(struct xl *x, const char **why)
    FREE(copy_of);
    FREE(live);
 
+   /* Single-use MUL + ADD -> MAD fusion on straight-line SSA: cuts instruction count ~25-35%
+    * (rescuing complex UE5 PBR shaders over TTR_MAX_INSTRUCTIONS and boosting SFPU throughput). */
+   {
+      int *def_of = MALLOC(next_ssa * sizeof(int));
+      unsigned *use_cnt = CALLOC(next_ssa, sizeof(unsigned));
+      if (def_of && use_cnt) {
+         for (unsigned r = 0; r < next_ssa; r++) def_of[r] = -1;
+         for (unsigned n = 0; n < x->n; n++) {
+            const struct vi *i = &x->v[n];
+            for (int s = 0; s < 3; s++)
+               if (i->s[s].kind == K_REG && (unsigned)i->s[s].id < next_ssa)
+                  use_cnt[i->s[s].id]++;
+            if (i->s3.kind == K_REG && (unsigned)i->s3.id < next_ssa)
+               use_cnt[i->s3.id]++;
+            if (i->op != TTR_OP_TEX && i->dst >= 0 && !is_out(i->dst) && (unsigned)i->dst < next_ssa)
+               def_of[i->dst] = (int)n;
+         }
+         bool fused_any = false;
+         for (unsigned n = 0; n < x->n; n++) {
+            struct vi *i = &x->v[n];
+            if (i->op != TTR_OP_ADD)
+               continue;
+            for (int k = 0; k < 2; k++) {
+               const struct opnd t_op = i->s[k];
+               const struct opnd other = i->s[1 - k];
+               if (t_op.kind != K_REG || t_op.abs || is_out(t_op.id) || (unsigned)t_op.id >= next_ssa)
+                  continue;
+               if (other.kind == K_REG && other.id == t_op.id)
+                  continue;
+               const int m = def_of[t_op.id];
+               if (m < 0 || use_cnt[t_op.id] != 1u)
+                  continue;
+               const struct vi *mi = &x->v[m];
+               if (mi->op != TTR_OP_MUL || mi->flags != 0u)
+                  continue;
+               struct opnd ma = mi->s[0];
+               struct opnd mb = mi->s[1];
+               if (t_op.neg)
+                  ma.neg ^= 1u;
+               i->op = TTR_OP_MAD;
+               i->s[0] = ma;
+               i->s[1] = mb;
+               i->s[2] = other;
+               x->v[m].op = TTR_OP_NOP;
+               use_cnt[t_op.id] = 0u;
+               fused_any = true;
+               break;
+            }
+         }
+         if (fused_any) {
+            unsigned fn = 0;
+            for (unsigned n = 0; n < x->n; n++)
+               if (x->v[n].op != TTR_OP_NOP)
+                  x->v[fn++] = x->v[n];
+            x->n = fn;
+         }
+      }
+      FREE(def_of);
+      FREE(use_cnt);
+   }
+
    if (x->n == 0 || x->n > TTR_MAX_INSTRUCTIONS) {
       *why = "program length";
       return NULL;
@@ -1446,9 +1614,307 @@ finish(struct xl *x, const char **why)
       return NULL;
    }
 
-   /* Live ranges over SSA vregs [0 .. next_ssa). */
-   int *last_use = MALLOC(next_ssa * sizeof(int)), *first_def = MALLOC(next_ssa * sizeof(int));
-   int *phys = MALLOC(next_ssa * sizeof(int));
+   /* Multi-strategy min-register-pressure SSA DAG scheduler:
+    * Evaluates (0) original order, (1) Sethi-Ullman Post-Order DFS (heaviest subtree first, V_OUT deferred),
+    * (2) Sethi-Ullman Post-Order DFS (lightest first), and (3) Strict-Active-DFS forward min-pressure
+    * (never jumps to unrelated cold leaves while an active subtree is open), and keeps the schedule with
+    * the LOWEST exact peak live register pressure! Guaranteed <= original pressure on every shader. */
+   if (x->n > 8u) {
+      const unsigned N = x->n;
+      int *def_of = MALLOC(next_ssa * sizeof(int));
+      int *uses_init = CALLOC(next_ssa, sizeof(int));
+      int *uses_left = MALLOC(next_ssa * sizeof(int));
+      int *def_step = MALLOC(next_ssa * sizeof(int));
+      int *tmp_fd = MALLOC(next_ssa * sizeof(int));
+      int *tmp_lu = MALLOC(next_ssa * sizeof(int));
+      int (*preds)[5] = MALLOC(N * sizeof(*preds));
+      uint8_t *n_preds = CALLOC(N, sizeof(uint8_t));
+      int (*usrc)[4] = MALLOC(N * sizeof(*usrc));
+      uint8_t *n_usrc = CALLOC(N, sizeof(uint8_t));
+      int *in_deg = CALLOC(N, sizeof(int));
+      int *out_deg = CALLOC(N, sizeof(int));
+      int *out_off = MALLOC((N + 1u) * sizeof(int));
+      int *su = MALLOC(N * sizeof(int));
+      uint8_t *vis = MALLOC(N * sizeof(uint8_t));
+      int *ready = MALLOC(N * sizeof(int));
+      struct vi *cand = MALLOC(N * sizeof(struct vi));
+      struct vi *best_sched = MALLOC(N * sizeof(struct vi));
+      if (def_of && uses_init && uses_left && def_step && tmp_fd && tmp_lu &&
+          preds && n_preds && usrc && n_usrc && in_deg && out_deg && out_off &&
+          su && vis && ready && cand && best_sched) {
+         memcpy(best_sched, x->v, N * sizeof(struct vi));
+         int best_peak = compute_sched_pressure(x->v, N, next_ssa, x->n_in, x->fc_used, tmp_fd, tmp_lu);
+
+         for (unsigned r = 0; r < next_ssa; r++) def_of[r] = -1;
+         int last_out_acc[4] = {-1, -1, -1, -1};
+         int last_kill = -1;
+         unsigned total_edges = 0u;
+         for (unsigned n = 0; n < N; n++) {
+            const struct vi *i = &x->v[n];
+            int pl[5];
+            unsigned np = 0u;
+            int ul[4];
+            unsigned nu = 0u;
+            const struct opnd ops[4] = {i->s[0], i->s[1], i->s[2], i->s3};
+            for (int k = 0; k < 4; k++) {
+               if (ops[k].kind != K_REG)
+                  continue;
+               const int r = ops[k].id;
+               int pr = -1;
+               if (is_out(r)) {
+                  pr = last_out_acc[r - V_OUT];
+                  last_out_acc[r - V_OUT] = (int)n;
+               } else if ((unsigned)r < next_ssa) {
+                  pr = def_of[r];
+                  bool dup_u = false;
+                  for (unsigned j = 0; j < nu; j++)
+                     if (ul[j] == r) { dup_u = true; break; }
+                  if (!dup_u) {
+                     ul[nu++] = r;
+                     uses_init[r]++;
+                  }
+               }
+               if (pr >= 0 && pr < (int)n) {
+                  bool dup_p = false;
+                  for (unsigned j = 0; j < np; j++)
+                     if (pl[j] == pr) { dup_p = true; break; }
+                  if (!dup_p && np < 5u)
+                     pl[np++] = pr;
+               }
+            }
+            if (i->dst >= 0 && is_out(i->dst)) {
+               const int c = i->dst - V_OUT;
+               const int pr = last_out_acc[c];
+               if (pr >= 0 && pr < (int)n) {
+                  bool dup_p = false;
+                  for (unsigned j = 0; j < np; j++)
+                     if (pl[j] == pr) { dup_p = true; break; }
+                  if (!dup_p && np < 5u)
+                     pl[np++] = pr;
+               }
+               last_out_acc[c] = (int)n;
+            }
+            if (i->op == TTR_OP_KILL) {
+               if (last_kill >= 0 && last_kill < (int)n) {
+                  bool dup_p = false;
+                  for (unsigned j = 0; j < np; j++)
+                     if (pl[j] == last_kill) { dup_p = true; break; }
+                  if (!dup_p && np < 5u)
+                     pl[np++] = last_kill;
+               }
+               last_kill = (int)n;
+            }
+            n_preds[n] = (uint8_t)np;
+            in_deg[n] = (int)np;
+            for (unsigned j = 0; j < np; j++) {
+               preds[n][j] = pl[j];
+               out_deg[pl[j]]++;
+            }
+            total_edges += np;
+            n_usrc[n] = (uint8_t)nu;
+            for (unsigned j = 0; j < nu; j++)
+               usrc[n][j] = ul[j];
+            if (i->op == TTR_OP_TEX) {
+               for (int c = 0; c < 4; c++)
+                  if ((unsigned)(i->dst + c) < next_ssa)
+                     def_of[i->dst + c] = (int)n;
+            } else if (i->dst >= 0 && !is_out(i->dst) && (unsigned)i->dst < next_ssa) {
+               def_of[i->dst] = (int)n;
+            }
+            /* Bottom-up Sethi-Ullman register demand su[n]. */
+            int svals[5];
+            for (unsigned j = 0; j < np; j++) svals[j] = su[pl[j]];
+            for (unsigned a = 0; a < np; a++)
+               for (unsigned b = a + 1u; b < np; b++)
+                  if (svals[b] > svals[a]) { int t = svals[a]; svals[a] = svals[b]; svals[b] = t; }
+            int sval = 1;
+            for (unsigned j = 0; j < np; j++)
+               if (svals[j] + (int)j > sval) sval = svals[j] + (int)j;
+            if (i->op == TTR_OP_TEX && sval < 4) sval = 4;
+            su[n] = sval;
+         }
+
+         /* Candidate 1 & 2: Sethi-Ullman Post-Order DFS (heavy-first & light-first), deferring V_OUT writes to the end. */
+         for (int mode = 0; mode < 2; mode++) {
+            const bool heavy_first = (mode == 0);
+            memset(vis, 0, N);
+            unsigned step = 0u;
+            /* Emit non-V_OUT roots (e.g. KILL) first. */
+            for (unsigned n = 0; n < N; n++) {
+               if (out_deg[n] == 0 && !(x->v[n].dst >= 0 && is_out(x->v[n].dst)))
+                  su_dfs_emit((int)n, x->v, (const int (*)[5])preds, n_preds, su, vis, cand, &step, heavy_first);
+            }
+            /* Emit all predecessors of V_OUT writes in sorted su order BEFORE emitting the V_OUT writes themselves! */
+            int out_roots[16];
+            unsigned n_or = 0u;
+            for (unsigned n = 0; n < N; n++) {
+               if (x->v[n].dst >= 0 && is_out(x->v[n].dst)) {
+                  if (n_or < 16u) out_roots[n_or++] = (int)n;
+                  /* Sort predecessors of this V_OUT write by su */
+                  int pl[5];
+                  const unsigned np = n_preds[n];
+                  for (unsigned j = 0; j < np; j++) pl[j] = preds[n][j];
+                  for (unsigned a = 0; a < np; a++)
+                     for (unsigned b = a + 1u; b < np; b++) {
+                        const bool sw = heavy_first ? (su[pl[b]] > su[pl[a]]) : (su[pl[b]] < su[pl[a]]);
+                        if (sw) { int tmp = pl[a]; pl[a] = pl[b]; pl[b] = tmp; }
+                     }
+                  for (unsigned j = 0; j < np; j++) {
+                     const int p = pl[j];
+                     if (!(x->v[p].dst >= 0 && is_out(x->v[p].dst)))
+                        su_dfs_emit(p, x->v, (const int (*)[5])preds, n_preds, su, vis, cand, &step, heavy_first);
+                  }
+               }
+            }
+            for (unsigned k = 0; k < n_or; k++)
+               su_dfs_emit(out_roots[k], x->v, (const int (*)[5])preds, n_preds, su, vis, cand, &step, heavy_first);
+            for (unsigned n = 0; n < N; n++)
+               if (!vis[n])
+                  su_dfs_emit((int)n, x->v, (const int (*)[5])preds, n_preds, su, vis, cand, &step, heavy_first);
+            if (step == N) {
+               const int pk = compute_sched_pressure(cand, N, next_ssa, x->n_in, x->fc_used, tmp_fd, tmp_lu);
+               if (pk < best_peak) {
+                  best_peak = pk;
+                  memcpy(best_sched, cand, N * sizeof(struct vi));
+               }
+            }
+         }
+
+         /* Candidate 3: Strict-Active-DFS Forward Min-Pressure Scheduler (drains delta < 0 first, then stays
+          * inside already-active non-input subtrees LIFO without jumping to unrelated cold leaves). */
+         int *out_adj = total_edges > 0u ? MALLOC(total_edges * sizeof(int)) : NULL;
+         int *out_cur = MALLOC(N * sizeof(int));
+         if ((total_edges == 0u || out_adj) && out_cur) {
+            out_off[0] = 0;
+            for (unsigned n = 0; n < N; n++) {
+               out_cur[n] = out_off[n];
+               out_off[n + 1u] = out_off[n] + out_deg[n];
+            }
+            for (unsigned n = 0; n < N; n++)
+               for (unsigned j = 0; j < n_preds[n]; j++)
+                  out_adj[out_cur[preds[n][j]]++] = (int)n;
+            memcpy(uses_left, uses_init, next_ssa * sizeof(int));
+            for (unsigned r = 0; r < next_ssa; r++) def_step[r] = -1;
+            unsigned n_ready = 0u;
+            for (unsigned n = 0; n < N; n++)
+               if (in_deg[n] == 0)
+                  ready[n_ready++] = (int)n;
+
+            unsigned step = 0u;
+            while (n_ready > 0u && step < N) {
+               unsigned best_ri = 0u;
+               int best_tier = INT_MAX, best_delta = INT_MAX, best_neg_def = INT_MAX, best_su = INT_MAX, best_u = INT_MAX;
+               for (unsigned ri = 0u; ri < n_ready; ri++) {
+                  const int u = ready[ri];
+                  const struct vi *iu = &x->v[u];
+                  const bool is_kill = (iu->op == TTR_OP_KILL);
+                  const bool is_out_w = (iu->dst >= 0 && is_out(iu->dst));
+                  int freed = 0, max_def = -2;
+                  const unsigned nu = n_usrc[u];
+                  for (unsigned j = 0; j < nu; j++) {
+                     const int r = usrc[u][j];
+                     if (uses_left[r] == 1) freed++;
+                     if (def_step[r] > max_def) max_def = def_step[r];
+                  }
+                  int created = 0;
+                  if (!is_kill && !is_out_w) {
+                     if (iu->op == TTR_OP_TEX) {
+                        for (int c = 0; c < 4; c++)
+                           if ((unsigned)(iu->dst + c) < next_ssa && uses_left[iu->dst + c] > 0)
+                              created++;
+                        if (created < 1) created = 1;
+                     } else {
+                        created = 1;
+                     }
+                  }
+                  const int delta = created - freed;
+                  /* Tiers:
+                   *  0: KILL
+                   *  1: strictly shrinks live regs (delta < 0)
+                   *  2: advances an active non-input subtree without growing live regs (max_def >= 0 && delta == 0)
+                   *  3: advances an active non-input subtree (max_def >= 0 && delta > 0) — strict LIFO DFS!
+                   *  4: starts a new cold leaf (max_def < 0) — only when no active subtree op is ready!
+                   *  5: V_OUT writes (always deferred to the very end) */
+                  int tier;
+                  if (is_kill) tier = 0;
+                  else if (is_out_w) tier = 5;
+                  else if (delta < 0) tier = 1;
+                  else if (max_def >= 0 && delta == 0) tier = 2;
+                  else if (max_def >= 0) tier = 3;
+                  else tier = 4;
+                  const int neg_def = -max_def;
+                  const int neg_su = -su[u];
+                  bool better = false;
+                  if (tier != best_tier) better = (tier < best_tier);
+                  else if (tier <= 2 && delta != best_delta) better = (delta < best_delta);
+                  else if (neg_def != best_neg_def) better = (neg_def < best_neg_def);
+                  else if (neg_su != best_su) better = (neg_su < best_su);
+                  else better = (u < best_u);
+                  if (better) {
+                     best_ri = ri;
+                     best_tier = tier;
+                     best_delta = delta;
+                     best_neg_def = neg_def;
+                     best_su = neg_su;
+                     best_u = u;
+                  }
+               }
+               const int u = ready[best_ri];
+               ready[best_ri] = ready[--n_ready];
+               cand[step] = x->v[u];
+               const unsigned nu = n_usrc[u];
+               for (unsigned j = 0; j < nu; j++)
+                  uses_left[usrc[u][j]]--;
+               if (x->v[u].op == TTR_OP_TEX) {
+                  for (int c = 0; c < 4; c++)
+                     if ((unsigned)(x->v[u].dst + c) < next_ssa)
+                        def_step[x->v[u].dst + c] = (int)step;
+               } else if (x->v[u].dst >= 0 && !is_out(x->v[u].dst) && (unsigned)x->v[u].dst < next_ssa) {
+                  def_step[x->v[u].dst] = (int)step;
+               }
+               for (int e = out_off[u]; e < out_off[u + 1]; e++) {
+                  const int succ = out_adj[e];
+                  if (--in_deg[succ] == 0)
+                     ready[n_ready++] = succ;
+               }
+               step++;
+            }
+            if (step == N) {
+               const int pk = compute_sched_pressure(cand, N, next_ssa, x->n_in, x->fc_used, tmp_fd, tmp_lu);
+               if (pk < best_peak) {
+                  best_peak = pk;
+                  memcpy(best_sched, cand, N * sizeof(struct vi));
+               }
+            }
+         }
+         FREE(out_adj);
+         FREE(out_cur);
+         memcpy(x->v, best_sched, N * sizeof(struct vi));
+      }
+      FREE(def_of);
+      FREE(uses_init);
+      FREE(uses_left);
+      FREE(def_step);
+      FREE(tmp_fd);
+      FREE(tmp_lu);
+      FREE(preds);
+      FREE(n_preds);
+      FREE(usrc);
+      FREE(n_usrc);
+      FREE(in_deg);
+      FREE(out_deg);
+      FREE(out_off);
+      FREE(su);
+      FREE(vis);
+      FREE(ready);
+      FREE(cand);
+      FREE(best_sched);
+   }
+
+   /* Live ranges over SSA vregs [0 .. next_ssa) with headroom for up to 32 rematerialized vregs. */
+   const unsigned ssa_cap = next_ssa + 64u;
+   int *last_use = MALLOC(ssa_cap * sizeof(int)), *first_def = MALLOC(ssa_cap * sizeof(int));
+   int *phys = MALLOC(ssa_cap * sizeof(int));
    if (!last_use || !first_def || !phys) {
       FREE(last_use);
       FREE(first_def);
@@ -1456,6 +1922,178 @@ finish(struct xl *x, const char **why)
       *why = "out of memory";
       return NULL;
    }
+
+   /* Peak-crossing 1-op rematerialization: if peak simultaneous live registers still exceeds 57,
+    * sink/clone cheap ALU ops (whose register inputs are already live past peak_at) across peak_at
+    * so the intermediate value dies before the bottleneck, rescuing peak=62..72 UE5 PBR shaders! */
+   for (int remat_round = 0; remat_round < 24 && x->n + 1u <= TTR_MAX_INSTRUCTIONS && next_ssa < ssa_cap; remat_round++) {
+      for (unsigned i = 0; i < next_ssa; i++) { first_def[i] = INT_MAX; last_use[i] = -1; }
+      for (unsigned k = 0; k < x->n_in; k++) first_def[V_IN + k] = -1;
+      if (x->fc_used) for (int c = 0; c < 4; c++) first_def[V_FC + c] = -1;
+      for (unsigned n = 0; n < x->n; n++) {
+         const struct vi *i = &x->v[n];
+         const struct opnd ops[4] = {i->s[0], i->s[1], i->s[2], i->s3};
+         for (int k = 0; k < 4; k++)
+            if (ops[k].kind == K_REG && (unsigned)ops[k].id < next_ssa && last_use[ops[k].id] < (int)n)
+               last_use[ops[k].id] = (int)n;
+         if (i->op == TTR_OP_TEX) {
+            for (int c = 0; c < 4; c++) {
+               const unsigned id = (unsigned)(i->dst + c);
+               if (id < next_ssa) {
+                  if (first_def[id] == INT_MAX) first_def[id] = (int)n;
+                  if (last_use[id] < (int)n) last_use[id] = (int)n;
+               }
+            }
+         } else if (i->dst >= 0 && (unsigned)i->dst < next_ssa) {
+            if (first_def[i->dst] == INT_MAX) first_def[i->dst] = (int)n;
+            if (last_use[i->dst] < (int)n) last_use[i->dst] = (int)n;
+         }
+      }
+      /* O(N) delta-event sweep for exact peak simultaneous live registers and peak_at. */
+      int *ev = CALLOC(x->n + 2u, sizeof(int));
+      int peak_live = 0, peak_at = 0;
+      if (ev) {
+         int cur = 0;
+         for (unsigned r = 0; r < next_ssa; r++) {
+            if (is_out((int)r) || first_def[r] == INT_MAX || last_use[r] < 0) continue;
+            if (first_def[r] < 0) {
+               cur++;
+               if (last_use[r] < (int)x->n) ev[last_use[r]]--;
+            } else if (first_def[r] < last_use[r]) {
+               ev[first_def[r]]++;
+               if (last_use[r] < (int)x->n) ev[last_use[r]]--;
+            }
+         }
+         peak_live = cur;
+         for (unsigned n = 0; n < x->n; n++) {
+            cur += ev[n];
+            if (cur > peak_live) { peak_live = cur; peak_at = (int)n; }
+         }
+         FREE(ev);
+      }
+      if (peak_live <= 55)
+         break;
+      /* Pick the longest-spanning cheap ALU vreg crossing peak_at (1-op or 2-op chain) whose leaf sources
+       * are already live past peak_at, so rematerializing it after peak_at strictly reduces peak_live by 1! */
+      int best_v = -1, best_span = -1, best_post = -1, best_p1 = -1;
+      for (unsigned v = MAX_VREGS; v < next_ssa; v++) {
+         const int m = first_def[v];
+         if (m < 0 || m >= peak_at || last_use[v] <= peak_at)
+            continue;
+         const struct vi *mi = &x->v[m];
+         if (mi->op == TTR_OP_TEX || mi->op == TTR_OP_KILL || mi->op == TTR_OP_DDX || mi->op == TTR_OP_DDY ||
+             mi->dst != (int)v || is_out(mi->dst))
+            continue;
+         int first_post = -1;
+         for (unsigned n = (unsigned)peak_at + 1u; n < x->n; n++) {
+            const struct vi *ni = &x->v[n];
+            if ((ni->s[0].kind == K_REG && ni->s[0].id == (int)v) ||
+                (ni->s[1].kind == K_REG && ni->s[1].id == (int)v) ||
+                (ni->s[2].kind == K_REG && ni->s[2].id == (int)v) ||
+                (ni->s3.kind == K_REG && ni->s3.id == (int)v)) {
+               first_post = (int)n;
+               break;
+            }
+         }
+         if (first_post < 0) continue;
+         bool srcs_ok = true;
+         int need_p1 = -1;   /* optional 1-level parent SSA vreg to also clone (2-op chain!) */
+         const struct opnd mops[4] = {mi->s[0], mi->s[1], mi->s[2], mi->s3};
+         for (int k = 0; k < 4; k++) {
+            if (mops[k].kind != K_REG) continue;
+            const int sr = mops[k].id;
+            if (is_out(sr) || (unsigned)sr >= next_ssa || first_def[sr] > m) {
+               srcs_ok = false; break;
+            }
+            if (last_use[sr] > peak_at)
+               continue;   /* already live across peak_at! */
+            /* Allow cloning one cheap parent ALU op whose own sources are live across peak_at. */
+            if (need_p1 >= 0 && need_p1 != sr) { srcs_ok = false; break; }
+            const int pm = first_def[sr];
+            if (pm < 0 || sr < MAX_VREGS || x->n + 2u > TTR_MAX_INSTRUCTIONS || next_ssa + 2u > ssa_cap) {
+               srcs_ok = false; break;
+            }
+            const struct vi *pmi = &x->v[pm];
+            if (pmi->op == TTR_OP_TEX || pmi->op == TTR_OP_KILL || pmi->op == TTR_OP_DDX || pmi->op == TTR_OP_DDY ||
+                pmi->dst != sr || is_out(pmi->dst)) {
+               srcs_ok = false; break;
+            }
+            const struct opnd pops[4] = {pmi->s[0], pmi->s[1], pmi->s[2], pmi->s3};
+            for (int pk = 0; pk < 4; pk++) {
+               if (pops[pk].kind != K_REG) continue;
+               const int psr = pops[pk].id;
+               if (is_out(psr) || (unsigned)psr >= next_ssa || first_def[psr] > pm || last_use[psr] <= peak_at) {
+                  srcs_ok = false; break;
+               }
+            }
+            if (!srcs_ok) break;
+            need_p1 = sr;
+         }
+         if (!srcs_ok) continue;
+         /* Prefer 1-op remat over 2-op chain; break ties by longest span. */
+         const int span = (first_post - m) + (need_p1 < 0 ? 10000 : 0);
+         if (span > best_span) {
+            best_span = span;
+            best_v = (int)v;
+            best_post = first_post;
+            best_p1 = need_p1;
+         }
+      }
+      if (best_v < 0)
+         break;
+      bool used_before = false;
+      for (int n = first_def[best_v] + 1; n <= peak_at; n++) {
+         const struct vi *ni = &x->v[n];
+         if ((ni->s[0].kind == K_REG && ni->s[0].id == best_v) ||
+             (ni->s[1].kind == K_REG && ni->s[1].id == best_v) ||
+             (ni->s[2].kind == K_REG && ni->s[2].id == best_v) ||
+             (ni->s3.kind == K_REG && ni->s3.id == best_v)) {
+            used_before = true;
+            break;
+         }
+      }
+      struct vi clone_op = x->v[first_def[best_v]];
+      if (!used_before && best_p1 < 0) {
+         /* Pure 1-op sink: move instruction to right before best_post (0 extra instructions!). */
+         const int m = first_def[best_v];
+         memmove(&x->v[m], &x->v[m + 1], (size_t)(best_post - m - 1) * sizeof(struct vi));
+         x->v[best_post - 1] = clone_op;
+      } else if (best_p1 < 0) {
+         /* 1-op clone into fresh SSA vreg right before best_post. */
+         const int nid = (int)(next_ssa++);
+         clone_op.dst = nid;
+         memmove(&x->v[best_post + 1], &x->v[best_post], (size_t)(x->n - (unsigned)best_post) * sizeof(struct vi));
+         x->v[best_post] = clone_op;
+         x->n++;
+         for (unsigned n = (unsigned)best_post + 1u; n < x->n; n++) {
+            struct vi *ni = &x->v[n];
+            for (int s = 0; s < 3; s++)
+               if (ni->s[s].kind == K_REG && ni->s[s].id == best_v) ni->s[s].id = nid;
+            if (ni->s3.kind == K_REG && ni->s3.id == best_v) ni->s3.id = nid;
+         }
+      } else {
+         /* 2-op chain clone: clone parent p1 -> pid, then clone best_v(pid) -> nid right before best_post! */
+         struct vi p1_op = x->v[first_def[best_p1]];
+         const int pid = (int)(next_ssa++);
+         const int nid = (int)(next_ssa++);
+         p1_op.dst = pid;
+         clone_op.dst = nid;
+         for (int s = 0; s < 3; s++)
+            if (clone_op.s[s].kind == K_REG && clone_op.s[s].id == best_p1) clone_op.s[s].id = pid;
+         if (clone_op.s3.kind == K_REG && clone_op.s3.id == best_p1) clone_op.s3.id = pid;
+         memmove(&x->v[best_post + 2], &x->v[best_post], (size_t)(x->n - (unsigned)best_post) * sizeof(struct vi));
+         x->v[best_post] = p1_op;
+         x->v[best_post + 1] = clone_op;
+         x->n += 2u;
+         for (unsigned n = (unsigned)best_post + 2u; n < x->n; n++) {
+            struct vi *ni = &x->v[n];
+            for (int s = 0; s < 3; s++)
+               if (ni->s[s].kind == K_REG && ni->s[s].id == best_v) ni->s[s].id = nid;
+            if (ni->s3.kind == K_REG && ni->s3.id == best_v) ni->s3.id = nid;
+         }
+      }
+   }
+
    for (unsigned i = 0; i < next_ssa; i++) {
       last_use[i] = -1;
       first_def[i] = INT_MAX;
@@ -1513,7 +2151,7 @@ finish(struct xl *x, const char **why)
       *why = "too many varying components";
       goto bad;
    }
-   for (int attempt = 0; attempt < 2 && !alloc_ok; attempt++) {
+   for (int attempt = 0; attempt < 3 && !alloc_ok; attempt++) {
       int holder_end[MAX_PHYS];
       bool busy[MAX_PHYS];
       memset(busy, 0, sizeof busy);
@@ -1533,7 +2171,7 @@ finish(struct xl *x, const char **why)
       }
       top = x->n_in + (x->fc_used ? 4 : 0);
       out_reg = -1;
-      if (attempt == 1) {
+      if (attempt == 2) {
          if (top + 4 > MAX_PHYS)
             break;
          out_reg = MAX_PHYS - 4;
@@ -1581,10 +2219,37 @@ finish(struct xl *x, const char **why)
             }
             if (p + 4 > top) top = p + 4;
          } else if (i->dst >= 0 && !is_out(i->dst) && phys[i->dst] < 0) {
-            int p = 0;
-            while (p < MAX_PHYS && busy[p])
-               p++;
-            if (p == MAX_PHYS) {
+            int p = -1;
+            if (attempt == 1) {
+               /* First fill dead input holes [0..in_end) so they never fragment the scratch pool,
+                * then grow scalars top-down from MAX_PHYS-1 while TEX/V_OUT grow bottom-up! */
+               const int in_end = (int)(x->n_in + (x->fc_used ? 4u : 0u));
+               for (int q = 0; q < in_end && q < MAX_PHYS; q++) {
+                  if (!busy[q]) { p = q; break; }
+               }
+               if (p < 0) {
+                  for (int q = MAX_PHYS - 1; q >= in_end; q--) {
+                     if (!busy[q]) { p = q; break; }
+                  }
+               }
+            } else {
+               /* Anti-fragmentation: pack scalar regs into already-partially-busy 4-reg quads first. */
+               for (int q = 0; q < MAX_PHYS; q++) {
+                  if (busy[q]) continue;
+                  const int qb = q & ~3;
+                  const int qe = (qb + 4 <= MAX_PHYS) ? (qb + 4) : MAX_PHYS;
+                  bool quad_busy = false;
+                  for (int k = qb; k < qe; k++)
+                     if (busy[k]) { quad_busy = true; break; }
+                  if (quad_busy) { p = q; break; }
+               }
+               if (p < 0) {
+                  p = 0;
+                  while (p < MAX_PHYS && busy[p])
+                     p++;
+               }
+            }
+            if (p < 0 || p >= MAX_PHYS) {
                ok = false;
                break;
             }

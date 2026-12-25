@@ -150,6 +150,7 @@ void kernel_main() {
                 }
                 const uint32_t ws = td.wrap_s;
                 const uint32_t wt = td.wrap_t;
+                const uint32_t am = mbx[kTexMbxActiveMask];
                 const uint32_t* __restrict__ coords = reinterpret_cast<const uint32_t*>(mbx_addr + kTexMbxCoords * 4u);
                 uint32_t* __restrict__ taps = reinterpret_cast<uint32_t*>(mbx_addr + kTexMbxTaps * 4u);
 
@@ -157,8 +158,9 @@ void kernel_main() {
                 const uint32_t* __restrict__ cur_ptr = nullptr;
 
                 if (filt == 0u) {
-                    // Nearest: 32 pixels -> 32 pre-swizzled RGBA8 words in taps[0..31].
-                    for (uint32_t i = 0; i < 32u; i++) {
+                    // Nearest: sparse __builtin_ctz gather of active lanes only!
+                    for (uint32_t m = am; m != 0u; m &= m - 1u) {
+                        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
                         const uint32_t c = tex_from_dest_raw(coords[i]);
                         const uint32_t x = static_cast<uint32_t>(wrap_idx(static_cast<int32_t>(c & 0xFFFFu), W, ws));
                         const uint32_t y = static_cast<uint32_t>(wrap_idx(static_cast<int32_t>(c >> 16), H, wt));
@@ -169,10 +171,59 @@ void kernel_main() {
                         }
                         taps[i] = cur_ptr[ry32[y & 31u] | rx32[x & 31u]];
                     }
+                } else if (W > 0 && H > 0 && tx_stride > 0u &&
+                           ((W & (W - 1)) == 0) && ((H & (H - 1)) == 0) && ((tx_stride & (tx_stride - 1u)) == 0u) &&
+                           ws == 0u && wt == 0u) {
+                    // Fast PoT Repeat Bilinear: 1-cycle bitmask wrap + shift page addressing + sparse ctz loop!
+                    const uint32_t wm = static_cast<uint32_t>(W - 1);
+                    const uint32_t hm = static_cast<uint32_t>(H - 1);
+                    const uint32_t tx_sh = static_cast<uint32_t>(__builtin_ctz(tx_stride));
+                    for (uint32_t m = am; m != 0u; m &= m - 1u) {
+                        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+                        uint32_t* __restrict__ o = taps + (i << 2);
+                        const uint32_t c = tex_from_dest_raw(coords[i]);
+                        const uint32_t ix = (c & 0xFFFFu) - 1u;
+                        const uint32_t iy = (c >> 16) - 1u;
+                        const uint32_t x0 = ix & wm;
+                        const uint32_t x1 = (ix + 1u) & wm;
+                        const uint32_t y0 = iy & hm;
+                        const uint32_t y1 = (iy + 1u) & hm;
+                        const uint32_t bx0 = x0 >> 5, by0 = y0 >> 5;
+                        const uint32_t pg00 = base_pg + (by0 << tx_sh) + bx0;
+                        if (__builtin_expect(pg00 != cur_pg, 0)) {
+                            cur_ptr = fetch_page(pg00);
+                            cur_pg = pg00;
+                        }
+                        const uint32_t lx0 = x0 & 31u, ly0 = y0 & 31u;
+                        const uint32_t bx1 = x1 >> 5, by1 = y1 >> 5;
+                        if (__builtin_expect(bx1 == bx0 && by1 == by0, 1)) {
+                            const uint32_t rx0 = rx32[lx0], rx1 = rx32[x1 & 31u];
+                            const uint32_t ry0 = ry32[ly0], ry1 = ry32[y1 & 31u];
+                            o[0] = cur_ptr[ry0 | rx0];
+                            o[1] = cur_ptr[ry0 | rx1];
+                            o[2] = cur_ptr[ry1 | rx0];
+                            o[3] = cur_ptr[ry1 | rx1];
+                        } else {
+                            const uint32_t lx1 = x1 & 31u, ly1 = y1 & 31u;
+                            const uint32_t pg10 = base_pg + (by0 << tx_sh) + bx1;
+                            const uint32_t pg01 = base_pg + (by1 << tx_sh) + bx0;
+                            const uint32_t pg11 = base_pg + (by1 << tx_sh) + bx1;
+                            const uint32_t* p10 = (pg10 == pg00) ? cur_ptr : fetch_page(pg10);
+                            const uint32_t* p01 = (pg01 == pg00) ? cur_ptr : fetch_page(pg01);
+                            const uint32_t* p11 = (pg11 == pg00) ? cur_ptr : (pg11 == pg10) ? p10 : (pg11 == pg01) ? p01 : fetch_page(pg11);
+                            const uint32_t* p00 = (tags[(pg00 ^ (pg00 >> 7)) & kSlotMask] == pg00) ? cur_ptr : fetch_page(pg00);
+                            o[0] = p00[ry32[ly0] | rx32[lx0]];
+                            o[1] = p10[ry32[ly0] | rx32[lx1]];
+                            o[2] = p01[ry32[ly1] | rx32[lx0]];
+                            o[3] = p11[ry32[ly1] | rx32[lx1]];
+                            cur_pg = 0xFFFFFFFFu;
+                        }
+                    }
                 } else {
-                    // Bilinear 16B coalesced gather: 32 pixels -> taps[4*i + 0..3] = {c00, c10, c01, c11}.
-                    uint32_t* __restrict__ o = taps;
-                    for (uint32_t i = 0; i < 32u; i++) {
+                    // General Bilinear 16B coalesced gather with sparse ctz loop.
+                    for (uint32_t m = am; m != 0u; m &= m - 1u) {
+                        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+                        uint32_t* __restrict__ o = taps + (i << 2);
                         const uint32_t c = tex_from_dest_raw(coords[i]);
                         const int32_t ix = static_cast<int32_t>(c & 0xFFFFu) - 1;
                         const int32_t iy = static_cast<int32_t>(c >> 16) - 1;
@@ -189,14 +240,12 @@ void kernel_main() {
                         const uint32_t lx0 = x0 & 31u, ly0 = y0 & 31u;
                         const uint32_t bx1 = x1 >> 5, by1 = y1 >> 5;
                         if (__builtin_expect(bx1 == bx0 && by1 == by0, 1)) {
-                            // Fast path (~94% of pixels): all 4 taps in one 32x32 macro-tile via 2-cycle LUTs.
                             const uint32_t rx0 = rx32[lx0], rx1 = rx32[x1 & 31u];
                             const uint32_t ry0 = ry32[ly0], ry1 = ry32[y1 & 31u];
-                            const uint32_t c00 = cur_ptr[ry0 | rx0];
-                            const uint32_t c10 = cur_ptr[ry0 | rx1];
-                            const uint32_t c01 = cur_ptr[ry1 | rx0];
-                            const uint32_t c11 = cur_ptr[ry1 | rx1];
-                            o[0] = c00; o[1] = c10; o[2] = c01; o[3] = c11;
+                            o[0] = cur_ptr[ry0 | rx0];
+                            o[1] = cur_ptr[ry0 | rx1];
+                            o[2] = cur_ptr[ry1 | rx0];
+                            o[3] = cur_ptr[ry1 | rx1];
                         } else {
                             const uint32_t lx1 = x1 & 31u, ly1 = y1 & 31u;
                             const uint32_t pg10 = base_pg + by0 * tx_stride + bx1;
@@ -206,14 +255,12 @@ void kernel_main() {
                             const uint32_t* p01 = (pg01 == pg00) ? cur_ptr : fetch_page(pg01);
                             const uint32_t* p11 = (pg11 == pg00) ? cur_ptr : (pg11 == pg10) ? p10 : (pg11 == pg01) ? p01 : fetch_page(pg11);
                             const uint32_t* p00 = (tags[(pg00 ^ (pg00 >> 7)) & kSlotMask] == pg00) ? cur_ptr : fetch_page(pg00);
-                            const uint32_t c00 = p00[ry32[ly0] | rx32[lx0]];
-                            const uint32_t c10 = p10[ry32[ly0] | rx32[lx1]];
-                            const uint32_t c01 = p01[ry32[ly1] | rx32[lx0]];
-                            const uint32_t c11 = p11[ry32[ly1] | rx32[lx1]];
-                            o[0] = c00; o[1] = c10; o[2] = c01; o[3] = c11;
+                            o[0] = p00[ry32[ly0] | rx32[lx0]];
+                            o[1] = p10[ry32[ly0] | rx32[lx1]];
+                            o[2] = p01[ry32[ly1] | rx32[lx0]];
+                            o[3] = p11[ry32[ly1] | rx32[lx1]];
                             cur_pg = 0xFFFFFFFFu;
                         }
-                        o += 4;
                     }
                 }
                 asm volatile("fence" ::: "memory");

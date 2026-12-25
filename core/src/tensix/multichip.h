@@ -7,7 +7,12 @@
 
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "tensix/tensix_renderer.h"
@@ -61,6 +66,17 @@ private:
     SlotFill fill_[kRenderSlots];
     std::vector<std::shared_ptr<tt::tt_metal::distributed::MeshDevice>> meshes_;
     std::vector<std::unique_ptr<TensixRenderer>> renderers_;
+    // Persistent worker threads for chips 1..N-1 (chip 0 runs inline on caller thread -> 0 OS thread spawns/pass!)
+    struct ChipWorker {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv_go, cv_done;
+        std::function<void()> fn;
+        bool has_job = false;
+        bool stop = false;
+    };
+    std::vector<std::unique_ptr<ChipWorker>> workers_;
+    std::atomic<size_t> rr_chip_{0};
 };
 
 }  // namespace ttr

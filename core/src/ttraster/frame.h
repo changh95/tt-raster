@@ -177,4 +177,24 @@ uint16_t float_to_f16(float x);
 float f16_to_float(uint16_t h);
 uint32_t pack_f16_pair(float lo, float hi);
 
+inline uint32_t f16_to_uf11(uint16_t h) {
+    if (h & 0x8000u) return ((h & 0x7FFFu) > 0x7C00u) ? 0x7FFu : 0u;
+    if (h >= 0x7C00u) return (h == 0x7C00u) ? 0x7C0u : (0x7E0u | ((h & 0x03FFu) >> 4));
+    const uint32_t r = (static_cast<uint32_t>(h) + 7u + ((h >> 4) & 1u)) >> 4;
+    return r > 0x7BFu ? 0x7BFu : r;
+}
+
+inline uint32_t f16_to_uf10(uint16_t h) {
+    if (h & 0x8000u) return ((h & 0x7FFFu) > 0x7C00u) ? 0x3FFu : 0u;
+    if (h >= 0x7C00u) return (h == 0x7C00u) ? 0x3E0u : (0x3F0u | ((h & 0x03FFu) >> 5));
+    const uint32_t b = (static_cast<uint32_t>(h) + 15u + ((h >> 5) & 1u)) >> 5;
+    return b > 0x3DFu ? 0x3DFu : b;
+}
+
+inline uint32_t pack_r11g11b10f_from_f16(uint32_t rg, uint32_t ba) {
+    return f16_to_uf11(static_cast<uint16_t>(rg & 0xFFFFu)) |
+           (f16_to_uf11(static_cast<uint16_t>(rg >> 16)) << 11) |
+           (f16_to_uf10(static_cast<uint16_t>(ba & 0xFFFFu)) << 22);
+}
+
 }  // namespace ttr

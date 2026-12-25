@@ -276,39 +276,60 @@ std::vector<std::pair<int, int>> all_tiles(uint32_t tiles_x, uint32_t tiles_y) {
     return t;
 }
 
-double tile_weight(const TileBins& bins, int tx, int ty) {
-    // Measured on the device (docs/PERF.md): about 5 us per tile of fixed work and about 3.5 us per
-    // record, so a tile costs as much as roughly 1.5 records before the first one.
-    return 1.5 + static_cast<double>(bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty)).size());
+double tile_weight(const TileBins& bins, int tx, int ty, bool shaded) {
+    // Fixed-function: ~5 us per tile + ~3.5 us per record (~1.5 records/tile).
+    // Shaded VisBuf: Pass 1 edge/Z-test is ~1 us/record while Pass 2 full PBR fragment shading
+    // is high fixed cost per covered tile (~250 records equivalent), so spreading 1 tile per core
+    // across all available Tensix cores is critical before any core takes a 2nd shaded tile!
+    const double base = shaded ? 250.0 : 1.5;
+    return base + static_cast<double>(bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty)).size());
 }
 
 std::vector<std::vector<std::pair<int, int>>> split_balanced(
-    const std::vector<std::pair<int, int>>& tiles, const TileBins& bins, size_t parts) {
+    const std::vector<std::pair<int, int>>& tiles, const TileBins& bins, size_t parts, bool shaded) {
     std::vector<std::vector<std::pair<int, int>>> out(parts);
-    double total = 0;
-    for (const auto& [tx, ty] : tiles) {
-        total += tile_weight(bins, tx, ty);
-    }
-    // Part k ends where the running weight first reaches (k + 1) / parts of the total.
-    double run = 0;
-    size_t part = 0;
-    for (const auto& t : tiles) {
-        const double w = tile_weight(bins, t.first, t.second);
-        // Put the tile in the next part if that is closer to the ideal boundary.
-        while (part + 1 < parts && run + 0.5 * w > total * static_cast<double>(part + 1) / static_cast<double>(parts)) {
-            part++;
+    if (parts == 0 || tiles.empty()) return out;
+    if (tiles.size() <= parts) {
+        // Every active tile gets its own dedicated core/bucket (1 tile per core, zero stacking!).
+        for (size_t i = 0; i < tiles.size(); i++) {
+            out[i].push_back(tiles[i]);
         }
-        out[part].push_back(t);
-        run += w;
+        return out;
+    }
+    // Longest-Processing-Time-First (LPT) min-load assignment: sort heaviest tiles first and place
+    // each tile on the least-loaded bucket, eliminating empty-core skipping caused by outlier tiles.
+    struct WeightedTile {
+        std::pair<int, int> xy;
+        double w;
+    };
+    std::vector<WeightedTile> wt;
+    wt.reserve(tiles.size());
+    for (const auto& t : tiles) {
+        wt.push_back({t, tile_weight(bins, t.first, t.second, shaded)});
+    }
+    std::stable_sort(wt.begin(), wt.end(), [](const WeightedTile& a, const WeightedTile& b) { return a.w > b.w; });
+    std::vector<double> load(parts, 0.0);
+    for (const WeightedTile& item : wt) {
+        size_t best = 0;
+        double best_load = load[0];
+        for (size_t p = 1; p < parts; p++) {
+            if (load[p] < best_load) {
+                best_load = load[p];
+                best = p;
+            }
+        }
+        out[best].push_back(item.xy);
+        load[best] += item.w;
     }
     return out;
 }
 
 std::vector<CorePlan> plan_balanced(
-    const std::vector<CoreCoord>& cores, const std::vector<std::pair<int, int>>& tiles, const TileBins& bins) {
+    const std::vector<CoreCoord>& cores, const std::vector<std::pair<int, int>>& tiles, const TileBins& bins, bool shaded) {
     const size_t parts = std::max<size_t>(1, std::min(cores.size(), tiles.size()));
-    auto chunks = split_balanced(tiles, bins, parts);
+    auto chunks = split_balanced(tiles, bins, parts, shaded);
     std::vector<CorePlan> plan;
+    plan.reserve(parts);
     for (size_t i = 0; i < parts; i++) {
         if (chunks[i].empty()) {
             continue;
@@ -438,7 +459,7 @@ RasterKernels create_raster_kernels(
         defines["RASTER_TARGET_SRGB"] = "1";
     } else if (frame.target_format == TargetFormat::Rgba16F) {
         defines["RASTER_TARGET_RGBA16F"] = "1";
-        if (opt.direct != nullptr && (opt.direct->color_flags & 4u) != 0u) {
+        if (opt.direct != nullptr && (opt.direct->color_flags & (2u | 4u | 8u | 16u)) != 0u) {
             defines["RASTER_VIS_NONNEG_ALPHA"] = "1";
         }
     }
@@ -650,15 +671,86 @@ DeviceFrame TensixRenderer::render_impl(
             throw std::runtime_error("the shader programs of the frame do not fit the program table (" + std::to_string(kMaxTablePages) + " pages)");
         }
     }
-    std::vector<uint32_t> first_page(plan.size()), n_pages(plan.size()), first_block(plan.size());
+    const bool preload_depth =
+        (opt.direct != nullptr) && (opt.direct->depth != nullptr) && ((opt.direct->color_flags & 32u) != 0u);
+    auto pack_preload_depth_tile = [&](uint32_t* dst, uint32_t tx, uint32_t ty) {
+        const DirectOutput& dout = *opt.direct;
+        const uint32_t fw = frame.width, fh = frame.height;
+        const uint32_t clear_z_bits = float_bits(frame.clear_depth);
+        for (uint32_t face = 0; face < 4u; face++) {
+            const uint32_t px0 = tx * 32u + (face & 1u) * 16u;
+            const uint32_t py0 = ty * 32u + (face >> 1) * 16u;
+            uint32_t* fdst = dst + face * 256u;
+            for (uint32_t r = 0; r < 16u; r++) {
+                const uint32_t py = py0 + r;
+                uint32_t* rdst = fdst + r * 16u;
+                if (py >= fh) {
+                    std::fill_n(rdst, 16u, clear_z_bits);
+                    continue;
+                }
+                const uint32_t sy = dout.flip_y ? (fh - 1u - py) : py;
+                const uint8_t* srow = dout.depth + static_cast<size_t>(sy) * dout.depth_stride;
+                const uint32_t count = px0 < fw ? std::min(16u, fw - px0) : 0u;
+                for (uint32_t i = 0; i < count; i++) {
+                    const uint32_t x = px0 + i;
+                    float zf = frame.clear_depth;
+                    switch (dout.depth_format) {
+                        case 0:
+                            std::memcpy(&zf, srow + static_cast<size_t>(x) * 4u, 4u);
+                            break;
+                        case 7:
+                            std::memcpy(&zf, srow + static_cast<size_t>(x) * 8u, 4u);
+                            break;
+                        case 1: {
+                            uint32_t w;
+                            std::memcpy(&w, srow + static_cast<size_t>(x) * 4u, 4u);
+                            zf = static_cast<float>(static_cast<double>(w) / 4294967295.0);
+                            break;
+                        }
+                        case 2: {
+                            uint16_t w;
+                            std::memcpy(&w, srow + static_cast<size_t>(x) * 2u, 2u);
+                            zf = static_cast<float>(static_cast<double>(w) / 65535.0);
+                            break;
+                        }
+                        case 3:
+                        case 5: {
+                            uint32_t w;
+                            std::memcpy(&w, srow + static_cast<size_t>(x) * 4u, 4u);
+                            zf = static_cast<float>(static_cast<double>(w & 0x00FFFFFFu) / 16777215.0);
+                            break;
+                        }
+                        case 4:
+                        case 6: {
+                            uint32_t w;
+                            std::memcpy(&w, srow + static_cast<size_t>(x) * 4u, 4u);
+                            zf = static_cast<float>(static_cast<double>(w >> 8) / 16777215.0);
+                            break;
+                        }
+                        default: break;
+                    }
+                    rdst[i] = float_bits(zf);
+                }
+                for (uint32_t i = count; i < 16u; i++) rdst[i] = clear_z_bits;
+            }
+        }
+    };
+
+    std::vector<uint32_t>& first_page = first_page_scratch_[opt.slot];
+    std::vector<uint32_t>& n_pages = n_pages_scratch_[opt.slot];
+    std::vector<uint32_t>& first_block = first_block_scratch_[opt.slot];
+    first_page.resize(plan.size());
+    n_pages.resize(plan.size());
+    first_block.resize(plan.size());
     uint32_t blocks_total = 0, pages_total = table_pages;
+    const uint32_t preload_pg = preload_depth ? 1u : 0u;
     for (size_t c = 0; c < plan.size(); c++) {
         first_page[c] = pages_total;
         first_block[c] = blocks_total;
         for (const auto& [tx, ty] : plan[c].tiles) {
             const auto& entries = bins.tile(tx, ty);
-            pages_total += shaded ? layout_shader_block(frame, setup, entries, nullptr)
-                                  : pages_for_records(static_cast<uint32_t>(entries.size()));
+            pages_total += preload_pg + (shaded ? layout_shader_block(frame, setup, entries, nullptr)
+                                                : pages_for_records(static_cast<uint32_t>(entries.size())));
             out.tile_rendered[static_cast<size_t>(ty) * frame.tiles_x() + tx] = 1;
         }
         n_pages[c] = pages_total - first_page[c];
@@ -674,7 +766,7 @@ DeviceFrame TensixRenderer::render_impl(
     // a triangle with any other depth function takes the general path.
     const DepthFunc kernel_depth = frame.depth_func == DepthFunc::LessEqual ? DepthFunc::LessEqual : DepthFunc::Less;
     struct CoreCounts {
-        uint64_t records = 0, vec_partial = 0, vec_full = 0;
+        uint64_t records = 0, vec_partial = 0, vec_full = 0, vis_tiles = 0, vis_recs = 0;
     };
     std::vector<CoreCounts> counts(plan.size());
     auto encode_core = [&](size_t c) {
@@ -682,6 +774,10 @@ DeviceFrame TensixRenderer::render_impl(
         size_t base = static_cast<size_t>(first_page[c]) * (kPageBytes / 4);
         std::vector<uint32_t> position;
         for (const auto& [tx, ty] : plan[c].tiles) {
+            if (preload_depth) {
+                pack_preload_depth_tile(&words[base], static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
+                base += kTileWords;
+            }
             const auto& entries = bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
             const uint32_t block_pages = shaded ? layout_shader_block(frame, setup, entries, &position)
                                                 : pages_for_records(static_cast<uint32_t>(entries.size()));
@@ -693,14 +789,15 @@ DeviceFrame TensixRenderer::render_impl(
             put_float(words, base + kHdrCy, static_cast<float>(ty * kTileSize + kTileSize / 2));
             if (shaded) {
                 uint32_t vis_count = 0, vis_pages = 0;
-                const bool vis_nonneg_alpha = is_f16 && opt.direct != nullptr && (opt.direct->color_flags & 4u) != 0u;
+                const bool vis_nonneg_alpha = is_f16 && opt.direct != nullptr && (opt.direct->color_flags & (2u | 4u | 8u | 16u)) != 0u;
                 if (!is_f16 || vis_nonneg_alpha) {
-                    for (size_t i = 0; i < entries.size() && vis_count < kVisMaxRecords; i++) {
+                    // Chunked In-L1 Visibility Buffer: ALL leading opaque non-blend non-kill records run in
+                    // 2-pass Early-Z chunks (kVisMaxPages per chunk) — unlimited triangles per tile!
+                    for (size_t i = 0; i < entries.size(); i++) {
                         const SetupTriangle& tri = setup.tris[entries[i].tri];
                         if (tri.color_write && (tri.blend != BlendMode::None || tri.blend_ex != 0)) break;
                         if (tri.shader != 0 && frame.shaders[tri.shader - 1].uses_kill()) break;
                         const uint32_t pg = position[i] / kRecordsPerPage + 1u;
-                        if (pg > kVisMaxPages) break;
                         vis_count++;
                         vis_pages = pg;
                     }
@@ -711,6 +808,10 @@ DeviceFrame TensixRenderer::render_impl(
                 }
                 words[base + kHdrVisCount] = vis_count;
                 words[base + kHdrVisPages] = vis_pages;
+                if (vis_count > 0u) {
+                    cc.vis_tiles++;
+                    cc.vis_recs += vis_count;
+                }
             }
             for (size_t i = 0; i < entries.size(); i++) {
                 const SetupTriangle& tri = setup.tris[entries[i].tri];
@@ -784,121 +885,316 @@ DeviceFrame TensixRenderer::render_impl(
         }
     }
     if (textured) {
-        uint64_t sig = 1469598103934665603ull;
-        auto mix = [&](uint64_t v) { sig = (sig ^ v) * 1099511628211ull; };
         const size_t n_tex = std::min<size_t>(frame.textures.size(), kTexMaxSamplers);
-        mix(n_tex);
-        size_t total_tex_pages = 1;  // page 0: TexDesc[16]
+        bool any_keyed = false;
         for (size_t s = 0; s < n_tex; s++) {
-            const Texture2D& tx = frame.textures[s];
-            const uint32_t nl = tx.num_levels();
-            mix(tx.width); mix(tx.height); mix(tx.wrap_s); mix(tx.wrap_t);
-            mix(tx.filter); mix(tx.mip_filter); mix(nl);
-            mix((tx.srgb ? 1u : 0u) | (tx.is_array ? 2u : 0u) | (tx.is_shadow ? 4u : 0u) | (static_cast<uint32_t>(tx.shadow_func) << 3));
-            mix(float_bits(tx.min_lod)); mix(float_bits(tx.max_lod)); mix(float_bits(tx.lod_bias));
-            if (tx.cache_key != 0) {
-                mix(tx.cache_key);
-            } else {
-                for (uint32_t l = 0; l < nl; l++) {
-                    const size_t np = tx.level_pixel_count(l);
-                    const uint32_t* px_data = tx.level_data(l);
-                    mix(np);
-                    if (px_data == nullptr) continue;
-                    const size_t n64 = np / 2;
-                    const uint64_t* p64 = reinterpret_cast<const uint64_t*>(px_data);
-                    if (n64 >= 32768) {
-                        constexpr size_t kChunks = 32;
-                        uint64_t partial[kChunks];
-                        parallel_for(kChunks, opt.host_threads, [&](size_t c) {
-                            const size_t lo = n64 * c / kChunks, hi = n64 * (c + 1) / kChunks;
-                            uint64_t h = 1469598103934665603ull ^ c;
-                            for (size_t i = lo; i < hi; i++) h = (h ^ p64[i]) * 1099511628211ull;
-                            partial[c] = h;
-                        });
-                        for (size_t c = 0; c < kChunks; c++) mix(partial[c]);
+            if (frame.textures[s].cache_key != 0) {
+                any_keyed = true;
+                break;
+            }
+        }
+        if (any_keyed) {
+            // Hybrid Persistent + Ephemeral GDDR6 Texture Pool (80 MiB: 64 MiB persistent static cache
+            // for cache_key != 0 + 16 MiB ephemeral scratch tail for dynamic cache_key == 0 render targets).
+            // Dynamic textures NEVER evict or invalidate persistent static textures across cameras/passes!
+            constexpr size_t kStaticPoolPages = 16384;     // 64 MiB persistent static pool
+            constexpr size_t kEphemeralPoolPages = 4096;   // 16 MiB per-frame dynamic tail
+            constexpr size_t kTexPoolPages = kStaticPoolPages + kEphemeralPoolPages;  // 80 MiB
+            if (!tex_buf_ || tex_pages_cap_ < kTexPoolPages) {
+                tex_pages_cap_ = std::max<size_t>(kTexPoolPages, tex_pages_cap_);
+                tex_buf_ = distributed::MeshBuffer::create(
+                    distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(tex_pages_cap_) * kPageBytes}, cfg, mesh_.get());
+                tex_gddr_map_.clear();
+                tex_gddr_next_page_ = 1u;
+                tex_desc_sig_ = 0;
+                tex_cache_valid_ = false;
+                tex_gddr_mode_ = true;
+            } else if (!tex_gddr_mode_) {
+                tex_gddr_map_.clear();
+                tex_gddr_next_page_ = 1u;
+                tex_desc_sig_ = 0;
+                tex_gddr_mode_ = true;
+            }
+            if (tex_desc_page_.size() != kTileWords) tex_desc_page_.resize(kTileWords);
+            uint64_t dsig = 1469598103934665603ull;
+            auto dmix = [&](uint64_t v) { dsig = (dsig ^ v) * 1099511628211ull; };
+            bool any_ephemeral = false;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                bool overflowed = false;
+                any_ephemeral = false;
+                const size_t static_cap = (tex_pages_cap_ > kEphemeralPoolPages + 64u)
+                                              ? (tex_pages_cap_ - kEphemeralPoolPages)
+                                              : (tex_pages_cap_ / 2u);
+                uint32_t eph_next_page = static_cast<uint32_t>(static_cap);
+                std::memset(tex_desc_page_.data(), 0, kPageBytes);
+                dsig = 1469598103934665603ull;
+                dmix(n_tex);
+                for (size_t s = 0; s < n_tex; s++) {
+                    const Texture2D& tx = frame.textures[s];
+                    if (tx.width == 0 || tx.height == 0 || tx.pixel_count() < static_cast<size_t>(tx.width) * tx.height) continue;
+                    const uint32_t nl = std::min<uint32_t>(tx.num_levels(), kTexMaxMips);
+                    const uint32_t max_mip = nl > 0u ? (nl - 1u) : 0u;
+                    const bool is_static = (tx.cache_key != 0u);
+                    ResidentTex rtex;
+                    bool hit = false;
+                    if (is_static) {
+                        auto it_r = tex_gddr_map_.find(tx.cache_key);
+                        if (it_r != tex_gddr_map_.end() && it_r->second.width == tx.width &&
+                            it_r->second.height == tx.height && it_r->second.nl == nl) {
+                            rtex = it_r->second;
+                            hit = true;
+                        }
                     } else {
-                        for (size_t i = 0; i < n64; i++) mix(p64[i]);
+                        any_ephemeral = true;
                     }
-                    if (np & 1u) mix(px_data[np - 1]);
-                }
-            }
-            for (uint32_t l = 0; l < nl; l++) {
-                const uint32_t lw = tx.level_width(l), lh = tx.level_height(l);
-                if (lw > 0 && lh > 0 && tx.level_pixel_count(l) >= static_cast<size_t>(lw) * lh) {
-                    const size_t tx_x = (lw + 31u) / 32u;
-                    const size_t tx_y = (lh + 31u) / 32u;
-                    total_tex_pages += tx_x * tx_y;
-                }
-            }
-        }
-        const bool need_alloc = !tex_buf_ || total_tex_pages > tex_pages_cap_;
-        if (need_alloc) {
-            tex_pages_cap_ = std::max<size_t>(total_tex_pages, std::max<size_t>(64, tex_pages_cap_ * 2));
-            tex_buf_ = distributed::MeshBuffer::create(
-                distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(tex_pages_cap_) * kPageBytes}, cfg, mesh_.get());
-            tex_cache_valid_ = false;
-        }
-        if (!tex_cache_valid_ || sig != tex_cache_sig_) {
-            tex_upload_.resize(total_tex_pages * kTileWords);
-            std::memset(tex_upload_.data(), 0, kPageBytes);
-            uint32_t cur_page = 1u;
-            for (size_t s = 0; s < n_tex; s++) {
-                const Texture2D& tx = frame.textures[s];
-                if (tx.width == 0 || tx.height == 0 || tx.pixel_count() < static_cast<size_t>(tx.width) * tx.height) continue;
-                const uint32_t nl = tx.num_levels();
-                const uint32_t max_mip = nl > 0u ? (nl - 1u) : 0u;
-                const uint32_t tx_x0 = (tx.width + 31u) / 32u;
-                const size_t doff = s * kTexDescWords;
-                tex_upload_[doff + kTdBasePage] = cur_page;
-                tex_upload_[doff + kTdWidth] = tx.width;
-                tex_upload_[doff + kTdHeight] = tx.height;
-                tex_upload_[doff + kTdTilesX] = tx_x0;
-                tex_upload_[doff + kTdWrapS] = tx.wrap_s;
-                tex_upload_[doff + kTdWrapT] = tx.wrap_t;
-                tex_upload_[doff + kTdFilter] =
-                    (tx.filter & 3u) | ((tx.mip_filter & 3u) << 2) | ((max_mip & 0xFu) << 4);
-                tex_upload_[doff + kTdFlags] =
-                    (((tx.width & (tx.width - 1u)) == 0u) ? 1u : 0u) |
-                    (((tx.height & (tx.height - 1u)) == 0u) ? 2u : 0u) |
-                    (tx.srgb ? 4u : 0u) |
-                    (tx.is_shadow ? 8u : 0u) |
-                    ((static_cast<uint32_t>(tx.shadow_func) & 7u) << 4);
-                const size_t loff = kTexPageLodParams + s * 3u;
-                tex_upload_[loff + 0] = float_bits(tx.lod_bias);
-                tex_upload_[loff + 1] = float_bits(tx.min_lod);
-                tex_upload_[loff + 2] = float_bits(tx.max_lod);
-                for (uint32_t l = 0; l < nl; l++) {
-                    const uint32_t lw = tx.level_width(l), lh = tx.level_height(l);
-                    const uint32_t* px_data = tx.level_data(l);
-                    if (lw == 0 || lh == 0 || px_data == nullptr || tx.level_pixel_count(l) < static_cast<size_t>(lw) * lh) continue;
-                    const uint32_t tx_x = (lw + 31u) / 32u;
-                    const uint32_t tx_y = (lh + 31u) / 32u;
-                    const size_t moff = kTexPageMips + (s * kTexMaxMips + l) * 2u;
-                    tex_upload_[moff + 0] = cur_page;
-                    tex_upload_[moff + 1] = ((lw - 1u) & 0xFFFu) | (((lh - 1u) & 0xFFFu) << 12) | (tx_x << 24);
-                    const uint32_t base_pg = cur_page;
-                    cur_page += tx_x * tx_y;
-                    parallel_for(static_cast<size_t>(tx_y) * tx_x, opt.host_threads, [&](size_t ti) {
-                        const uint32_t ty = static_cast<uint32_t>(ti / tx_x), tx_i = static_cast<uint32_t>(ti % tx_x);
-                        uint32_t* dst_pg = &tex_upload_[static_cast<size_t>(base_pg + ti) * kTileWords];
-                        const uint32_t y0 = ty * 32u, x0 = tx_i * 32u;
-                        const uint32_t h_max = std::min(32u, lh - y0);
-                        const uint32_t w_max = std::min(32u, lw - x0);
-                        if (h_max < 32u || w_max < 32u) std::memset(dst_pg, 0, kPageBytes);
-                        for (uint32_t ly = 0; ly < h_max; ly++) {
-                            const uint32_t* src_row = &px_data[static_cast<size_t>(y0 + ly) * lw + x0];
-                            for (uint32_t lx = 0; lx < w_max; lx++) {
-                                dst_pg[tex_swiz32(lx, ly)] = tex_to_dest_raw(src_row[lx]);
+                    if (!hit) {
+                        uint32_t need_pg = 0u;
+                        for (uint32_t l = 0; l < nl; l++) {
+                            const uint32_t lw = tx.level_width(l), lh = tx.level_height(l);
+                            if (lw > 0 && lh > 0 && tx.level_pixel_count(l) >= static_cast<size_t>(lw) * lh) {
+                                need_pg += ((lw + 31u) / 32u) * ((lh + 31u) / 32u);
                             }
                         }
-                    });
+                        if (need_pg == 0u) continue;
+                        uint32_t base_pg = 0u;
+                        if (is_static) {
+                            if (static_cast<size_t>(tex_gddr_next_page_) + need_pg > static_cap) {
+                                if (attempt == 0) {
+                                    tex_gddr_map_.clear();
+                                    tex_gddr_next_page_ = 1u;
+                                    tex_desc_sig_ = 0;
+                                    overflowed = true;
+                                    break;
+                                }
+                                tex_pages_cap_ = std::max<size_t>(
+                                    tex_pages_cap_ * 2, static_cast<size_t>(tex_gddr_next_page_) + need_pg + kEphemeralPoolPages + 64u);
+                                tex_buf_ = distributed::MeshBuffer::create(
+                                    distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(tex_pages_cap_) * kPageBytes}, cfg, mesh_.get());
+                                tex_gddr_map_.clear();
+                                tex_gddr_next_page_ = 1u;
+                                tex_desc_sig_ = 0;
+                                overflowed = true;
+                                break;
+                            }
+                            base_pg = tex_gddr_next_page_;
+                            tex_gddr_next_page_ += need_pg;
+                        } else {
+                            if (static_cast<size_t>(eph_next_page) + need_pg > tex_pages_cap_) {
+                                tex_pages_cap_ = std::max<size_t>(
+                                    tex_pages_cap_ * 2, static_cast<size_t>(eph_next_page) + need_pg + 64u);
+                                tex_buf_ = distributed::MeshBuffer::create(
+                                    distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(tex_pages_cap_) * kPageBytes}, cfg, mesh_.get());
+                                tex_gddr_map_.clear();
+                                tex_gddr_next_page_ = 1u;
+                                tex_desc_sig_ = 0;
+                                overflowed = true;
+                                break;
+                            }
+                            base_pg = eph_next_page;
+                            eph_next_page += need_pg;
+                        }
+                        tex_upload_.resize(static_cast<size_t>(need_pg) * kTileWords);
+                        rtex.base_page = base_pg;
+                        rtex.total_pages = need_pg;
+                        rtex.width = tx.width;
+                        rtex.height = tx.height;
+                        rtex.nl = nl;
+                        uint32_t local_pg = 0u;
+                        for (uint32_t l = 0; l < nl; l++) {
+                            const uint32_t lw = tx.level_width(l), lh = tx.level_height(l);
+                            const uint32_t* px_data = tx.level_data(l);
+                            if (lw == 0 || lh == 0 || px_data == nullptr || tx.level_pixel_count(l) < static_cast<size_t>(lw) * lh) {
+                                rtex.mip_pages[l] = base_pg;
+                                continue;
+                            }
+                            const uint32_t tx_x = (lw + 31u) / 32u;
+                            const uint32_t tx_y = (lh + 31u) / 32u;
+                            rtex.mip_pages[l] = base_pg + local_pg;
+                            const uint32_t dst_local = local_pg;
+                            local_pg += tx_x * tx_y;
+                            parallel_for(static_cast<size_t>(tx_y) * tx_x, opt.host_threads, [&](size_t ti) {
+                                const uint32_t ty = static_cast<uint32_t>(ti / tx_x), tx_i = static_cast<uint32_t>(ti % tx_x);
+                                uint32_t* dst_pg = &tex_upload_[static_cast<size_t>(dst_local + ti) * kTileWords];
+                                const uint32_t y0 = ty * 32u, x0 = tx_i * 32u;
+                                const uint32_t h_max = std::min(32u, lh - y0);
+                                const uint32_t w_max = std::min(32u, lw - x0);
+                                if (h_max < 32u || w_max < 32u) std::memset(dst_pg, 0, kPageBytes);
+                                for (uint32_t ly = 0; ly < h_max; ly++) {
+                                    const uint32_t* src_row = &px_data[static_cast<size_t>(y0 + ly) * lw + x0];
+                                    for (uint32_t lx = 0; lx < w_max; lx++) {
+                                        dst_pg[tex_swiz32(lx, ly)] = tex_to_dest_raw(src_row[lx]);
+                                    }
+                                }
+                            });
+                        }
+                        cq.enqueue_write_shards(
+                            tex_buf_,
+                            {distributed::ShardDataTransfer{shard0}
+                                 .host_data(tex_upload_.data())
+                                 .region(BufferRegion(static_cast<uint64_t>(base_pg) * kPageBytes, static_cast<uint64_t>(need_pg) * kPageBytes))},
+                            false);
+                        if (is_static) tex_gddr_map_[tx.cache_key] = rtex;
+                    }
+                    const uint32_t tx_x0 = (tx.width + 31u) / 32u;
+                    const size_t doff = s * kTexDescWords;
+                    tex_desc_page_[doff + kTdBasePage] = rtex.base_page;
+                    tex_desc_page_[doff + kTdWidth] = tx.width;
+                    tex_desc_page_[doff + kTdHeight] = tx.height;
+                    tex_desc_page_[doff + kTdTilesX] = tx_x0;
+                    tex_desc_page_[doff + kTdWrapS] = tx.wrap_s;
+                    tex_desc_page_[doff + kTdWrapT] = tx.wrap_t;
+                    tex_desc_page_[doff + kTdFilter] =
+                        (tx.filter & 3u) | ((tx.mip_filter & 3u) << 2) | ((max_mip & 0xFu) << 4);
+                    tex_desc_page_[doff + kTdFlags] =
+                        (((tx.width & (tx.width - 1u)) == 0u) ? 1u : 0u) |
+                        (((tx.height & (tx.height - 1u)) == 0u) ? 2u : 0u) |
+                        (tx.srgb ? 4u : 0u) |
+                        (tx.is_shadow ? 8u : 0u) |
+                        ((static_cast<uint32_t>(tx.shadow_func) & 7u) << 4);
+                    const size_t loff = kTexPageLodParams + s * 3u;
+                    tex_desc_page_[loff + 0] = float_bits(tx.lod_bias);
+                    tex_desc_page_[loff + 1] = float_bits(tx.min_lod);
+                    tex_desc_page_[loff + 2] = float_bits(tx.max_lod);
+                    for (uint32_t l = 0; l < nl; l++) {
+                        const uint32_t lw = tx.level_width(l), lh = tx.level_height(l);
+                        if (lw == 0 || lh == 0) continue;
+                        const uint32_t tx_x = (lw + 31u) / 32u;
+                        const size_t moff = kTexPageMips + (s * kTexMaxMips + l) * 2u;
+                        tex_desc_page_[moff + 0] = rtex.mip_pages[l];
+                        tex_desc_page_[moff + 1] = ((lw - 1u) & 0xFFFu) | (((lh - 1u) & 0xFFFu) << 12) | (tx_x << 24);
+                    }
+                    dmix(rtex.base_page); dmix(tx.cache_key);
+                    dmix(tex_desc_page_[doff + kTdWrapS]); dmix(tex_desc_page_[doff + kTdWrapT]);
+                    dmix(tex_desc_page_[doff + kTdFilter]); dmix(tex_desc_page_[doff + kTdFlags]);
+                    dmix(tex_desc_page_[loff + 0]); dmix(tex_desc_page_[loff + 1]); dmix(tex_desc_page_[loff + 2]);
+                }
+                if (!overflowed) break;
+            }
+            if (!tex_cache_valid_ || any_ephemeral || dsig != tex_desc_sig_) {
+                cq.enqueue_write_shards(
+                    tex_buf_,
+                    {distributed::ShardDataTransfer{shard0}.host_data(tex_desc_page_.data()).region(BufferRegion(0, kPageBytes))},
+                    false);
+                tex_desc_sig_ = any_ephemeral ? 0u : dsig;
+                tex_cache_valid_ = true;
+            }
+        } else {
+            tex_gddr_mode_ = false;
+            uint64_t sig = 1469598103934665603ull;
+            auto mix = [&](uint64_t v) { sig = (sig ^ v) * 1099511628211ull; };
+            mix(n_tex);
+            size_t total_tex_pages = 1;  // page 0: TexDesc[16]
+            for (size_t s = 0; s < n_tex; s++) {
+                const Texture2D& tx = frame.textures[s];
+                const uint32_t nl = tx.num_levels();
+                mix(tx.width); mix(tx.height); mix(tx.wrap_s); mix(tx.wrap_t);
+                mix(tx.filter); mix(tx.mip_filter); mix(nl);
+                mix((tx.srgb ? 1u : 0u) | (tx.is_array ? 2u : 0u) | (tx.is_shadow ? 4u : 0u) | (static_cast<uint32_t>(tx.shadow_func) << 3));
+                mix(float_bits(tx.min_lod)); mix(float_bits(tx.max_lod)); mix(float_bits(tx.lod_bias));
+                if (tx.cache_key != 0) {
+                    mix(tx.cache_key);
+                } else {
+                    for (uint32_t l = 0; l < nl; l++) {
+                        const size_t np = tx.level_pixel_count(l);
+                        const uint32_t* px_data = tx.level_data(l);
+                        mix(np);
+                        if (px_data == nullptr) continue;
+                        const size_t n64 = np / 2;
+                        const uint64_t* p64 = reinterpret_cast<const uint64_t*>(px_data);
+                        if (n64 >= 32768) {
+                            constexpr size_t kChunks = 32;
+                            uint64_t partial[kChunks];
+                            parallel_for(kChunks, opt.host_threads, [&](size_t c) {
+                                const size_t lo = n64 * c / kChunks, hi = n64 * (c + 1) / kChunks;
+                                uint64_t h = 1469598103934665603ull ^ c;
+                                for (size_t i = lo; i < hi; i++) h = (h ^ p64[i]) * 1099511628211ull;
+                                partial[c] = h;
+                            });
+                            for (size_t c = 0; c < kChunks; c++) mix(partial[c]);
+                        } else {
+                            for (size_t i = 0; i < n64; i++) mix(p64[i]);
+                        }
+                        if (np & 1u) mix(px_data[np - 1]);
+                    }
+                }
+                for (uint32_t l = 0; l < nl; l++) {
+                    const uint32_t lw = tx.level_width(l), lh = tx.level_height(l);
+                    if (lw > 0 && lh > 0 && tx.level_pixel_count(l) >= static_cast<size_t>(lw) * lh) {
+                        const size_t tx_x = (lw + 31u) / 32u;
+                        const size_t tx_y = (lh + 31u) / 32u;
+                        total_tex_pages += tx_x * tx_y;
+                    }
                 }
             }
-            const uint64_t tex_bytes = static_cast<uint64_t>(total_tex_pages) * kPageBytes;
-            cq.enqueue_write_shards(
-                tex_buf_, {distributed::ShardDataTransfer{shard0}.host_data(tex_upload_.data()).region(BufferRegion(0, tex_bytes))}, false);
-            tex_cache_sig_ = sig;
-            tex_cache_valid_ = true;
+            const bool need_alloc = !tex_buf_ || total_tex_pages > tex_pages_cap_;
+            if (need_alloc) {
+                tex_pages_cap_ = std::max<size_t>(total_tex_pages, std::max<size_t>(64, tex_pages_cap_ * 2));
+                tex_buf_ = distributed::MeshBuffer::create(
+                    distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(tex_pages_cap_) * kPageBytes}, cfg, mesh_.get());
+                tex_cache_valid_ = false;
+            }
+            if (!tex_cache_valid_ || sig != tex_cache_sig_) {
+                tex_upload_.resize(total_tex_pages * kTileWords);
+                std::memset(tex_upload_.data(), 0, kPageBytes);
+                uint32_t cur_page = 1u;
+                for (size_t s = 0; s < n_tex; s++) {
+                    const Texture2D& tx = frame.textures[s];
+                    if (tx.width == 0 || tx.height == 0 || tx.pixel_count() < static_cast<size_t>(tx.width) * tx.height) continue;
+                    const uint32_t nl = tx.num_levels();
+                    const uint32_t max_mip = nl > 0u ? (nl - 1u) : 0u;
+                    const uint32_t tx_x0 = (tx.width + 31u) / 32u;
+                    const size_t doff = s * kTexDescWords;
+                    tex_upload_[doff + kTdBasePage] = cur_page;
+                    tex_upload_[doff + kTdWidth] = tx.width;
+                    tex_upload_[doff + kTdHeight] = tx.height;
+                    tex_upload_[doff + kTdTilesX] = tx_x0;
+                    tex_upload_[doff + kTdWrapS] = tx.wrap_s;
+                    tex_upload_[doff + kTdWrapT] = tx.wrap_t;
+                    tex_upload_[doff + kTdFilter] =
+                        (tx.filter & 3u) | ((tx.mip_filter & 3u) << 2) | ((max_mip & 0xFu) << 4);
+                    tex_upload_[doff + kTdFlags] =
+                        (((tx.width & (tx.width - 1u)) == 0u) ? 1u : 0u) |
+                        (((tx.height & (tx.height - 1u)) == 0u) ? 2u : 0u) |
+                        (tx.srgb ? 4u : 0u) |
+                        (tx.is_shadow ? 8u : 0u) |
+                        ((static_cast<uint32_t>(tx.shadow_func) & 7u) << 4);
+                    const size_t loff = kTexPageLodParams + s * 3u;
+                    tex_upload_[loff + 0] = float_bits(tx.lod_bias);
+                    tex_upload_[loff + 1] = float_bits(tx.min_lod);
+                    tex_upload_[loff + 2] = float_bits(tx.max_lod);
+                    for (uint32_t l = 0; l < nl; l++) {
+                        const uint32_t lw = tx.level_width(l), lh = tx.level_height(l);
+                        const uint32_t* px_data = tx.level_data(l);
+                        if (lw == 0 || lh == 0 || px_data == nullptr || tx.level_pixel_count(l) < static_cast<size_t>(lw) * lh) continue;
+                        const uint32_t tx_x = (lw + 31u) / 32u;
+                        const uint32_t tx_y = (lh + 31u) / 32u;
+                        const size_t moff = kTexPageMips + (s * kTexMaxMips + l) * 2u;
+                        tex_upload_[moff + 0] = cur_page;
+                        tex_upload_[moff + 1] = ((lw - 1u) & 0xFFFu) | (((lh - 1u) & 0xFFFu) << 12) | (tx_x << 24);
+                        const uint32_t base_pg = cur_page;
+                        cur_page += tx_x * tx_y;
+                        parallel_for(static_cast<size_t>(tx_y) * tx_x, opt.host_threads, [&](size_t ti) {
+                            const uint32_t ty = static_cast<uint32_t>(ti / tx_x), tx_i = static_cast<uint32_t>(ti % tx_x);
+                            uint32_t* dst_pg = &tex_upload_[static_cast<size_t>(base_pg + ti) * kTileWords];
+                            const uint32_t y0 = ty * 32u, x0 = tx_i * 32u;
+                            const uint32_t h_max = std::min(32u, lh - y0);
+                            const uint32_t w_max = std::min(32u, lw - x0);
+                            if (h_max < 32u || w_max < 32u) std::memset(dst_pg, 0, kPageBytes);
+                            for (uint32_t ly = 0; ly < h_max; ly++) {
+                                const uint32_t* src_row = &px_data[static_cast<size_t>(y0 + ly) * lw + x0];
+                                for (uint32_t lx = 0; lx < w_max; lx++) {
+                                    dst_pg[tex_swiz32(lx, ly)] = tex_to_dest_raw(src_row[lx]);
+                                }
+                            }
+                        });
+                    }
+                }
+                const uint64_t tex_bytes = static_cast<uint64_t>(total_tex_pages) * kPageBytes;
+                cq.enqueue_write_shards(
+                    tex_buf_, {distributed::ShardDataTransfer{shard0}.host_data(tex_upload_.data()).region(BufferRegion(0, tex_bytes))}, false);
+                tex_cache_sig_ = sig;
+                tex_cache_valid_ = true;
+            }
         }
     }
 
@@ -922,7 +1218,7 @@ DeviceFrame TensixRenderer::render_impl(
     // Build a cache key over every compile-time parameter of the program.
     std::string pkey;
     pkey.reserve(128);
-    const bool vis_nonneg_key = is_f16 && opt.direct != nullptr && (opt.direct->color_flags & 4u) != 0u;
+    const bool vis_nonneg_key = is_f16 && opt.direct != nullptr && (opt.direct->color_flags & (2u | 4u | 8u | 16u)) != 0u;
     pkey += std::to_string(mask) + "|" + (opt.float_planes ? "1" : "0") + "|" +
             (frame.depth_func == DepthFunc::LessEqual ? "1" : "0") + "|" + (opt.cover_count ? "1" : "0") + "|" +
             (shaded ? "1" : "0") + "|" + (textured ? "1" : "0") + "|" + (compiled ? "1" : "0") + "|" +
@@ -951,7 +1247,7 @@ DeviceFrame TensixRenderer::render_impl(
         if (shaded) {
             make_cb(tt::CBIndex::c_1, kMaxTablePages);
             make_cb(tt::CBIndex::c_2, kVisMaxPages);
-            make_cb(tt::CBIndex::c_3, 2);
+            make_cb(tt::CBIndex::c_3, 3);  // kVisMaxRecords * 6 bytes = 12 KiB (vis_mask + rec_slot)
             if (textured) {
                 make_cb(tt::CBIndex::c_4, kTexCacheSlots);
                 make_cb(tt::CBIndex::c_5, 1);
@@ -984,25 +1280,31 @@ DeviceFrame TensixRenderer::render_impl(
     const uint32_t clear_r_bits = float_bits(frame.clear_color[0]);
     const uint32_t clear_g_bits = float_bits(frame.clear_color[1]);
     const uint32_t clear_b_bits = float_bits(frame.clear_color[2]);
-    const bool vis_nonneg_alpha = is_f16 && opt.direct != nullptr && (opt.direct->color_flags & 4u) != 0u;
+    const bool vis_nonneg_alpha = is_f16 && opt.direct != nullptr && (opt.direct->color_flags & (2u | 4u | 8u | 16u)) != 0u;
     const float clear_a_f16 = vis_nonneg_alpha ? (std::max(0.0f, frame.clear_color[3]) + 0.0f) : frame.clear_color[3];
     const uint32_t clear_a_bits = is_f16 ? pack_f16_pair(frame.clear_color[2], clear_a_f16)
                                          : float_bits(frame.clear_color[3]);
     const uint32_t clear_pk = is_f16 ? pack_f16_pair(frame.clear_color[0], frame.clear_color[1])
                                      : is_srgb ? pack_srgb8(frame.clear_color)
                                                : pack_rgba8(frame.clear_color);
+    const uint32_t comp_arg7 = table_pages | (preload_depth ? 0x80000000u : 0u);
 
-    // Map active cores from `plan`, and zero out any idle cores so the cached all-cores program skips them.
+    // Map active cores from `plan`, and only update runtime args on active cores or cores transitioning to idle!
     const size_t n_grid = static_cast<size_t>(grid.x) * grid.y;
-    std::vector<int> plan_idx(n_grid, -1);
+    plan_idx_scratch_.assign(n_grid, -1);
     for (size_t c = 0; c < plan.size(); c++) {
-        plan_idx[plan[c].core.y * grid.x + plan[c].core.x] = static_cast<int>(c);
+        plan_idx_scratch_[plan[c].core.y * grid.x + plan[c].core.x] = static_cast<int>(c);
+    }
+    if (entry->core_was_active.size() != n_grid) {
+        entry->core_was_active.assign(n_grid, 1u);
+        entry->args_initialized = false;
     }
     for (size_t y = 0; y < grid.y; y++) {
         for (size_t x = 0; x < grid.x; x++) {
-            const CoreCoord core(x, y);
-            const int pi = plan_idx[y * grid.x + x];
+            const size_t gidx = y * grid.x + x;
+            const int pi = plan_idx_scratch_[gidx];
             if (pi >= 0) {
+                const CoreCoord core(x, y);
                 const size_t c = static_cast<size_t>(pi);
                 const uint32_t nt = static_cast<uint32_t>(plan[c].tiles.size());
                 SetRuntimeArgs(prog, entry->reader, core, {in_addr, first_page[c], n_pages[c], table_pages});
@@ -1010,15 +1312,19 @@ DeviceFrame TensixRenderer::render_impl(
                 else SetRuntimeArgs(prog, entry->writer, core, {out_addr, first_block[c], nt});
                 SetRuntimeArgs(
                     prog, entry->compute, core,
-                    {nt, clear_d_bits, clear_r_bits, clear_g_bits, clear_b_bits, clear_a_bits, clear_pk, table_pages});
-            } else {
+                    {nt, clear_d_bits, clear_r_bits, clear_g_bits, clear_b_bits, clear_a_bits, clear_pk, comp_arg7});
+                entry->core_was_active[gidx] = 1u;
+            } else if (!entry->args_initialized || entry->core_was_active[gidx]) {
+                const CoreCoord core(x, y);
                 SetRuntimeArgs(prog, entry->reader, core, {in_addr, 0u, 0u, 0u});
                 if (textured) SetRuntimeArgs(prog, entry->writer, core, {out_addr, 0u, 0u, tex_addr});
                 else SetRuntimeArgs(prog, entry->writer, core, {out_addr, 0u, 0u});
                 SetRuntimeArgs(prog, entry->compute, core, {0u, clear_d_bits, clear_r_bits, clear_g_bits, clear_b_bits, clear_a_bits, clear_pk, 0u});
+                entry->core_was_active[gidx] = 0u;
             }
         }
     }
+    entry->args_initialized = true;
     if (sync_stages) distributed::Finish(cq);  // optional barrier to isolate upload time
     out.times.upload_ms = ms_since(t0);
 
@@ -1039,6 +1345,33 @@ DeviceFrame TensixRenderer::render_impl(
         {distributed::ShardDataTransfer{shard0}.host_data(raw.data()).region(BufferRegion(0, out_bytes))}, out_buf_, true);
     out.times.read_ms = ms_since(t0);
     trace("  device section done", opt.slot);
+    if (env_flag("TTR_TENSIX_STATS") && out.times.records > 50) {
+        uint32_t j1_cnt = 0, j2_cnt = 0;
+        if (shaded) {
+            for (size_t k = 0; k < frame.shaders.size(); k++) {
+                const uint32_t w7 = table[kTabDirectory + k * kTabEntryWords + 7];
+                if (w7 & 0xFFFFu) j1_cnt++;
+                if (w7 >> 16) j2_cnt++;
+            }
+        }
+        uint64_t vt = 0, vr = 0, max_cr = 0;
+        for (const CoreCounts& cc : counts) {
+            vt += cc.vis_tiles;
+            vr += cc.vis_recs;
+            if (cc.records > max_cr) max_cr = cc.records;
+        }
+        std::fprintf(
+            stderr,
+            "[TTR_STATS] %ux%u tiles=%u cores=%zu recs=%llu (max_core=%llu) vis=%llu/%u(%llu recs) "
+            "sh=%zu(j1=%u j2=%u tab_pg=%u/%u) tex=%zu preZ=%d | bld=%.1f up=%.1f dev=%.1f rd=%.1f ms%s\n",
+            frame.width, frame.height, blocks_total, plan.size(),
+            static_cast<unsigned long long>(out.times.records), static_cast<unsigned long long>(max_cr),
+            static_cast<unsigned long long>(vt), blocks_total, static_cast<unsigned long long>(vr),
+            frame.shaders.size(), j1_cnt, j2_cnt, table_pages, kMaxTablePages,
+            frame.textures.size(), preload_depth ? 1 : 0,
+            out.times.build_ms, out.times.upload_ms, out.times.device_ms, out.times.read_ms,
+            freshly_built ? " [FRESH]" : "");
+    }
     }   // device_lock released
     // Untile: a tile holds four 16x16 faces (TL, TR, BL, BR), each row-major, so every face row is a
     // 16-word copy into the frame. Colour is a plain copy; depth is a plain copy; the id plane is
@@ -1076,6 +1409,7 @@ DeviceFrame TensixRenderer::render_impl(
                         const uint32_t* tile_ba = &raw[(static_cast<size_t>(block) * planes + ba_rank) * kTileWords];
                         const bool opq16 = (cflags & 2u) != 0u;
                         const bool to_rgb10a2 = (cflags & 4u) != 0u;
+                        const bool to_r11g11b10f = (cflags & 8u) != 0u;
                         auto qn = [](float v, float mx) -> uint32_t {
                             if (!(v > 0.0f)) return 0u;
                             if (v >= 1.0f) return static_cast<uint32_t>(mx);
@@ -1104,9 +1438,17 @@ DeviceFrame TensixRenderer::render_impl(
                                     }
                                     continue;
                                 }
+                                if (to_r11g11b10f) {
+                                    uint32_t* out32 = reinterpret_cast<uint32_t*>(
+                                        dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride + static_cast<size_t>(px) * 4u);
+                                    for (uint32_t i = 0; i < count; i++) {
+                                        out32[i] = pack_r11g11b10f_from_f16(src_rg[i], src_ba[i]);
+                                    }
+                                    continue;
+                                }
                                 uint32_t* out32 = reinterpret_cast<uint32_t*>(
                                     dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride + static_cast<size_t>(px) * 8u);
-                                if (cflags == 0u) {
+                                if (!swap_rb && !opq16) {
                                     for (uint32_t i = 0; i < count; i++) {
                                         out32[2 * i + 0] = src_rg[i];
                                         out32[2 * i + 1] = src_ba[i];

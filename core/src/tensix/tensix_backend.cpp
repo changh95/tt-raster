@@ -76,7 +76,8 @@ bool TensixBackend::render_direct(const Frame& frame, const DirectOutput& out, i
 
     DeviceOptions opt;
     opt.slot = slot;
-    opt.plane_mask = (out.rgba != nullptr ? 1u : 0u) | (out.depth != nullptr ? 2u : 0u);
+    opt.plane_mask = (out.rgba != nullptr ? 1u : 0u) |
+                     ((out.depth != nullptr && (out.color_flags & 64u) == 0u) ? 2u : 0u);
     if (opt.plane_mask == 0u) opt.plane_mask = 1u;
     opt.direct = &out;
     t0 = Clock::now();

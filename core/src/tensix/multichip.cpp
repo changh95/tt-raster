@@ -43,9 +43,41 @@ MultiChipRenderer::MultiChipRenderer(size_t n_chips) {
         renderers_.push_back(std::make_unique<TensixRenderer>(meshes_.back()));
     }
     active_ = renderers_.size();
+    // Spawn persistent worker threads for chips 1..N-1 once (chip 0 executes inline -> 0 OS thread spawns per pass!)
+    for (size_t c = 1; c < renderers_.size(); c++) {
+        auto w = std::make_unique<ChipWorker>();
+        ChipWorker* wp = w.get();
+        w->th = std::thread([wp]() {
+            for (;;) {
+                std::function<void()> task;
+                {
+                    std::unique_lock<std::mutex> lk(wp->mu);
+                    wp->cv_go.wait(lk, [wp]() { return wp->has_job || wp->stop; });
+                    if (wp->stop && !wp->has_job) return;
+                    task = std::move(wp->fn);
+                }
+                if (task) task();
+                {
+                    std::lock_guard<std::mutex> lk(wp->mu);
+                    wp->has_job = false;
+                }
+                wp->cv_done.notify_one();
+            }
+        });
+        workers_.push_back(std::move(w));
+    }
 }
 
 MultiChipRenderer::~MultiChipRenderer() {
+    for (auto& w : workers_) {
+        {
+            std::lock_guard<std::mutex> lk(w->mu);
+            w->stop = true;
+        }
+        w->cv_go.notify_one();
+        if (w->th.joinable()) w->th.join();
+    }
+    workers_.clear();
     renderers_.clear();
     for (auto& m : meshes_) {
         m->close();
@@ -116,6 +148,8 @@ MultiChipFrame MultiChipRenderer::render(
         uint32_t clear_c = clear_bits[1];
         uint32_t clear_hi = clear_bits[2];
         const bool to_rgb10a2 = is_f16 && ((dout.color_flags & 4u) != 0u);
+        const bool to_r11g11b10f = is_f16 && ((dout.color_flags & 8u) != 0u);
+        const bool packed_f16_4b = to_rgb10a2 || to_r11g11b10f;
         if (to_rgb10a2) {
             auto qn = [](float v, float mx) -> uint32_t {
                 if (!(v > 0.0f)) return 0u;
@@ -127,6 +161,8 @@ MultiChipFrame MultiChipRenderer::render(
             const uint32_t bv = qn(frame.clear_color[2], 1023.0f);
             const uint32_t av = (dout.color_flags & 2u) ? 3u : qn(frame.clear_color[3], 3.0f);
             clear_c = rv | (gv << 10) | (bv << 20) | (av << 30);
+        } else if (to_r11g11b10f) {
+            clear_c = pack_r11g11b10f_from_f16(clear_c, clear_hi);
         } else if (is_f16) {
             if (dout.color_flags & 1u) {
                 const uint32_t r = clear_c & 0xFFFFu, g = clear_c >> 16, b = clear_hi & 0xFFFFu, a = clear_hi >> 16;
@@ -152,6 +188,7 @@ MultiChipFrame MultiChipRenderer::render(
             default: break;
         }
         const uint32_t fw = frame.width, fh = frame.height;
+        if ((dout.color_flags & 128u) == 0u)
         parallel_for(to_fill.size(), 0, [&](size_t k) {
             const uint32_t tx = static_cast<uint32_t>(to_fill[k] % tiles_x) * kTileSize;
             const uint32_t ty = static_cast<uint32_t>(to_fill[k] / tiles_x) * kTileSize;
@@ -161,7 +198,7 @@ MultiChipFrame MultiChipRenderer::render(
             for (uint32_t j = 0; j < ch; j++) {
                 const uint32_t dy = dout.flip_y ? (fh - 1u - (ty + j)) : (ty + j);
                 if (dout.rgba != nullptr) {
-                    if (is_f16 && !to_rgb10a2) {
+                    if (is_f16 && !packed_f16_4b) {
                         uint32_t* row = reinterpret_cast<uint32_t*>(
                             dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride + static_cast<size_t>(tx) * 8u);
                         for (uint32_t i = 0; i < cw; i++) {
@@ -173,7 +210,7 @@ MultiChipFrame MultiChipRenderer::render(
                         std::fill_n(row, cw, clear_c);
                     }
                 }
-                if (dout.depth != nullptr) {
+                if (dout.depth != nullptr && ((dout.color_flags & 32u) == 0u)) {
                     uint8_t* row = dout.depth + static_cast<size_t>(dy) * dout.depth_stride;
                     if (dout.depth_format == 7) {
                         for (uint32_t i = 0; i < cw; i++) std::memcpy(row + static_cast<size_t>(tx + i) * 8u, &clear_d32, 4u);
@@ -232,11 +269,49 @@ MultiChipFrame MultiChipRenderer::render(
             }
         });
     }
-    const auto bands = split_balanced(active, bins, chips());
-    out.times.partition_ms = ms_since(t0);
     out.times.chip.resize(chips());
     out.times.chip_tiles.resize(chips());
     out.times.chip_records.resize(chips());
+
+    // Smart single-chip vs multi-chip dispatch:
+    // Each Blackhole chip has 110 worker cores (11x10). When a pass has <= 110 active tiles and modest
+    // record count (e.g. 192x124 = 24 tiles, 384x204 = 84 tiles), one chip finishes all tiles in a
+    // single hardware wave without paying 2x PCIe upload/dispatch/readback round-trips!
+    // Larger frames (> 110 tiles, e.g. 768x384 = 288 tiles, 1024x512 = 512 tiles) split balanced across all chips.
+    static int s_force_split = -1;
+    if (s_force_split < 0) {
+        const char* fs = std::getenv("TTR_MC_FORCE_SPLIT");
+        s_force_split = (fs != nullptr && fs[0] != '\0' && fs[0] != '0') ? 1 : 0;
+    }
+    size_t total_recs = 0;
+    for (const auto& [tx, ty] : active) {
+        total_recs += bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty)).size();
+    }
+    const bool shaded = !frame.shaders.empty();
+    const size_t cores_per_chip = renderers_[0]->worker_cores().size();
+    const bool use_single_chip =
+        !s_force_split && chips() > 1 && !active.empty() &&
+        active.size() <= cores_per_chip && total_recs <= 2400;
+
+    if (use_single_chip) {
+        const size_t chosen = rr_chip_.fetch_add(1, std::memory_order_relaxed) % chips();
+        out.times.partition_ms = ms_since(t0);
+        DeviceOptions chip_opt = opt;
+        if (chip_opt.host_threads == 0) {
+            chip_opt.host_threads = std::max<size_t>(1, std::thread::hardware_concurrency());
+        }
+        const auto plan = plan_balanced(renderers_[chosen]->worker_cores(), active, bins, shaded);
+        DeviceFrame part = renderers_[chosen]->render(frame, setup, bins, plan, chip_opt, &fb_);
+        out.times.chip[chosen] = part.times;
+        out.times.chip_tiles[chosen] = active.size();
+        out.times.chip_records[chosen] = total_recs;
+        out.fb = &fb_;
+        out.times.wall_ms = ms_since(t_start);
+        return out;
+    }
+
+    const auto bands = split_balanced(active, bins, chips(), shaded);
+    out.times.partition_ms = ms_since(t0);
 
     DeviceOptions chip_opt = opt;
     if (chip_opt.host_threads == 0) {
@@ -244,19 +319,35 @@ MultiChipFrame MultiChipRenderer::render(
     }
     std::vector<DeviceFrame> parts(chips());
     std::vector<std::exception_ptr> errors(chips());
-    std::vector<std::thread> threads;
-    for (size_t c = 0; c < chips(); c++) {
-        threads.emplace_back([&, c] {
-            try {
-                const auto plan = plan_balanced(renderers_[c]->worker_cores(), bands[c], bins);
-                parts[c] = renderers_[c]->render(frame, setup, bins, plan, chip_opt, &fb_);
-            } catch (...) {
-                errors[c] = std::current_exception();
-            }
-        });
+    // Dispatch chips 1..N-1 onto persistent worker threads (0 OS thread spawns!) and run chip 0 inline.
+    for (size_t c = 1; c < chips(); c++) {
+        ChipWorker* wp = workers_[c - 1].get();
+        {
+            std::lock_guard<std::mutex> lk(wp->mu);
+            wp->fn = [&, c]() {
+                try {
+                    const auto plan = plan_balanced(renderers_[c]->worker_cores(), bands[c], bins, shaded);
+                    parts[c] = renderers_[c]->render(frame, setup, bins, plan, chip_opt, &fb_);
+                } catch (...) {
+                    errors[c] = std::current_exception();
+                }
+            };
+            wp->has_job = true;
+        }
+        wp->cv_go.notify_one();
     }
-    for (auto& t : threads) {
-        t.join();
+    if (chips() > 0) {
+        try {
+            const auto plan0 = plan_balanced(renderers_[0]->worker_cores(), bands[0], bins, shaded);
+            parts[0] = renderers_[0]->render(frame, setup, bins, plan0, chip_opt, &fb_);
+        } catch (...) {
+            errors[0] = std::current_exception();
+        }
+    }
+    for (size_t c = 1; c < chips(); c++) {
+        ChipWorker* wp = workers_[c - 1].get();
+        std::unique_lock<std::mutex> lk(wp->mu);
+        wp->cv_done.wait(lk, [wp]() { return !wp->has_job; });
     }
     for (auto& e : errors) {
         if (e) {

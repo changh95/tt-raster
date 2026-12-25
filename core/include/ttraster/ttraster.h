@@ -171,9 +171,14 @@ int ttr_frame_end(ttr_context* ctx, uint8_t* rgba, uint32_t stride_bytes, float*
  * above). The rows are converted while they are copied, on the host thread pool, so a caller whose surface has another
  * layout (a BGRA window) needs no second pass. depth may be NULL, and then the depth plane is not read back at all. */
 enum {
-    TTR_OUT_SWAP_RB = 1, /* the word is B, G, R, A in memory order */
-    TTR_OUT_OPAQUE = 2,  /* alpha forced to 255 (or 1.0h / 3) */
-    TTR_OUT_RGB10A2 = 4  /* quantize TTR_TARGET_RGBA16F output to 4 B/px R10G10B10A2_UNORM */
+    TTR_OUT_SWAP_RB = 1,       /* the word is B, G, R, A in memory order */
+    TTR_OUT_OPAQUE = 2,        /* alpha forced to 255 (or 1.0h / 3) */
+    TTR_OUT_RGB10A2 = 4,       /* quantize TTR_TARGET_RGBA16F output to 4 B/px R10G10B10A2_UNORM */
+    TTR_OUT_R11G11B10F = 8,    /* pack TTR_TARGET_RGBA16F output to 4 B/px R11G11B10_FLOAT */
+    TTR_OUT_VISBUF_OK = 16,      /* RGBA16F alpha is non-negative: enable In-L1 Visibility Buffer (TBDR Early-Z) */
+    TTR_OUT_PRELOAD_DEPTH = 32,   /* initialize tile depth from existing depth target (Vulkan LOAD_OP_LOAD) */
+    TTR_OUT_DEPTH_READONLY = 64,  /* depth target is read-only preload input: skip depth output plane & PCIe readback */
+    TTR_OUT_SKIP_EMPTY_FILL = 128 /* colour/depth targets already hold clear values: skip empty-tile host clear */
 };
 int ttr_frame_end_ex(ttr_context* ctx, uint8_t* rgba, uint32_t stride_bytes, uint32_t color_flags, float* depth, int flip_y);
 /* The same, with the depth plane written straight into a depth surface of a graphics driver, converted on the way (on the host thread

@@ -13,6 +13,7 @@
 #include <set>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -122,6 +123,14 @@ private:
     struct CachedProgram {
         std::unique_ptr<tt::tt_metal::distributed::MeshWorkload> workload;
         tt::tt_metal::KernelHandle reader = 0, writer = 0, compute = 0;
+        std::vector<uint8_t> core_was_active;
+        bool args_initialized = false;
+    };
+    struct ResidentTex {
+        uint32_t base_page = 0;
+        uint32_t total_pages = 0;
+        uint32_t width = 0, height = 0, nl = 0;
+        uint32_t mip_pages[12] = {};
     };
     DeviceFrame render_impl(
         const Frame& frame, const SetupResult& setup, const TileBins& bins, const std::vector<CorePlan>& plan, const DeviceOptions& opt,
@@ -132,12 +141,19 @@ private:
     std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> in_buf_, out_buf_, tex_buf_;
     size_t in_pages_cap_ = 0, out_pages_cap_ = 0, tex_pages_cap_ = 0;
     uint64_t tex_cache_sig_ = 0;
+    uint64_t tex_desc_sig_ = 0;
     bool tex_cache_valid_ = false;
+    bool tex_gddr_mode_ = false;
+    uint32_t tex_gddr_next_page_ = 1;
+    std::unordered_map<uint64_t, ResidentTex> tex_gddr_map_;
     std::vector<uint32_t> tex_upload_;
+    std::vector<uint32_t> tex_desc_page_;
     std::map<std::string, CachedProgram> program_cache_;
     // Scratch reused from frame to frame: fresh multi-megabyte allocations cost page faults, which
     // serialize badly when several chips are driven from one process.
     std::vector<uint32_t> words_[kRenderSlots], raw_[kRenderSlots];
+    std::vector<uint32_t> first_page_scratch_[kRenderSlots], n_pages_scratch_[kRenderSlots], first_block_scratch_[kRenderSlots];
+    std::vector<int> plan_idx_scratch_;
     // One frame at a time uses the chip (buffers, program, upload, run, read-back); encoding and untiling of
     // frames in other slots overlap with it.
     std::mutex device_mutex_;
@@ -155,17 +171,18 @@ std::vector<CorePlan> plan_row_major(
 std::vector<std::pair<int, int>> all_tiles(uint32_t tiles_x, uint32_t tiles_y);
 
 // Estimated cost of drawing a tile, in arbitrary units: a fixed part per tile plus one per triangle
-// record. The busiest core sets the frame time, so plans balance this, not the tile count.
-double tile_weight(const TileBins& bins, int tx, int ty);
+// record. Shaded VisBuf frames have high fixed per-tile shading cost (~250 records) compared to
+// fixed-function Gouraud (~1.5 records).
+double tile_weight(const TileBins& bins, int tx, int ty, bool shaded = false);
 
-// Split `tiles` into `parts` contiguous chunks (order preserved) whose summed weights are as equal
-// as a contiguous split allows.
+// Partition `tiles` into `parts` balanced buckets using Longest-Processing-Time-First (LPT) min-load
+// scheduling (1 tile per bucket whenever tiles.size() <= parts — zero idle-core gaps!).
 std::vector<std::vector<std::pair<int, int>>> split_balanced(
-    const std::vector<std::pair<int, int>>& tiles, const TileBins& bins, size_t parts);
+    const std::vector<std::pair<int, int>>& tiles, const TileBins& bins, size_t parts, bool shaded = false);
 
 // Balanced plan of `tiles` over `cores`.
 std::vector<CorePlan> plan_balanced(
     const std::vector<tt::tt_metal::CoreCoord>& cores, const std::vector<std::pair<int, int>>& tiles,
-    const TileBins& bins);
+    const TileBins& bins, bool shaded = false);
 
 }  // namespace ttr
