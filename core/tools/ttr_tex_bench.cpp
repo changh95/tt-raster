@@ -146,9 +146,10 @@ bool check_frame(TensixRenderer& renderer, const char* name, const Frame& frame,
 
 int main() {
     using namespace tt::tt_metal;
-    const DispatchCoreConfig dcfg = (GetNumAvailableDevices() == 1)
-                                        ? DispatchCoreConfig{DispatchCoreType::ETH}
-                                        : DispatchCoreConfig{DispatchCoreType::WORKER};
+    const char* disp = std::getenv("TTR_DISPATCH_CORE");
+    const bool use_eth = disp != nullptr ? (std::strcmp(disp, "eth") == 0) : (GetNumAvailableDevices() == 1);
+    const DispatchCoreConfig dcfg =
+        use_eth ? DispatchCoreConfig{DispatchCoreType::ETH} : DispatchCoreConfig{DispatchCoreType::WORKER};
     auto mesh = distributed::MeshDevice::create_unit_mesh(
         0, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dcfg, {}, 1280 * 1024);
     TensixRenderer renderer(mesh);

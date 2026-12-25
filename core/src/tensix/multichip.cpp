@@ -298,15 +298,15 @@ MultiChipFrame MultiChipRenderer::render(
 
     struct SubTileItem {
         int tx, ty;
-        uint8_t fmask;
-        uint32_t fc[4];
+        uint16_t smask;     // 16-bit mask of 16x4 pixel strips (4 strips/face x 4 faces TL,TR,BL,BR)
+        uint32_t sc[16];    // exact per-strip record count
         double w;
     };
-    auto face_subset_weight = [&](uint8_t fm, const uint32_t fc[4]) -> double {
+    auto strip_subset_weight = [&](uint16_t sm, const uint32_t sc[16]) -> double {
         double w = 0.0;
-        for (int f = 0; f < 4; f++) {
-            if (!(fm & (1u << f))) continue;
-            w += (fc[f] > 0u) ? (62.5 + static_cast<double>(fc[f])) : 1.0;
+        for (int s = 0; s < 16; s++) {
+            if (!(sm & (1u << s))) continue;
+            w += (sc[s] > 0u) ? (16.0 + static_cast<double>(sc[s])) : 0.25;
         }
         return w;
     };
@@ -314,14 +314,14 @@ MultiChipFrame MultiChipRenderer::render(
         std::vector<SubTileItem> items;
         items.reserve(std::max(active.size(), core_budget));
         for (const auto& [tx, ty] : active) {
-            SubTileItem it{tx, ty, 0xFu, {0, 0, 0, 0}, 0.0};
+            SubTileItem it{tx, ty, 0xFFFFu, {}, 0.0};
             if (do_subtile && active.size() < core_budget) {
                 const auto& entries = bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
                 const int32_t mx = (tx * 32 + 16) * 16;
-                const int32_t my = (ty * 32 + 16) * 16;
+                const int32_t ty_px = ty * 32;
                 for (const BinEntry& e : entries) {
                     if (e.coverage == TileCoverage::Full) {
-                        it.fc[0]++; it.fc[1]++; it.fc[2]++; it.fc[3]++;
+                        for (int s = 0; s < 16; s++) it.sc[s]++;
                         continue;
                     }
                     const SetupTriangle& tri = setup.tris[e.tri];
@@ -329,53 +329,66 @@ MultiChipFrame MultiChipRenderer::render(
                     const int32_t xmax = std::max({tri.x[0], tri.x[1], tri.x[2]});
                     const int32_t ymin = std::min({tri.y[0], tri.y[1], tri.y[2]});
                     const int32_t ymax = std::max({tri.y[0], tri.y[1], tri.y[2]});
-                    const bool hl = xmin < mx, hr = xmax >= mx, ht = ymin < my, hb = ymax >= my;
-                    if (ht && hl) it.fc[0]++;
-                    if (ht && hr) it.fc[1]++;
-                    if (hb && hl) it.fc[2]++;
-                    if (hb && hr) it.fc[3]++;
+                    const bool hl = xmin < mx, hr = xmax >= mx;
+                    int b0 = ((ymin >> 4) - ty_px) >> 2;
+                    int b1 = ((ymax >> 4) - ty_px) >> 2;
+                    if (b0 < 0) b0 = 0;
+                    if (b1 > 7) b1 = 7;
+                    for (int b = b0; b <= b1; b++) {
+                        const int row_base = (b < 4) ? b : (8 + (b - 4));
+                        if (hl) it.sc[row_base]++;
+                        if (hr) it.sc[row_base + 4]++;
+                    }
                 }
-                it.w = face_subset_weight(0xFu, it.fc);
+                it.w = strip_subset_weight(0xFFFFu, it.sc);
             } else {
                 it.w = tile_weight(bins, tx, ty, shaded);
             }
             items.push_back(it);
         }
         if (!do_subtile || items.size() >= core_budget) return items;
-        // Greedily split heaviest tiles 2-way along the best axis (H {0x3,0xC} vs V {0x5,0xA}, then
-        // individual 16x16 faces) using exact per-face record counts until idle Blackhole cores are full!
+        // Greedily split heaviest tiles 2-way down to individual 16x4 strips (up to 16x parallelism per
+        // 32x32 horizon car outlier tile!) using exact per-strip bbox weights until all Blackhole cores are full!
         while (items.size() < core_budget) {
             size_t best = items.size();
             double best_w = 0.0;
             for (size_t i = 0; i < items.size(); i++) {
-                const uint8_t fm = items[i].fmask;
-                if (__builtin_popcount(fm) < 2) continue;
-                // Only split if at least 2 active faces in this item have records!
+                const uint16_t sm = items[i].smask;
+                if (__builtin_popcount(sm) < 2) continue;
                 int non_empty = 0;
-                for (int f = 0; f < 4; f++) if ((fm & (1u << f)) && items[i].fc[f] > 0u) non_empty++;
+                for (int s = 0; s < 16; s++) if ((sm & (1u << s)) && items[i].sc[s] > 0u) non_empty++;
                 if (non_empty < 2) continue;
                 if (items[i].w > best_w) {
                     best_w = items[i].w;
                     best = i;
                 }
             }
-            if (best >= items.size() || best_w < 80.0) break;
+            if (best >= items.size() || best_w < 36.0) break;
             const SubTileItem cur = items[best];
-            uint8_t m_a = 0, m_b = 0;
-            if (cur.fmask == 0xFu) {
-                const double h_max = std::max(face_subset_weight(0x3u, cur.fc), face_subset_weight(0xCu, cur.fc));
-                const double v_max = std::max(face_subset_weight(0x5u, cur.fc), face_subset_weight(0xAu, cur.fc));
-                if (v_max < h_max) { m_a = 0x5u; m_b = 0xAu; }
-                else { m_a = 0x3u; m_b = 0xCu; }
-            } else {
-                // Split any 2-face mask (0x3, 0xC, 0x5, 0xA) into its two individual 16x16 faces.
-                const uint8_t lo = static_cast<uint8_t>(cur.fmask & static_cast<uint8_t>(-static_cast<int>(cur.fmask)));
-                m_a = lo;
-                m_b = static_cast<uint8_t>(cur.fmask ^ lo);
+            // Pick best balanced split: compare vertical (L/R columns) vs horizontal (balanced strip-weight prefix)
+            uint16_t best_a = 0, best_b = 0;
+            double best_max = 1e300;
+            const uint16_t vl = static_cast<uint16_t>(cur.smask & 0x0F0Fu);
+            const uint16_t vr = static_cast<uint16_t>(cur.smask & 0xF0F0u);
+            if (vl != 0u && vr != 0u) {
+                const double vm = std::max(strip_subset_weight(vl, cur.sc), strip_subset_weight(vr, cur.sc));
+                if (vm < best_max) { best_max = vm; best_a = vl; best_b = vr; }
             }
+            // Horizontal cut across row bands 0..7 (where top faces=0..3, bottom faces=4..7)
+            uint16_t pref = 0u;
+            for (int cut = 0; cut < 7; cut++) {
+                const int rb = (cut < 4) ? cut : (8 + (cut - 4));
+                pref = static_cast<uint16_t>(pref | ((1u << rb) | (1u << (rb + 4))));
+                const uint16_t ha = static_cast<uint16_t>(cur.smask & pref);
+                const uint16_t hb = static_cast<uint16_t>(cur.smask & static_cast<uint16_t>(~pref));
+                if (ha == 0u || hb == 0u) continue;
+                const double hm = std::max(strip_subset_weight(ha, cur.sc), strip_subset_weight(hb, cur.sc));
+                if (hm < best_max) { best_max = hm; best_a = ha; best_b = hb; }
+            }
+            if (best_a == 0u || best_b == 0u) break;
             SubTileItem a = cur, b = cur;
-            a.fmask = m_a; a.w = face_subset_weight(m_a, cur.fc);
-            b.fmask = m_b; b.w = face_subset_weight(m_b, cur.fc);
+            a.smask = best_a; a.w = strip_subset_weight(best_a, cur.sc);
+            b.smask = best_b; b.w = strip_subset_weight(best_b, cur.sc);
             items[best] = a;
             items.push_back(b);
         }
@@ -389,7 +402,7 @@ MultiChipFrame MultiChipRenderer::render(
         if (items.size() <= parts) {
             for (size_t i = 0; i < items.size(); i++) {
                 plan[i].tiles.emplace_back(items[i].tx, items[i].ty);
-                plan[i].face_masks.push_back(items[i].fmask);
+                plan[i].face_masks.push_back(items[i].smask);
             }
             return plan;
         }
@@ -400,7 +413,7 @@ MultiChipFrame MultiChipRenderer::render(
             size_t best = 0;
             for (size_t p = 1; p < parts; p++) if (load[p] < load[best]) best = p;
             plan[best].tiles.emplace_back(it.tx, it.ty);
-            plan[best].face_masks.push_back(it.fmask);
+            plan[best].face_masks.push_back(it.smask);
             load[best] += it.w;
         }
         return plan;
@@ -465,7 +478,11 @@ MultiChipFrame MultiChipRenderer::render(
                 try {
                     const auto plan = plan_items(renderers_[c]->worker_cores(), bands[c]);
                     parts[c] = renderers_[c]->render(frame, setup, bins, plan, chip_opt, &fb_);
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "[TTR_EXC chip=%zu] %s\n", c, ex.what());
+                    errors[c] = std::current_exception();
                 } catch (...) {
+                    std::fprintf(stderr, "[TTR_EXC chip=%zu] unknown\n", c);
                     errors[c] = std::current_exception();
                 }
             };
@@ -477,7 +494,11 @@ MultiChipFrame MultiChipRenderer::render(
         try {
             const auto plan0 = plan_items(renderers_[0]->worker_cores(), bands[0]);
             parts[0] = renderers_[0]->render(frame, setup, bins, plan0, chip_opt, &fb_);
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[TTR_EXC chip=0] %s\n", ex.what());
+            errors[0] = std::current_exception();
         } catch (...) {
+            std::fprintf(stderr, "[TTR_EXC chip=0] unknown\n");
             errors[0] = std::current_exception();
         }
     }

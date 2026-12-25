@@ -144,7 +144,7 @@ void kernel_main() {
         uint32_t n_pages = 1;
 #ifdef RASTER_SHADERS
         float tile_cx = 0.0f, tile_cy = 0.0f;   // the tile centre in window pixels
-        uint32_t vis_count = 0, vis_pages = 0, vis_done = 0, face_mask = 0xFu;
+        uint32_t vis_count = 0, vis_pages = 0, vis_done = 0, face_mask = 0xFFFFu;
         uint32_t chunk_pages = 0, chunk_recs = 0;
         (void)tile_cx; (void)tile_cy; (void)vis_count; (void)vis_pages; (void)vis_done; (void)face_mask;
         (void)chunk_pages; (void)chunk_recs;
@@ -165,7 +165,7 @@ void kernel_main() {
                 vis_count = words[kHdrVisCount];
                 vis_pages = words[kHdrVisPages];
                 face_mask = words[kHdrFaceMask];
-                if (face_mask == 0u) face_mask = 0xFu;
+                if (face_mask == 0u) face_mask = 0xFFFFu;
                 vis_done = 0;
                 chunk_pages = 0;
                 chunk_recs = 0;
@@ -221,19 +221,24 @@ void kernel_main() {
                         volatile uint32_t* vd =
                             reinterpret_cast<volatile uint32_t*>(0xFFBD8000u) + ckernel::sfpu::kSlotId * kTileWords;
                         for (uint32_t f = 0; f < 4u; f++) {
-                            if ((face_mask & (1u << f)) == 0u) continue;
+                            const uint32_t fm = (face_mask >> (f * 4u)) & 0xFu;
+                            if (fm == 0u) continue;
                             const uint32_t f_base = f << 8;
                             const uint32_t v_face = f << 3;
-                            for (uint32_t row = 0; row < 16u; row++) {
-                                const uint32_t r_base = f_base | (row << 4);
-                                const uint32_t v_row = v_face | ((row >> 2) << 1);
-                                for (uint32_t col = 0; col < 16u; col++) {
-                                    const uint32_t w = vd[r_base | col];
-                                    if (w & 0x80000000u) {
-                                        const uint32_t exp = ((w >> 23) & 0xFFu) - 127u;
-                                        const uint32_t mant = (w & 0x007FFFFFu) | 0x00800000u;
-                                        const uint32_t ri = (mant >> (23u - exp)) - 1u;
-                                        if (ri < chunk_recs) vis_mask[ri] |= 1u << (v_row | (col & 1u));
+                            for (uint32_t band = 0; band < 4u; band++) {
+                                if ((fm & (1u << band)) == 0u) continue;
+                                const uint32_t r0 = band << 2;
+                                const uint32_t v_row = v_face | (band << 1);
+                                for (uint32_t dr = 0; dr < 4u; dr++) {
+                                    const uint32_t r_base = f_base | ((r0 + dr) << 4);
+                                    for (uint32_t col = 0; col < 16u; col++) {
+                                        const uint32_t w = vd[r_base | col];
+                                        if (w & 0x80000000u) {
+                                            const uint32_t exp = ((w >> 23) & 0xFFu) - 127u;
+                                            const uint32_t mant = (w & 0x007FFFFFu) | 0x00800000u;
+                                            const uint32_t ri = (mant >> (23u - exp)) - 1u;
+                                            if (ri < chunk_recs) vis_mask[ri] |= 1u << (v_row | (col & 1u));
+                                        }
                                     }
                                 }
                             }

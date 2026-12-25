@@ -114,8 +114,8 @@ inline void load_shader_tri(ShTri& s, const volatile float* rec, const volatile 
         const uint32_t j1 = jw & 0xFFFFu;
         const uint32_t j2 = jw >> 16;
         const uintptr_t tbase = reinterpret_cast<uintptr_t>(table);
-        s.jit_fn = j1 != 0u ? reinterpret_cast<ShJitFn>(tbase + static_cast<uintptr_t>(j1) * 4u) : nullptr;
-        s.jit_x2_fn = j2 != 0u ? reinterpret_cast<ShJitFn>(tbase + static_cast<uintptr_t>(j2) * 4u) : nullptr;
+        s.jit_fn = j1 != 0u ? reinterpret_cast<ShJitFn>(tbase + static_cast<uintptr_t>(j1) * 16u) : nullptr;
+        s.jit_x2_fn = j2 != 0u ? reinterpret_cast<ShJitFn>(tbase + static_cast<uintptr_t>(j2) * 16u) : nullptr;
     } else {
         s.code = nullptr;
         s.consts = nullptr;

@@ -66,7 +66,7 @@ constexpr uint32_t ext_slots(uint32_t n_inputs) {
 //   code offset (words from the table start), instruction count, constants offset, inputs, fragcoord register + 1 (0: none),
 //   output register, uses kill, jit_offsets (lo16 = x1 native JIT word offset, hi16 = x2 lockstep JIT word offset; 0 = none).
 // Code, constants, and optional native Blackhole JIT machine code follow the directory.
-constexpr uint32_t kMaxTablePages = 64;   // 256 KiB of programs, constants, and native JIT code per frame (fits 16-bit word offsets)
+constexpr uint32_t kMaxTablePages = 96;   // 384 KiB of programs, constants, and native JIT code per frame (16B-aligned JIT offsets in 16-bit slots)
 constexpr uint32_t kTabDirectory = 1;
 constexpr uint32_t kTabEntryWords = 8;
 
@@ -92,7 +92,7 @@ constexpr uint32_t kHdrCx = 4;      // shader frames: centre of the tile in wind
 constexpr uint32_t kHdrCy = 5;
 constexpr uint32_t kHdrVisCount = 6;   // shader frames: leading opaque non-blend non-kill records for chunked 2-pass L1 visibility buffer (0: off)
 constexpr uint32_t kHdrVisPages = 7;   // total pages spanned by those kHdrVisCount records (streamed in <= kVisMaxPages chunks)
-constexpr uint32_t kHdrFaceMask = 8;   // 4-bit active 16x16 face mask (bits 0..3 = TL, TR, BL, BR; 0 = all 4 faces 0xF)
+constexpr uint32_t kHdrFaceMask = 8;   // 16-bit active 16x4 strip mask (4 strips/face x 4 faces TL,TR,BL,BR; 0 = all 0xFFFF)
 constexpr uint32_t kVisMaxPages = 64;  // 256 KiB L1 scratch per chunk for tile records in visibility-buffer pass
 constexpr uint32_t kVisMaxRecords = 2048;
 

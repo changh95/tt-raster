@@ -319,7 +319,7 @@ struct lp_tex3d_cache_entry {
    size_t rgba_bytes;
 };
 
-#define LP_FRAME_SH_CACHE_SIZE 8
+#define LP_FRAME_SH_CACHE_SIZE 64
 struct lp_frame_sh_entry {
    const struct lp_ttr_prog *prog;
    uint32_t shader_id;

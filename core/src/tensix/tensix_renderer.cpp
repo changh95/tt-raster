@@ -101,6 +101,11 @@ std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
         }
     }
 
+    std::vector<size_t> raw_suffix(n + 1u, 0u);
+    for (size_t k = n; k-- > 0;) {
+        const ShaderProgram& p = frame.shaders[k];
+        raw_suffix[k] = raw_suffix[k + 1u] + p.code.size() * 4u + p.consts.size();
+    }
     std::vector<uint32_t> j1_offs(n, 0u);
     for (size_t k = 0; k < n; k++) {
         const ShaderProgram& p = frame.shaders[k];
@@ -110,8 +115,11 @@ std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
         t[dir + 5] = p.out_reg;
         t[dir + 6] = p.uses_kill() ? 1u : 0u;
         t[dir + 7] = 0u;
-        if (!jit_x1[k].empty() && t.size() + jit_x1[k].size() <= max_words && t.size() <= 0xFFFFu) {
-            j1_offs[k] = static_cast<uint32_t>(t.size());
+        const size_t pad = (4u - (t.size() & 3u)) & 3u;
+        if (!jit_x1[k].empty() && t.size() + pad + jit_x1[k].size() + raw_suffix[k + 1u] <= max_words &&
+            ((t.size() + pad) >> 2) <= 0xFFFFu) {
+            for (size_t z = 0; z < pad; z++) t.push_back(0u);
+            j1_offs[k] = static_cast<uint32_t>(t.size() >> 2);
             t.insert(t.end(), jit_x1[k].begin(), jit_x1[k].end());
             t[dir + 0] = 0u;
             t[dir + 1] = 0u;
@@ -131,8 +139,10 @@ std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
             const size_t dir = kTabDirectory + k * kTabEntryWords;
             uint32_t j2_off = 0u;
             const std::vector<uint32_t> c2 = jit_compile_shader(frame.shaders[k], true);
-            if (!c2.empty() && t.size() + c2.size() <= max_words && t.size() <= 0xFFFFu) {
-                j2_off = static_cast<uint32_t>(t.size());
+            const size_t pad = (4u - (t.size() & 3u)) & 3u;
+            if (!c2.empty() && t.size() + pad + c2.size() <= max_words && ((t.size() + pad) >> 2) <= 0xFFFFu) {
+                for (size_t z = 0; z < pad; z++) t.push_back(0u);
+                j2_off = static_cast<uint32_t>(t.size() >> 2);
                 t.insert(t.end(), c2.begin(), c2.end());
             }
             t[dir + 7] = j1_offs[k] | (j2_off << 16);
@@ -141,9 +151,14 @@ std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
     return t;
 }
 
-inline void face_vec_mask(uint8_t fmask, uint32_t& m0, uint32_t& m1) {
-    m0 = ((fmask & 1u) ? 0x0000FFFFu : 0u) | ((fmask & 2u) ? 0xFFFF0000u : 0u);
-    m1 = ((fmask & 4u) ? 0x0000FFFFu : 0u) | ((fmask & 8u) ? 0xFFFF0000u : 0u);
+inline void face_vec_mask(uint16_t smask, uint32_t& m0, uint32_t& m1) {
+    uint32_t w0 = 0u, w1 = 0u;
+    for (uint32_t s = 0; s < 8u; s++) {
+        if (smask & (1u << s)) w0 |= (0xFu << (s * 4u));
+        if (smask & (1u << (s + 8u))) w1 |= (0xFu << (s * 4u));
+    }
+    m0 = w0;
+    m1 = w1;
 }
 
 // Encode one (tile, triangle) record at word offset `at` of `w`. `shaded`: the frame has shader triangles, so every record
@@ -742,31 +757,31 @@ DeviceFrame TensixRenderer::render_impl(
         }
     };
 
-    auto plan_face_mask = [&](size_t c, size_t ti) -> uint8_t {
+    auto plan_face_mask = [&](size_t c, size_t ti) -> uint16_t {
         if (ti < plan[c].face_masks.size()) {
-            const uint8_t fm = plan[c].face_masks[ti] & 0xFu;
+            const uint16_t fm = plan[c].face_masks[ti];
             if (fm != 0u) return fm;
         }
-        return 0xFu;
+        return 0xFFFFu;
     };
 
-    // For sub-tile face-split jobs (face_mask != 0xF), filter triangles to those actually intersecting
-    // the assigned 16x16 face(s) in parallel across host threads before sizing DRAM pages.
+    // For sub-tile strip-split jobs (strip_mask != 0xFFFF), filter triangles to those intersecting
+    // the assigned 16x4 strip(s) in parallel across host threads before sizing DRAM pages.
     struct FilteredTile {
         std::vector<BinEntry> entries;
         std::vector<VectorClasses> vcs;
     };
     struct SubJobRef {
         int tx, ty;
-        uint8_t fmask;
+        uint16_t fmask;
     };
     std::vector<std::vector<int>> sub_map(plan.size());
     std::vector<SubJobRef> sub_refs;
     for (size_t c = 0; c < plan.size(); c++) {
         sub_map[c].assign(plan[c].tiles.size(), -1);
         for (size_t ti = 0; ti < plan[c].tiles.size(); ti++) {
-            const uint8_t fm = plan_face_mask(c, ti);
-            if (fm != 0xFu) {
+            const uint16_t fm = plan_face_mask(c, ti);
+            if (fm != 0xFFFFu) {
                 sub_map[c][ti] = static_cast<int>(sub_refs.size());
                 sub_refs.push_back({plan[c].tiles[ti].first, plan[c].tiles[ti].second, fm});
             }
@@ -782,10 +797,18 @@ DeviceFrame TensixRenderer::render_impl(
             FilteredTile& ft = filtered_tiles[si];
             ft.entries.reserve(raw_entries.size());
             ft.vcs.reserve(raw_entries.size());
-            const int32_t mx = (sr.tx * 32 + 16) * 16;
-            const int32_t my = (sr.ty * 32 + 16) * 16;
-            const bool want_l = (sr.fmask & 0x5u) != 0u, want_r = (sr.fmask & 0xAu) != 0u;
-            const bool want_t = (sr.fmask & 0x3u) != 0u, want_b = (sr.fmask & 0xCu) != 0u;
+            // Compute exact subpixel bounding box [bx0, bx1) x [by0, by1) of all active strips in sr.fmask!
+            const int32_t tx0 = sr.tx * 32 * 16;
+            const int32_t ty0 = sr.ty * 32 * 16;
+            const bool want_l = (sr.fmask & 0x0F0Fu) != 0u, want_r = (sr.fmask & 0xF0F0u) != 0u;
+            const int32_t bx0 = want_l ? tx0 : (tx0 + 16 * 16);
+            const int32_t bx1 = want_r ? (tx0 + 32 * 16) : (tx0 + 16 * 16);
+            const uint32_t row_bands = ((sr.fmask & 0xFu) | ((sr.fmask >> 4) & 0xFu)) |
+                                       ((((sr.fmask >> 8) & 0xFu) | ((sr.fmask >> 12) & 0xFu)) << 4);
+            const int32_t b_lo = __builtin_ctz(row_bands);
+            const int32_t b_hi = 31 - __builtin_clz(row_bands);
+            const int32_t by0 = ty0 + b_lo * 4 * 16;
+            const int32_t by1 = ty0 + (b_hi + 1) * 4 * 16;
             for (const BinEntry& e : raw_entries) {
                 const SetupTriangle& tri = setup.tris[e.tri];
                 if (e.coverage != TileCoverage::Full) {
@@ -793,8 +816,7 @@ DeviceFrame TensixRenderer::render_impl(
                     const int32_t xmax = std::max({tri.x[0], tri.x[1], tri.x[2]});
                     const int32_t ymin = std::min({tri.y[0], tri.y[1], tri.y[2]});
                     const int32_t ymax = std::max({tri.y[0], tri.y[1], tri.y[2]});
-                    if ((!want_l && xmax < mx) || (!want_r && xmin >= mx) ||
-                        (!want_t && ymax < my) || (!want_b && ymin >= my))
+                    if (xmax < bx0 || xmin >= bx1 || ymax < by0 || ymin >= by1)
                         continue;
                 }
                 VectorClasses vc = classify_vectors(tri, sr.tx, sr.ty, e.coverage);
@@ -849,7 +871,7 @@ DeviceFrame TensixRenderer::render_impl(
         std::vector<uint32_t> position;
         for (size_t ti = 0; ti < plan[c].tiles.size(); ti++) {
             const auto [tx, ty] = plan[c].tiles[ti];
-            const uint8_t fm = plan_face_mask(c, ti);
+            const uint16_t fm = plan_face_mask(c, ti);
             const int si = sub_map[c][ti];
             if (preload_depth) {
                 pack_preload_depth_tile(&words[base], static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
@@ -974,7 +996,7 @@ DeviceFrame TensixRenderer::render_impl(
                 break;
             }
         }
-        if (any_keyed) {
+        if (any_keyed || tex_gddr_mode_) {
             // Hybrid Persistent + Ephemeral GDDR6 Texture Pool (80 MiB: 64 MiB persistent static cache
             // for cache_key != 0 + 16 MiB ephemeral scratch tail for dynamic cache_key == 0 render targets).
             // Dynamic textures NEVER evict or invalidate persistent static textures across cameras/passes!
@@ -1460,7 +1482,7 @@ DeviceFrame TensixRenderer::render_impl(
     struct Job {
         uint32_t block;
         int tx, ty;
-        uint8_t face_mask;
+        uint16_t face_mask;
     };
     std::vector<Job> jobs;
     jobs.reserve(blocks_total);
@@ -1476,7 +1498,7 @@ DeviceFrame TensixRenderer::render_impl(
     auto decode = [&](const Job& job) {
         const uint32_t block = job.block;
         const int tx = job.tx, ty = job.ty;
-        const uint8_t fmask = job.face_mask;
+        const uint16_t fmask = job.face_mask;
         uint32_t rank = 0;
         if (opt.direct != nullptr) {
             const DirectOutput& dout = *opt.direct;
@@ -1500,13 +1522,15 @@ DeviceFrame TensixRenderer::render_impl(
                             return static_cast<uint32_t>(std::floor(v * mx + 0.5f));
                         };
                         for (uint32_t face = 0; face < 4; face++) {
-                            if ((fmask & (1u << face)) == 0u) continue;
+                            const uint32_t fm = (fmask >> (face * 4u)) & 0xFu;
+                            if (fm == 0u) continue;
                             const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
                             if (px >= fw) continue;
                             const uint32_t count = std::min(16u, fw - px);
                             const uint32_t py0 = static_cast<uint32_t>(ty) * 32u + (face >> 1) * 16u;
                             const uint32_t rmax = py0 < fh ? std::min(16u, fh - py0) : 0u;
                             for (uint32_t r = 0; r < rmax; r++) {
+                                if ((fm & (1u << (r >> 2))) == 0u) continue;
                                 const uint32_t* src_rg = tile + face * 256u + r * 16u;
                                 const uint32_t* src_ba = tile_ba + face * 256u + r * 16u;
                                 const uint32_t dy = dout.flip_y ? (fh - 1u - (py0 + r)) : (py0 + r);
@@ -1555,13 +1579,15 @@ DeviceFrame TensixRenderer::render_impl(
                         }
                     } else {
                         for (uint32_t face = 0; face < 4; face++) {
-                            if ((fmask & (1u << face)) == 0u) continue;
+                            const uint32_t fm = (fmask >> (face * 4u)) & 0xFu;
+                            if (fm == 0u) continue;
                             const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
                             if (px >= fw) continue;
                             const uint32_t count = std::min(16u, fw - px);
                             const uint32_t py0 = static_cast<uint32_t>(ty) * 32u + (face >> 1) * 16u;
                             const uint32_t rmax = py0 < fh ? std::min(16u, fh - py0) : 0u;
                             for (uint32_t r = 0; r < rmax; r++) {
+                                if ((fm & (1u << (r >> 2))) == 0u) continue;
                                 const uint32_t* src = tile + face * 256u + r * 16u;
                                 const uint32_t dy = dout.flip_y ? (fh - 1u - (py0 + r)) : (py0 + r);
                                 uint8_t* dst = dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride + static_cast<size_t>(px) * 4u;
@@ -1583,13 +1609,15 @@ DeviceFrame TensixRenderer::render_impl(
                     }
                 } else if (bit == 1 && dout.depth != nullptr) {
                     for (uint32_t face = 0; face < 4; face++) {
-                        if ((fmask & (1u << face)) == 0u) continue;
+                        const uint32_t fm = (fmask >> (face * 4u)) & 0xFu;
+                        if (fm == 0u) continue;
                         const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
                         if (px >= fw) continue;
                         const uint32_t count = std::min(16u, fw - px);
                         const uint32_t py0 = static_cast<uint32_t>(ty) * 32u + (face >> 1) * 16u;
                         const uint32_t rmax = py0 < fh ? std::min(16u, fh - py0) : 0u;
                         for (uint32_t r = 0; r < rmax; r++) {
+                            if ((fm & (1u << (r >> 2))) == 0u) continue;
                             const float* src = reinterpret_cast<const float*>(tile + face * 256u + r * 16u);
                             const uint32_t dy = dout.flip_y ? (fh - 1u - (py0 + r)) : (py0 + r);
                             uint8_t* row = dout.depth + static_cast<size_t>(dy) * dout.depth_stride;
@@ -1631,8 +1659,10 @@ DeviceFrame TensixRenderer::render_impl(
             }
             const uint32_t* tile = &raw[(static_cast<size_t>(block) * planes + rank++) * kTileWords];
             for (uint32_t face = 0; face < 4; face++) {
-                if ((fmask & (1u << face)) == 0u) continue;
+                const uint32_t fm = (fmask >> (face * 4u)) & 0xFu;
+                if (fm == 0u) continue;
                 for (uint32_t r = 0; r < 16; r++) {
+                    if ((fm & (1u << (r >> 2))) == 0u) continue;
                     const uint32_t* src = tile + face * 256 + r * 16;
                     const size_t idx = fb.index(tx * 32 + (face & 1) * 16, ty * 32 + (face >> 1) * 16 + r);
                     if (bit == 0) {

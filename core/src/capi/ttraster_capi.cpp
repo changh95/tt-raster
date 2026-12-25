@@ -326,13 +326,13 @@ uint32_t ttr_frame_shader(ttr_context* ctx, const ttr_shader_desc* desc) {
         p.num_regs = desc->num_regs;
         p.out_reg = desc->out_reg;
         p.fragcoord_reg = desc->fragcoord_reg;
+        for (size_t k = 0; k < ctx->frame.shaders.size(); k++) {
+            if (same_program(ctx->frame.shaders[k], p)) return static_cast<uint32_t>(k + 1);
+        }
         const std::string err = ttr::validate_shader(p);
         if (!err.empty()) {
             g_error = "invalid shader: " + err;
             return 0;
-        }
-        for (size_t k = 0; k < ctx->frame.shaders.size(); k++) {
-            if (same_program(ctx->frame.shaders[k], p)) return static_cast<uint32_t>(k + 1);
         }
         // The device's program table (raster_layout.h): a header word, a directory entry per program, code and constants.
         const size_t words = ctx->table_words == 0 ? ttr::layout::kTabDirectory : ctx->table_words;
@@ -621,6 +621,9 @@ int ttr_frame_end_depth(
     } catch (const std::exception& e) {
         g_error = e.what();
         return -1;
+    } catch (...) {
+        g_error = "unknown C++ exception";
+        return -1;
     }
 }
 
@@ -670,6 +673,9 @@ int ttr_frame_end_ex(ttr_context* ctx, uint8_t* rgba, uint32_t stride_bytes, uin
     } catch (const std::exception& e) {
         g_error = e.what();
         return -1;
+    } catch (...) {
+        g_error = "unknown C++ exception";
+        return -1;
     }
 }
 
@@ -689,6 +695,9 @@ int ttr_frame_depth(ttr_context* ctx, float* depth, int flip_y) {
         return 0;
     } catch (const std::exception& e) {
         g_error = e.what();
+        return -1;
+    } catch (...) {
+        g_error = "unknown C++ exception";
         return -1;
     }
 }

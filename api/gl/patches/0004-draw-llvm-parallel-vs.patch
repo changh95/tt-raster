@@ -1,5 +1,5 @@
 diff --git a/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c b/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
-index 5c901e9..76b1d80 100644
+index 5c901e9..af36389 100644
 --- a/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
 +++ b/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
 @@ -39,6 +39,162 @@
@@ -184,15 +184,15 @@ index 5c901e9..76b1d80 100644
 -                                                elts,
 -                                                draw->pt.user.drawid,
 -                                                draw->pt.user.viewid);
-+      /* Run vertex fetch shader (parallelized across CPU cores for pure VS batches >= 128 verts) */
++      /* Run vertex fetch shader (parallelized across CPU cores for pure VS batches >= 48 verts) */
 +      pthread_once(&g_ttr_vs_pool.init_once, ttr_vs_pool_init);
 +      const unsigned vw = MAX2(lp_native_vector_width / 32u, 1u);
 +      const bool can_par = g_ttr_vs_pool.n_threads > 1u &&
-+                           fetch_info->count >= 128u &&
++                           fetch_info->count >= 48u &&
 +                           !draw->vs.vertex_shader->info.writes_memory &&
 +                           fpme->current_variant->key.nr_images == 0u;
 +      if (can_par && pthread_mutex_trylock(&g_ttr_vs_pool.busy_mu) == 0) {
-+         unsigned active = MIN2(g_ttr_vs_pool.n_threads, (fetch_info->count + 63u) / 64u);
++         unsigned active = MIN2(g_ttr_vs_pool.n_threads, (fetch_info->count + 23u) / 24u);
 +         if (active < 2u) active = 2u;
 +         g_ttr_vs_pool.job.fn = fpme->current_variant->jit_func;
 +         g_ttr_vs_pool.job.ctx = &fpme->llvm->vs_jit_context;

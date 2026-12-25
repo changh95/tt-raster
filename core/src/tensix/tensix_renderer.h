@@ -33,7 +33,7 @@ namespace ttr {
 struct CorePlan {
     tt::tt_metal::CoreCoord core;                      // logical worker core
     std::vector<std::pair<int, int>> tiles;            // (tx, ty)
-    std::vector<uint8_t> face_masks;                   // optional per-tile 4-bit 16x16 face mask (empty -> 0xF all faces)
+    std::vector<uint16_t> face_masks;                  // optional per-tile 16-bit 16x4 strip mask (empty -> 0xFFFF all strips)
 };
 
 struct DeviceOptions {
