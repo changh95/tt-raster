@@ -867,6 +867,31 @@ __attribute__((noinline)) inline void sh_mip_lerp_ch_scalar(uint32_t d_ch, float
     }
 }
 
+__attribute__((noinline)) inline void sh_mip_lerp_rgb_scalar(uint32_t d, float frac_val, bool sat) {
+    sfpi::vFloat f = frac_val;
+    {
+        sfpi::vFloat c0 = sfpi::dst_reg[kRegBase + kTmpA];
+        sfpi::vFloat c1 = sfpi::dst_reg[d + 0];
+        sfpi::vFloat r = (c1 - c0) * f + c0;
+        if (sat) r = sh_sat(r);
+        sfpi::dst_reg[d + 0] = r;
+    }
+    {
+        sfpi::vFloat c0 = sfpi::dst_reg[kRegBase + kTmpB];
+        sfpi::vFloat c1 = sfpi::dst_reg[d + 1];
+        sfpi::vFloat r = (c1 - c0) * f + c0;
+        if (sat) r = sh_sat(r);
+        sfpi::dst_reg[d + 1] = r;
+    }
+    {
+        sfpi::vFloat c0 = sfpi::dst_reg[kRegBase + kTmpC];
+        sfpi::vFloat c1 = sfpi::dst_reg[d + 2];
+        sfpi::vFloat r = (c1 - c0) * f + c0;
+        if (sat) r = sh_sat(r);
+        sfpi::dst_reg[d + 2] = r;
+    }
+}
+
 // Fast per-vector uniform-mip sampling (Nearest-mip & Trilinear, TXL / TXB / implicit screen-space dFdx/dFdy).
 // A 32-lane SFPU vector covers one 4x8 pixel block, so a single representative-quad LOD + uniform (m0, m1)
 // pair avoids 6-8x multi-mip scatter/gather loops and ~30 tensix_sync() stalls while preserving smooth trilinear!
@@ -968,34 +993,38 @@ __attribute__((noinline)) inline void sh_tex2d_mip_slow(
         return;
     }
 
-    // 3. True trilinear (exactly 2 gathers: m0 and m1, blended by scalar frac).
+    // 3. True trilinear (exactly 2 gathers: m0 and m1, blended by scalar frac; sparse-masked Dest MMIO + batched RGB blend).
     uint32_t* uw_buf = reinterpret_cast<uint32_t*>(s.tex_mbx + (kTexMbxUvScratch + 0u) * 4u);
     uint32_t* vw_buf = reinterpret_cast<uint32_t*>(s.tex_mbx + (kTexMbxUvScratch + 32u) * 4u);
     uint32_t* c0_buf = reinterpret_cast<uint32_t*>(s.tex_mbx + (kTexMbxMipScratch + 0u) * 4u);
     ckernel::tensix_sync();
-    sh_dest_read_vec32(kRegBase + kTmpA + s.vec_idx, uw_buf);
-    sh_dest_read_vec32(kRegBase + kTmpB + s.vec_idx, vw_buf);
+    sh_dest_read_vec32_masked(kRegBase + kTmpA + s.vec_idx, uw_buf, s.active_mask);
+    sh_dest_read_vec32_masked(kRegBase + kTmpB + s.vec_idx, vw_buf, s.active_mask);
 
     uint32_t lw0 = W0, lh0 = H0;
     get_mip_wh(m0, lw0, lh0);
     sh_tex_sample_mip_core(s, d, sampler, m0, filt, is_srgb, lw0, lh0, false);
     ckernel::tensix_sync();
     for (uint32_t ch = 0; ch < 4u; ch++) {
-        sh_dest_read_vec32(d + ch + s.vec_idx, c0_buf + ch * 32u);
+        sh_dest_read_vec32_masked(d + ch + s.vec_idx, c0_buf + ch * 32u, s.active_mask);
     }
 
     uint32_t lw1 = W0, lh1 = H0;
     get_mip_wh(m1, lw1, lh1);
-    sh_dest_write_vec32(kRegBase + kTmpA + s.vec_idx, uw_buf);
-    sh_dest_write_vec32(kRegBase + kTmpB + s.vec_idx, vw_buf);
+    sh_dest_write_vec32_masked(kRegBase + kTmpA + s.vec_idx, uw_buf, s.active_mask);
+    sh_dest_write_vec32_masked(kRegBase + kTmpB + s.vec_idx, vw_buf, s.active_mask);
     ckernel::tensix_sync();
     sh_tex_sample_mip_core(s, d, sampler, m1, filt, is_srgb, lw1, lh1, false);
     ckernel::tensix_sync();
-    for (uint32_t ch = 0; ch < 4u; ch++) {
-        sh_dest_write_vec32(kRegBase + kTmpA + s.vec_idx, c0_buf + ch * 32u);
-        ckernel::tensix_sync();
-        sh_mip_lerp_ch_scalar(d + ch, frac, sat);
-    }
+    sh_dest_write_vec32_masked(kRegBase + kTmpA + s.vec_idx, c0_buf + 0u * 32u, s.active_mask);
+    sh_dest_write_vec32_masked(kRegBase + kTmpB + s.vec_idx, c0_buf + 1u * 32u, s.active_mask);
+    sh_dest_write_vec32_masked(kRegBase + kTmpC + s.vec_idx, c0_buf + 2u * 32u, s.active_mask);
+    ckernel::tensix_sync();
+    sh_mip_lerp_rgb_scalar(d, frac, sat);
+    ckernel::tensix_sync();
+    sh_dest_write_vec32_masked(kRegBase + kTmpA + s.vec_idx, c0_buf + 3u * 32u, s.active_mask);
+    ckernel::tensix_sync();
+    sh_mip_lerp_ch_scalar(d + 3u, frac, sat);
 }
 
 // Software Texture Unit (Workstream 2 + Wave 2B Mipmaps): fast path for non-mipmapped textures
@@ -1140,9 +1169,9 @@ __attribute__((always_inline)) inline void sh_run(const ShTri& s) {
                 const uint32_t fl = instr_flags(w0);
                 const uint32_t tex_mode = (fl & kFlagTexShadow) ? 3u : (fl & kFlagTexLod) ? 1u : (fl & kFlagTexBias) ? 2u : 0u;
                 if (tex_mode != 0u) {
-                    sfpi::dst_reg[kRegBase + kTmpC] = sh_src(in[3] >> 4, s.consts);
+                    sfpi::dst_reg[kRegBase + kTmpC] = sh_src(tex_lod_operand(in[3]), s.consts);
                 }
-                sh_tex2d(s, instr_dst(w0), a, b, in[3] & 0xFu, (fl & kFlagSat) != 0u, tex_mode);
+                sh_tex2d(s, instr_dst(w0), a, b, tex_sampler_id(in[3]), (fl & kFlagSat) != 0u, tex_mode);
                 continue;
             }
             case kOpDdx:
@@ -1202,9 +1231,9 @@ __attribute__((noinline)) inline void sh_jit_helper_dispatch(
         case 7u: {
             sfpi::vFloat u = sfpi::dst_reg[kRegBase + kTmpA];
             sfpi::vFloat v = sfpi::dst_reg[kRegBase + kTmpB];
-            const uint32_t samp = (op_arg >> 8) & 0xFu;
-            const uint32_t tex_mode = (op_arg >> 12) & 0x3u;
-            sh_tex2d(*s, dst_row, u, v, samp, (op_arg >> 16) != 0u, tex_mode);
+            const uint32_t samp = (op_arg >> 8) & 0xFFu;
+            const uint32_t tex_mode = (op_arg >> 16) & 0x3u;
+            sh_tex2d(*s, dst_row, u, v, samp, (op_arg >> 20) != 0u, tex_mode);
             break;
         }
         case 8u: sh_deriv_vec(dst_row, src_row, s->vec_idx, 0u); break;
@@ -1700,6 +1729,17 @@ __attribute__((always_inline)) inline void sh_vis_depth(
 #undef VIS_WRITE_HIT
 }
 
+__attribute__((always_inline)) inline void sh_dst_skip_8() {
+    sfpi::dst_reg += 3;
+    sfpi::dst_reg += 3;
+    sfpi::dst_reg += 2;
+}
+
+__attribute__((always_inline)) inline void sh_dst_skip_16() {
+    sh_dst_skip_8();
+    sh_dst_skip_8();
+}
+
 inline void raster_vis_shader(const volatile float* rec, float vis_tag) {
     using namespace ttr::layout;
     const volatile uint32_t* u = reinterpret_cast<const volatile uint32_t*>(rec);
@@ -1714,36 +1754,55 @@ inline void raster_vis_shader(const volatile float* rec, float vis_tag) {
     const float zc = rec[9], zx = rec[10], zy = rec[11];
     const volatile uint32_t* classes = u + kVecClass;
     for (uint32_t half = 0; half < 2; half++) {
-        uint32_t bits = classes[half];
-        for (uint32_t i = 0; i < 16; i++) {
-            const uint32_t cls = bits & 3u;
-            bits >>= 2;
-            if (cls == 2u) {
-                if (depth_func == 2u && !depth_write) {
-                    if (!no_color_write) { sfpi::dst_reg[kSlotId * kVectors] = vis_tag; }
-                } else {
-                    sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
-                    sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
-                    sh_vis_depth(depth_func, depth_write, no_color_write, zc, zx, zy, vis_tag, dx, dy);
+        const uint32_t hbits = classes[half];
+        if (hbits == 0u) {
+            sh_dst_skip_16();
+            continue;
+        }
+        for (uint32_t face = 0; face < 2; face++) {
+            uint32_t fbits = (hbits >> (face * 16u)) & 0xFFFFu;
+            if (fbits == 0u) {
+                sh_dst_skip_8();
+                continue;
+            }
+            for (uint32_t p = 0; p < 4; p++) {
+                uint32_t pbits = fbits & 0xFu;
+                fbits >>= 4;
+                if (pbits == 0u) {
+                    sfpi::dst_reg += 2;
+                    continue;
                 }
-            } else if (cls == 1u) {
-                sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
-                sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
-                sfpi::vFloat e0 = a0 * dx + (b0 * dy + c0);
-                v_if (e0 >= 0.0f) {
-                    sfpi::vFloat e1 = a1 * dx + (b1 * dy + c1);
-                    v_if (e1 >= 0.0f) {
-                        sfpi::vFloat e2 = a2 * dx + (b2 * dy + c2);
-                        v_if (e2 >= 0.0f) {
+                for (uint32_t lane = 0; lane < 2; lane++) {
+                    const uint32_t cls = pbits & 3u;
+                    pbits >>= 2;
+                    if (cls == 2u) {
+                        if (depth_func == 2u && !depth_write) {
+                            if (!no_color_write) { sfpi::dst_reg[kSlotId * kVectors] = vis_tag; }
+                        } else {
+                            sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
+                            sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
                             sh_vis_depth(depth_func, depth_write, no_color_write, zc, zx, zy, vis_tag, dx, dy);
+                        }
+                    } else if (cls == 1u) {
+                        sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
+                        sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
+                        sfpi::vFloat e0 = a0 * dx + (b0 * dy + c0);
+                        v_if (e0 >= 0.0f) {
+                            sfpi::vFloat e1 = a1 * dx + (b1 * dy + c1);
+                            v_if (e1 >= 0.0f) {
+                                sfpi::vFloat e2 = a2 * dx + (b2 * dy + c2);
+                                v_if (e2 >= 0.0f) {
+                                    sh_vis_depth(depth_func, depth_write, no_color_write, zc, zx, zy, vis_tag, dx, dy);
+                                }
+                                v_endif;
+                            }
+                            v_endif;
                         }
                         v_endif;
                     }
-                    v_endif;
+                    sfpi::dst_reg++;
                 }
-                v_endif;
             }
-            sfpi::dst_reg++;
         }
     }
 }
@@ -1766,76 +1825,92 @@ inline void raster_triangle_shader(
     const bool use_pair = sh_has_pair(s.prog) || (s.jit_x2_fn != nullptr);
     const volatile uint32_t* classes = reinterpret_cast<const volatile uint32_t*>(rec) + ttr::layout::kVecClass;
     for (uint32_t half = 0; half < 2; half++) {
-        uint32_t bits = classes[half];
-        uint32_t vm = vis_mask >> (half * 16u);
-        for (uint32_t p = 0; p < 8; p++) {
-            const uint32_t cls0 = bits & 3u;
-            const uint32_t cls1 = (bits >> 2) & 3u;
-            bits >>= 4;
-            const uint32_t vm0 = vm & 1u;
-            const uint32_t vm1 = (vm >> 1) & 1u;
-            vm >>= 2;
-            const bool active0 = vis_mask != 0u ? (vm0 != 0u) : (cls0 != 0u);
-            const bool active1 = vis_mask != 0u ? (vm1 != 0u) : (cls1 != 0u);
-            if (use_pair && active0 && active1) {
-                s.vec_idx = half * 16u + p * 2u;
-                if (vis_mask != 0u) {
-                    sfpi::dst_reg[kRegBase + kPairKill0] = -1.0f;
-                    sfpi::vFloat c0 = sfpi::dst_reg[kSlotId * kVectors + 0];
-                    v_if (c0 == vis_tag) { sfpi::dst_reg[kRegBase + kPairKill0] = 0.0f; }
-                    v_endif;
-                    sfpi::dst_reg[kRegBase + kPairKill1] = -1.0f;
-                    sfpi::vFloat c1 = sfpi::dst_reg[kSlotId * kVectors + 1];
-                    v_if (c1 == vis_tag) { sfpi::dst_reg[kRegBase + kPairKill1] = 0.0f; }
-                    v_endif;
-                } else {
-                    if (cls0 == 1u) sh_active_partial_at<0, kPairKill0>(s);
-                    else sh_active_full_at<0, kPairKill0>(s);
-                    if (cls1 == 1u) sh_active_partial_at<1, kPairKill1>(s);
-                    else sh_active_full_at<1, kPairKill1>(s);
-                }
-                sh_shade_pair(s);
-                sfpi::dst_reg++;
-                sfpi::dst_reg++;
+        const uint32_t hbits = classes[half];
+        const uint32_t hvm = (vis_mask >> (half * 16u)) & 0xFFFFu;
+        if ((vis_mask != 0u && hvm == 0u) || (vis_mask == 0u && hbits == 0u)) {
+            sh_dst_skip_16();
+            continue;
+        }
+        for (uint32_t face = 0; face < 2; face++) {
+            uint32_t bits = (hbits >> (face * 16u)) & 0xFFFFu;
+            uint32_t vm = (hvm >> (face * 8u)) & 0xFFu;
+            if ((vis_mask != 0u && vm == 0u) || (vis_mask == 0u && bits == 0u)) {
+                sh_dst_skip_8();
                 continue;
             }
-            const uint32_t cls_arr[2] = {cls0, cls1};
-            const bool act_arr[2] = {active0, active1};
-            for (uint32_t lane = 0; lane < 2; lane++) {
-                if (act_arr[lane]) {
-                    s.vec_idx = half * 16u + p * 2u + lane;
-                    s.active_mask = 0xFFFFFFFFu;
-                    if (vis_mask != 0u) {
-                        sfpi::dst_reg[kRegBase + kKillReg] = -1.0f;
-                        sfpi::vFloat cur = sfpi::dst_reg[kSlotId * kVectors];
-                        v_if (cur == vis_tag) { sfpi::dst_reg[kRegBase + kKillReg] = 0.0f; }
-                        v_endif;
-                    } else if (cls_arr[lane] == 1u) {
-                        sh_active_partial(s);
-                    } else {
-                        sh_active_full(s);
-                    }
-#ifdef RASTER_TEXTURES
-                    // Build 32-bit active lane mask from kKillReg sign bits: skips completely-occluded Pass 3
-                    // vectors AND stops NCRISC writer.cpp from gathering GDDR6 texels for dead/extrapolated pixels!
-                    if (vis_mask != 0u || cls_arr[lane] == 1u || s.depth_func != 2u) {
-                        uint32_t kbuf[32];
-                        ckernel::tensix_sync();
-                        sh_dest_read_vec32(kRegBase + kKillReg + s.vec_idx, kbuf);
-                        uint32_t am = 0u;
-                        for (uint32_t bi = 0; bi < 32u; bi++) {
-                            if ((kbuf[bi] & 0x80000000u) == 0u) am |= (1u << bi);
-                        }
-                        if (am == 0u) {
-                            sfpi::dst_reg++;
-                            continue;
-                        }
-                        s.active_mask = am;
-                    }
-#endif
-                    sh_shade(s);   // the only single-vector call site
+            for (uint32_t fp = 0; fp < 4; fp++) {
+                const uint32_t p = face * 4u + fp;
+                const uint32_t cls0 = bits & 3u;
+                const uint32_t cls1 = (bits >> 2) & 3u;
+                bits >>= 4;
+                const uint32_t vm0 = vm & 1u;
+                const uint32_t vm1 = (vm >> 1) & 1u;
+                vm >>= 2;
+                const bool active0 = vis_mask != 0u ? (vm0 != 0u) : (cls0 != 0u);
+                const bool active1 = vis_mask != 0u ? (vm1 != 0u) : (cls1 != 0u);
+                if (!active0 && !active1) {
+                    sfpi::dst_reg += 2;
+                    continue;
                 }
-                sfpi::dst_reg++;
+                if (use_pair && active0 && active1) {
+                    s.vec_idx = half * 16u + p * 2u;
+                    if (vis_mask != 0u) {
+                        sfpi::dst_reg[kRegBase + kPairKill0] = -1.0f;
+                        sfpi::vFloat c0 = sfpi::dst_reg[kSlotId * kVectors + 0];
+                        v_if (c0 == vis_tag) { sfpi::dst_reg[kRegBase + kPairKill0] = 0.0f; }
+                        v_endif;
+                        sfpi::dst_reg[kRegBase + kPairKill1] = -1.0f;
+                        sfpi::vFloat c1 = sfpi::dst_reg[kSlotId * kVectors + 1];
+                        v_if (c1 == vis_tag) { sfpi::dst_reg[kRegBase + kPairKill1] = 0.0f; }
+                        v_endif;
+                    } else {
+                        if (cls0 == 1u) sh_active_partial_at<0, kPairKill0>(s);
+                        else sh_active_full_at<0, kPairKill0>(s);
+                        if (cls1 == 1u) sh_active_partial_at<1, kPairKill1>(s);
+                        else sh_active_full_at<1, kPairKill1>(s);
+                    }
+                    sh_shade_pair(s);
+                    sfpi::dst_reg += 2;
+                    continue;
+                }
+                const uint32_t cls_arr[2] = {cls0, cls1};
+                const bool act_arr[2] = {active0, active1};
+                for (uint32_t lane = 0; lane < 2; lane++) {
+                    if (act_arr[lane]) {
+                        s.vec_idx = half * 16u + p * 2u + lane;
+                        s.active_mask = 0xFFFFFFFFu;
+                        if (vis_mask != 0u) {
+                            sfpi::dst_reg[kRegBase + kKillReg] = -1.0f;
+                            sfpi::vFloat cur = sfpi::dst_reg[kSlotId * kVectors];
+                            v_if (cur == vis_tag) { sfpi::dst_reg[kRegBase + kKillReg] = 0.0f; }
+                            v_endif;
+                        } else if (cls_arr[lane] == 1u) {
+                            sh_active_partial(s);
+                        } else {
+                            sh_active_full(s);
+                        }
+#ifdef RASTER_TEXTURES
+                        // Build 32-bit active lane mask from kKillReg sign bits: skips completely-occluded Pass 3
+                        // vectors AND stops NCRISC writer.cpp from gathering GDDR6 texels for dead/extrapolated pixels!
+                        if (vis_mask != 0u || cls_arr[lane] == 1u || s.depth_func != 2u) {
+                            uint32_t kbuf[32];
+                            ckernel::tensix_sync();
+                            sh_dest_read_vec32(kRegBase + kKillReg + s.vec_idx, kbuf);
+                            uint32_t am = 0u;
+                            for (uint32_t bi = 0; bi < 32u; bi++) {
+                                if ((kbuf[bi] & 0x80000000u) == 0u) am |= (1u << bi);
+                            }
+                            if (am == 0u) {
+                                sfpi::dst_reg++;
+                                continue;
+                            }
+                            s.active_mask = am;
+                        }
+#endif
+                        sh_shade(s);   // the only single-vector call site
+                    }
+                    sfpi::dst_reg++;
+                }
             }
         }
     }

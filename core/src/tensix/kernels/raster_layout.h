@@ -92,6 +92,7 @@ constexpr uint32_t kHdrCx = 4;      // shader frames: centre of the tile in wind
 constexpr uint32_t kHdrCy = 5;
 constexpr uint32_t kHdrVisCount = 6;   // shader frames: leading opaque non-blend non-kill records for chunked 2-pass L1 visibility buffer (0: off)
 constexpr uint32_t kHdrVisPages = 7;   // total pages spanned by those kHdrVisCount records (streamed in <= kVisMaxPages chunks)
+constexpr uint32_t kHdrFaceMask = 8;   // 4-bit active 16x16 face mask (bits 0..3 = TL, TR, BL, BR; 0 = all 4 faces 0xF)
 constexpr uint32_t kVisMaxPages = 64;  // 256 KiB L1 scratch per chunk for tile records in visibility-buffer pass
 constexpr uint32_t kVisMaxRecords = 2048;
 
@@ -104,25 +105,26 @@ constexpr uint32_t kVisMaxRecords = 2048;
 //     words   4..35:  coords[32] = packed (iy0 << 16) | ix0 (bilinear: +1 biased so 0 means -1)
 //     words  36..163: taps[128]  = nearest: taps[0..31]; bilinear: c00[0..31], c10[0..31], c01[0..31], c11[0..31]
 //     words 256..383: TexDesc[16] copied from tex_buf_ page 0 at startup (readable by both NCRISC and TRISC1).
-constexpr uint32_t kTexMaxSamplers = 16;
+constexpr uint32_t kTexMaxSamplers = 24;
 constexpr uint32_t kTexMaxMips = 12;
 constexpr uint32_t kTexDescWords = 8;
 constexpr uint32_t kTexCacheSlots = 128;  // 128 * 4 KiB = 512 KiB/core = 60 MiB chip-wide L1 software texture cache
-// Page 0 of tex_buf_ (1024 uint32 words):
-//   0..127:   TexDesc[16] (8 words each)
-//   128..175: TexLodParams[16] (3 float words each: lod_bias, min_lod, max_lod)
-//   192..575: MipTable[16][12] (2 words each: base_page, width | (height << 12) | (tiles_x << 24))
-constexpr uint32_t kTexPageLodParams = 128;
-constexpr uint32_t kTexPageMips = 192;
-// Mailbox cb_tex_mbx (1024 uint32 words):
+// Page 0 of tex_buf_ (1024 uint32 words = 4 KiB):
+//   0..191:   TexDesc[24] (8 words each)
+//   192..263: TexLodParams[24] (3 float words each: lod_bias, min_lod, max_lod)
+//   264..839: MipTable[24][12] (2 words each: base_page, width | (height << 12) | (tiles_x << 24))
+constexpr uint32_t kTexPageLodParams = 192;
+constexpr uint32_t kTexPageMips = 264;
+// Mailbox cb_tex_mbx (2 pages = 2048 uint32 words = 8 KiB):
 //   0..3:     cmd, sampler, filter, mip_level
 //   4..35:    coords[32]
 //   36..163:  taps[128]
 //   164..227: uv scratch (uw[32], vw[32])
-//   256..383: TexDesc[16]
-//   384..431: TexLodParams[16]
-//   448..831: MipTable[16][12]
-//   832..1023: mipmap scratch (c0[4*32], frac_lod[32], tmp[32])
+//   228:      active_mask
+//   256..447: TexDesc[24]
+//   448..519: TexLodParams[24]
+//   520..1095: MipTable[24][12]
+//   1152..1343: mipmap scratch (c0[4*32], frac_lod[32], tmp[32])
 constexpr uint32_t kTexMbxCmd = 0;
 constexpr uint32_t kTexMbxSampler = 1;
 constexpr uint32_t kTexMbxFilter = 2;
@@ -132,9 +134,9 @@ constexpr uint32_t kTexMbxTaps = 36;
 constexpr uint32_t kTexMbxUvScratch = 164;
 constexpr uint32_t kTexMbxActiveMask = 228;
 constexpr uint32_t kTexMbxDescs = 256;
-constexpr uint32_t kTexMbxLodParams = 384;
-constexpr uint32_t kTexMbxMips = 448;
-constexpr uint32_t kTexMbxMipScratch = 832;
+constexpr uint32_t kTexMbxLodParams = 448;
+constexpr uint32_t kTexMbxMips = 520;
+constexpr uint32_t kTexMbxMipScratch = 1152;
 
 // TexDesc word offsets (8 uint32 words per sampler):
 constexpr uint32_t kTdBasePage = 0;

@@ -1,0 +1,265 @@
+diff --git a/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c b/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
+index 5c901e9..76b1d80 100644
+--- a/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
++++ b/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
+@@ -39,6 +39,162 @@
+ #include "draw/draw_llvm.h"
+ #include "gallivm/lp_bld_init.h"
+ #include "gallivm/lp_bld_debug.h"
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++
++/* Persistent low-latency multi-threaded vertex shader pool for draw_llvm.
++ * Splits pure (non-memory-writing) vertex shader batches across CPU cores in
++ * vector-width-aligned slices with hybrid spin+condvar wakeup (~0.2 us latency). */
++#define TTR_VS_MAX_THREADS 8
++
++struct ttr_vs_job {
++   draw_jit_vert_func fn;
++   struct draw_vs_jit_context *ctx;
++   const struct lp_jit_resources *res;
++   uint8_t *verts_base;
++   const struct draw_vertex_buffer *vbuffer;
++   unsigned total_count;
++   unsigned start;
++   unsigned vertex_size;
++   struct pipe_vertex_buffer *vb;
++   unsigned instance_id;
++   unsigned vertex_id_offset;
++   unsigned start_instance;
++   const unsigned *elts;
++   unsigned drawid;
++   unsigned viewid;
++   unsigned vec_w;
++   unsigned active_threads;
++};
++
++struct ttr_vs_wstate {
++   _Alignas(64) unsigned clipped;
++   _Atomic unsigned done_gen;
++};
++
++static struct {
++   pthread_once_t init_once;
++   pthread_mutex_t busy_mu;
++   pthread_mutex_t wake_mu;
++   pthread_cond_t wake_cv;
++   pthread_t threads[TTR_VS_MAX_THREADS];
++   unsigned n_threads;
++   unsigned gen_local;
++   _Atomic unsigned gen;
++   _Atomic unsigned sleeping;
++   _Atomic int stop;
++   struct ttr_vs_job job;
++   struct ttr_vs_wstate wstate[TTR_VS_MAX_THREADS];
++} g_ttr_vs_pool = {
++   .init_once = PTHREAD_ONCE_INIT,
++   .busy_mu = PTHREAD_MUTEX_INITIALIZER,
++   .wake_mu = PTHREAD_MUTEX_INITIALIZER,
++   .wake_cv = PTHREAD_COND_INITIALIZER,
++};
++
++static inline unsigned
++ttr_vs_exec_slice(const struct ttr_vs_job *j, unsigned w)
++{
++   const unsigned n = j->active_threads;
++   const unsigned vw = j->vec_w;
++   const unsigned chunk = align((j->total_count + n - 1u) / n, vw);
++   const unsigned v0 = w * chunk;
++   if (v0 >= j->total_count)
++      return 0u;
++   const unsigned v1 = (w + 1u == n) ? j->total_count : MIN2(v0 + chunk, j->total_count);
++   return j->fn(j->ctx,
++                j->res,
++                (struct vertex_header *)(j->verts_base + (size_t)v0 * j->vertex_size),
++                j->vbuffer,
++                v1 - v0,
++                j->elts ? j->start : (j->start + v0),
++                j->vertex_size,
++                j->vb,
++                j->instance_id,
++                j->vertex_id_offset,
++                j->start_instance,
++                j->elts ? (j->elts + v0) : NULL,
++                j->drawid,
++                j->viewid) ? 1u : 0u;
++}
++
++static void *
++ttr_vs_worker_main(void *arg)
++{
++   const unsigned w = (unsigned)(uintptr_t)arg;
++   unsigned last_g = 0u;
++   for (;;) {
++      unsigned g = atomic_load_explicit(&g_ttr_vs_pool.gen, memory_order_acquire);
++      if (g == last_g) {
++         for (int spin = 0; spin < 1500; spin++) {
++#if defined(__x86_64__) || defined(__i386__)
++            __builtin_ia32_pause();
++#endif
++            g = atomic_load_explicit(&g_ttr_vs_pool.gen, memory_order_acquire);
++            if (g != last_g || atomic_load_explicit(&g_ttr_vs_pool.stop, memory_order_relaxed))
++               break;
++         }
++      }
++      if (g == last_g) {
++         pthread_mutex_lock(&g_ttr_vs_pool.wake_mu);
++         atomic_fetch_add_explicit(&g_ttr_vs_pool.sleeping, 1u, memory_order_seq_cst);
++         while ((g = atomic_load_explicit(&g_ttr_vs_pool.gen, memory_order_seq_cst)) == last_g &&
++                !atomic_load_explicit(&g_ttr_vs_pool.stop, memory_order_relaxed)) {
++            pthread_cond_wait(&g_ttr_vs_pool.wake_cv, &g_ttr_vs_pool.wake_mu);
++         }
++         atomic_fetch_sub_explicit(&g_ttr_vs_pool.sleeping, 1u, memory_order_seq_cst);
++         pthread_mutex_unlock(&g_ttr_vs_pool.wake_mu);
++      }
++      if (g == last_g && atomic_load_explicit(&g_ttr_vs_pool.stop, memory_order_relaxed))
++         break;
++      last_g = g;
++      if (w < g_ttr_vs_pool.job.active_threads)
++         g_ttr_vs_pool.wstate[w].clipped = ttr_vs_exec_slice(&g_ttr_vs_pool.job, w);
++      else
++         g_ttr_vs_pool.wstate[w].clipped = 0u;
++      atomic_store_explicit(&g_ttr_vs_pool.wstate[w].done_gen, g, memory_order_release);
++   }
++   return NULL;
++}
++
++static void
++ttr_vs_pool_init(void)
++{
++   unsigned nt = 6u;
++   const char *env = getenv("TTR_VS_THREADS");
++   if (env && env[0]) {
++      int v = atoi(env);
++      if (v < 1) v = 1;
++      if (v > TTR_VS_MAX_THREADS) v = TTR_VS_MAX_THREADS;
++      nt = (unsigned)v;
++   }
++   g_ttr_vs_pool.n_threads = nt;
++   atomic_store(&g_ttr_vs_pool.gen, 0u);
++   atomic_store(&g_ttr_vs_pool.sleeping, 0u);
++   atomic_store(&g_ttr_vs_pool.stop, 0);
++   for (unsigned w = 1u; w < nt; w++) {
++      atomic_store(&g_ttr_vs_pool.wstate[w].done_gen, 0u);
++      if (pthread_create(&g_ttr_vs_pool.threads[w], NULL, ttr_vs_worker_main, (void *)(uintptr_t)w) != 0) {
++         g_ttr_vs_pool.n_threads = w;
++         break;
++      }
++   }
++}
++
++__attribute__((destructor)) static void
++ttr_vs_pool_fini(void)
++{
++   if (g_ttr_vs_pool.n_threads <= 1u)
++      return;
++   atomic_store_explicit(&g_ttr_vs_pool.stop, 1, memory_order_seq_cst);
++   pthread_mutex_lock(&g_ttr_vs_pool.wake_mu);
++   pthread_cond_broadcast(&g_ttr_vs_pool.wake_cv);
++   pthread_mutex_unlock(&g_ttr_vs_pool.wake_mu);
++   for (unsigned w = 1u; w < g_ttr_vs_pool.n_threads; w++)
++      pthread_join(g_ttr_vs_pool.threads[w], NULL);
++   g_ttr_vs_pool.n_threads = 1u;
++}
+ 
+ 
+ struct llvm_middle_end {
+@@ -376,21 +532,67 @@ llvm_pipeline_generic(struct draw_pt_middle_end *middle,
+          vertex_id_offset = draw->pt.user.eltBias;
+          elts = fetch_info->elts;
+       }
+-      /* Run vertex fetch shader */
+-      clipped = fpme->current_variant->jit_func(&fpme->llvm->vs_jit_context,
+-                                                &fpme->llvm->jit_resources[MESA_SHADER_VERTEX],
+-                                                llvm_vert_info.verts,
+-                                                draw->pt.user.vbuffer,
+-                                                fetch_info->count,
+-                                                start,
+-                                                fpme->vertex_size,
+-                                                draw->pt.vertex_buffer,
+-                                                draw->instance_id,
+-                                                vertex_id_offset,
+-                                                draw->start_instance,
+-                                                elts,
+-                                                draw->pt.user.drawid,
+-                                                draw->pt.user.viewid);
++      /* Run vertex fetch shader (parallelized across CPU cores for pure VS batches >= 128 verts) */
++      pthread_once(&g_ttr_vs_pool.init_once, ttr_vs_pool_init);
++      const unsigned vw = MAX2(lp_native_vector_width / 32u, 1u);
++      const bool can_par = g_ttr_vs_pool.n_threads > 1u &&
++                           fetch_info->count >= 128u &&
++                           !draw->vs.vertex_shader->info.writes_memory &&
++                           fpme->current_variant->key.nr_images == 0u;
++      if (can_par && pthread_mutex_trylock(&g_ttr_vs_pool.busy_mu) == 0) {
++         unsigned active = MIN2(g_ttr_vs_pool.n_threads, (fetch_info->count + 63u) / 64u);
++         if (active < 2u) active = 2u;
++         g_ttr_vs_pool.job.fn = fpme->current_variant->jit_func;
++         g_ttr_vs_pool.job.ctx = &fpme->llvm->vs_jit_context;
++         g_ttr_vs_pool.job.res = &fpme->llvm->jit_resources[MESA_SHADER_VERTEX];
++         g_ttr_vs_pool.job.verts_base = (uint8_t *)llvm_vert_info.verts;
++         g_ttr_vs_pool.job.vbuffer = draw->pt.user.vbuffer;
++         g_ttr_vs_pool.job.total_count = fetch_info->count;
++         g_ttr_vs_pool.job.start = start;
++         g_ttr_vs_pool.job.vertex_size = fpme->vertex_size;
++         g_ttr_vs_pool.job.vb = draw->pt.vertex_buffer;
++         g_ttr_vs_pool.job.instance_id = draw->instance_id;
++         g_ttr_vs_pool.job.vertex_id_offset = vertex_id_offset;
++         g_ttr_vs_pool.job.start_instance = draw->start_instance;
++         g_ttr_vs_pool.job.elts = elts;
++         g_ttr_vs_pool.job.drawid = draw->pt.user.drawid;
++         g_ttr_vs_pool.job.viewid = draw->pt.user.viewid;
++         g_ttr_vs_pool.job.vec_w = vw;
++         g_ttr_vs_pool.job.active_threads = active;
++         const unsigned g = ++g_ttr_vs_pool.gen_local;
++         atomic_store_explicit(&g_ttr_vs_pool.gen, g, memory_order_seq_cst);
++         if (atomic_load_explicit(&g_ttr_vs_pool.sleeping, memory_order_seq_cst) > 0u) {
++            pthread_mutex_lock(&g_ttr_vs_pool.wake_mu);
++            pthread_cond_broadcast(&g_ttr_vs_pool.wake_cv);
++            pthread_mutex_unlock(&g_ttr_vs_pool.wake_mu);
++         }
++         unsigned c_acc = ttr_vs_exec_slice(&g_ttr_vs_pool.job, 0u);
++         for (unsigned w = 1u; w < g_ttr_vs_pool.n_threads; w++) {
++            while (atomic_load_explicit(&g_ttr_vs_pool.wstate[w].done_gen, memory_order_acquire) != g) {
++#if defined(__x86_64__) || defined(__i386__)
++               __builtin_ia32_pause();
++#endif
++            }
++            c_acc |= g_ttr_vs_pool.wstate[w].clipped;
++         }
++         pthread_mutex_unlock(&g_ttr_vs_pool.busy_mu);
++         clipped = (c_acc != 0u);
++      } else {
++         clipped = fpme->current_variant->jit_func(&fpme->llvm->vs_jit_context,
++                                                   &fpme->llvm->jit_resources[MESA_SHADER_VERTEX],
++                                                   llvm_vert_info.verts,
++                                                   draw->pt.user.vbuffer,
++                                                   fetch_info->count,
++                                                   start,
++                                                   fpme->vertex_size,
++                                                   draw->pt.vertex_buffer,
++                                                   draw->instance_id,
++                                                   vertex_id_offset,
++                                                   draw->start_instance,
++                                                   elts,
++                                                   draw->pt.user.drawid,
++                                                   draw->pt.user.viewid);
++      }
+ 
+       /* Finished with fetch and vs */
+       fetch_info = NULL;
+diff --git a/src/gallium/auxiliary/draw/draw_pt_vsplit.c b/src/gallium/auxiliary/draw/draw_pt_vsplit.c
+index 3d17e53..6b83e31 100644
+--- a/src/gallium/auxiliary/draw/draw_pt_vsplit.c
++++ b/src/gallium/auxiliary/draw/draw_pt_vsplit.c
+@@ -33,8 +33,8 @@
+ #include "draw/draw_private.h"
+ #include "draw/draw_pt.h"
+ 
+-#define SEGMENT_SIZE 1024
+-#define MAP_SIZE     256
++#define SEGMENT_SIZE 4096
++#define MAP_SIZE     1024
+ 
+ struct vsplit_frontend {
+    struct draw_pt_front_end base;

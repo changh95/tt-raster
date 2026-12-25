@@ -66,7 +66,7 @@ void kernel_main() {
     constexpr uint32_t cb_tex_cache = tt::CBIndex::c_4;
     constexpr uint32_t cb_tex_mbx = tt::CBIndex::c_5;
     const uint32_t cache_base = get_write_ptr(cb_tex_cache);
-    cb_reserve_back(cb_tex_mbx, 1);
+    cb_reserve_back(cb_tex_mbx, 2);
     const uint32_t mbx_addr = get_write_ptr(cb_tex_mbx);
     volatile uint32_t* mbx = reinterpret_cast<volatile uint32_t*>(mbx_addr);
 
@@ -97,7 +97,7 @@ void kernel_main() {
     }
     mbx[kTexMbxCmd] = 0u;
     asm volatile("fence" ::: "memory");
-    cb_push_back(cb_tex_mbx, 1);
+    cb_push_back(cb_tex_mbx, 2);
 
     // Direct-mapped 128 x 4 KiB (512 KiB) cache tag directory + Morton LUTs in 2-cycle local RAM (stack).
     constexpr uint32_t kSlotMask = kTexCacheSlots - 1u;
@@ -132,7 +132,8 @@ void kernel_main() {
                 break;
             }
             if (cmd == 1u) {
-                const uint32_t samp = mbx[kTexMbxSampler] & (kTexMaxSamplers - 1u);
+                const uint32_t samp_raw = mbx[kTexMbxSampler];
+                const uint32_t samp = samp_raw < kTexMaxSamplers ? samp_raw : 0u;
                 const uint32_t filt = mbx[kTexMbxFilter];
                 const uint32_t mip = mbx[kTexMbxMip];
                 const TexDescLocal& td = descs[samp];

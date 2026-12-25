@@ -57,8 +57,14 @@ enum {
 #define TTR_MAX_CONSTS 1024
 #define TTR_MAX_INSTRUCTIONS 2048
 #define TTR_MAX_INPUTS 32
-#define TTR_MAX_TEXTURES 16
+#define TTR_MAX_TEXTURES 24
 #define TTR_MAX_MIP_LEVELS 12
 #define TTR_INSTR_WORDS 4
+
+/* TTR_OP_TEX word 3 encoding: bits 0..3 = sampler[3:0], bits 4..19 = optional lod/bias/ref_z operand,
+ * bits 20..21 = sampler[5:4] (backwards compatible with sampler < 16 | (lod << 4)). */
+#define TTR_TEX_SAMPLER(w3) (((w3) & 0xFu) | ((((w3) >> 20) & 0x3u) << 4))
+#define TTR_TEX_LOD_OP(w3)  (((w3) >> 4) & 0xFFFFu)
+#define TTR_TEX_PACK_W3(s, lod) (((s) & 0xFu) | ((((s) >> 4) & 0x3u) << 20) | (((lod) & 0xFFFFu) << 4))
 
 #endif

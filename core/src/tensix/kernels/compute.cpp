@@ -96,7 +96,7 @@ void kernel_main() {
     (void)vis_meta;
 #ifdef RASTER_TEXTURES
     constexpr auto cb_tex_mbx = tt::CBIndex::c_5;
-    cb_wait_front(cb_tex_mbx, 1);
+    cb_wait_front(cb_tex_mbx, 2);
     const uint32_t tex_mbx = get_tile_address(cb_tex_mbx, 0);
     MATH({
         ckernel::configure_dest_access<ckernel::ThreadId::MathThreadId>(DataFormat::UInt32, false);
@@ -144,9 +144,9 @@ void kernel_main() {
         uint32_t n_pages = 1;
 #ifdef RASTER_SHADERS
         float tile_cx = 0.0f, tile_cy = 0.0f;   // the tile centre in window pixels
-        uint32_t vis_count = 0, vis_pages = 0, vis_done = 0;
+        uint32_t vis_count = 0, vis_pages = 0, vis_done = 0, face_mask = 0xFu;
         uint32_t chunk_pages = 0, chunk_recs = 0;
-        (void)tile_cx; (void)tile_cy; (void)vis_count; (void)vis_pages; (void)vis_done;
+        (void)tile_cx; (void)tile_cy; (void)vis_count; (void)vis_pages; (void)vis_done; (void)face_mask;
         (void)chunk_pages; (void)chunk_recs;
 #endif
         for (uint32_t p = 0; p < n_pages; p++) {
@@ -164,6 +164,8 @@ void kernel_main() {
                 tile_cy = word_to_float(words[kHdrCy]);
                 vis_count = words[kHdrVisCount];
                 vis_pages = words[kHdrVisPages];
+                face_mask = words[kHdrFaceMask];
+                if (face_mask == 0u) face_mask = 0xFu;
                 vis_done = 0;
                 chunk_pages = 0;
                 chunk_recs = 0;
@@ -219,6 +221,7 @@ void kernel_main() {
                         volatile uint32_t* vd =
                             reinterpret_cast<volatile uint32_t*>(0xFFBD8000u) + ckernel::sfpu::kSlotId * kTileWords;
                         for (uint32_t f = 0; f < 4u; f++) {
+                            if ((face_mask & (1u << f)) == 0u) continue;
                             const uint32_t f_base = f << 8;
                             const uint32_t v_face = f << 3;
                             for (uint32_t row = 0; row < 16u; row++) {

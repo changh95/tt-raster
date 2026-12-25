@@ -46,9 +46,15 @@ constexpr uint32_t kMaxRegs = 61;          // vector registers: rows of the thre
 constexpr uint32_t kMaxConsts = 1024;      // scalars in the constant table
 constexpr uint32_t kMaxInstructions = 2048;
 constexpr uint32_t kMaxInputs = 32;        // varying components (eight vec4)
-constexpr uint32_t kMaxTextures = 16;      // 2D RGBA8 texture samplers per frame
+constexpr uint32_t kMaxTextures = 24;      // 2D RGBA8 texture samplers per frame
 constexpr uint32_t kMaxMipLevels = 12;     // mip levels 0..11 (up to 2048 -> 1)
 constexpr uint32_t kInstrWords = 4;
+
+constexpr uint32_t tex_sampler_id(uint32_t w3) { return (w3 & 0xFu) | (((w3 >> 20) & 0x3u) << 4); }
+constexpr uint32_t tex_lod_operand(uint32_t w3) { return (w3 >> 4) & 0xFFFFu; }
+constexpr uint32_t tex_pack_w3(uint32_t s, uint32_t lod = 0u) {
+    return (s & 0xFu) | (((s >> 4) & 0x3u) << 20) | ((lod & 0xFFFFu) << 4);
+}
 
 enum TexWrap : uint32_t {
     kWrapRepeat = 0,

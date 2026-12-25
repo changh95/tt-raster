@@ -77,6 +77,12 @@ if [[ $llvm == 1 ]]; then
     else
         git -C "$src" apply "$patch3"
     fi
+    patch4="$root/api/gl/patches/0004-draw-llvm-parallel-vs.patch"
+    if git -C "$src" apply --reverse --check "$patch4" 2>/dev/null; then
+        echo "draw_llvm parallel VS patch already applied"
+    else
+        git -C "$src" apply "$patch4"
+    fi
 fi
 lpdir="$src/src/gallium/drivers/llvmpipe"
 cp "$root/api/gl/llvmpipe_tensix/"lp_tensix.[ch] "$root/core/include/ttraster/ttraster_isa.h" "$lpdir/"

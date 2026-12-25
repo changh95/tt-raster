@@ -1912,7 +1912,7 @@ finish(struct xl *x, const char **why)
    }
 
    /* Live ranges over SSA vregs [0 .. next_ssa) with headroom for up to 32 rematerialized vregs. */
-   const unsigned ssa_cap = next_ssa + 64u;
+   const unsigned ssa_cap = next_ssa + 160u;
    int *last_use = MALLOC(ssa_cap * sizeof(int)), *first_def = MALLOC(ssa_cap * sizeof(int));
    int *phys = MALLOC(ssa_cap * sizeof(int));
    if (!last_use || !first_def || !phys) {
@@ -1923,10 +1923,10 @@ finish(struct xl *x, const char **why)
       return NULL;
    }
 
-   /* Peak-crossing 1-op rematerialization: if peak simultaneous live registers still exceeds 57,
-    * sink/clone cheap ALU ops (whose register inputs are already live past peak_at) across peak_at
-    * so the intermediate value dies before the bottleneck, rescuing peak=62..72 UE5 PBR shaders! */
-   for (int remat_round = 0; remat_round < 24 && x->n + 1u <= TTR_MAX_INSTRUCTIONS && next_ssa < ssa_cap; remat_round++) {
+   /* Peak-crossing ALU rematerialization (1-op, 2-op, or 2-parent 3-op tree):
+    * tracks exact hardware demand at every instruction (including 4-reg contiguous demand at TTR_OP_TEX
+    * even when some TEX channels are dead) and sinks/clones cheap ALU ops across peak_at until demand <= 56. */
+   for (int remat_round = 0; remat_round < 48 && x->n + 1u <= TTR_MAX_INSTRUCTIONS && next_ssa < ssa_cap; remat_round++) {
       for (unsigned i = 0; i < next_ssa; i++) { first_def[i] = INT_MAX; last_use[i] = -1; }
       for (unsigned k = 0; k < x->n_in; k++) first_def[V_IN + k] = -1;
       if (x->fc_used) for (int c = 0; c < 4; c++) first_def[V_FC + c] = -1;
@@ -1949,33 +1949,36 @@ finish(struct xl *x, const char **why)
             if (last_use[i->dst] < (int)n) last_use[i->dst] = (int)n;
          }
       }
-      /* O(N) delta-event sweep for exact peak simultaneous live registers and peak_at. */
+      /* O(N) delta-event sweep for exact strictly-crossing live regs (first_def < n < last_use)
+       * plus instruction destination width (4 for TTR_OP_TEX, 1 for scalar). */
       int *ev = CALLOC(x->n + 2u, sizeof(int));
-      int peak_live = 0, peak_at = 0;
+      int peak_demand = 0, peak_at = 0;
       if (ev) {
          int cur = 0;
          for (unsigned r = 0; r < next_ssa; r++) {
-            if (is_out((int)r) || first_def[r] == INT_MAX || last_use[r] < 0) continue;
+            if (is_out((int)r) || first_def[r] == INT_MAX || last_use[r] <= 0) continue;
             if (first_def[r] < 0) {
                cur++;
                if (last_use[r] < (int)x->n) ev[last_use[r]]--;
-            } else if (first_def[r] < last_use[r]) {
-               ev[first_def[r]]++;
+            } else if (first_def[r] + 1 < last_use[r]) {
+               ev[first_def[r] + 1]++;
                if (last_use[r] < (int)x->n) ev[last_use[r]]--;
             }
          }
-         peak_live = cur;
          for (unsigned n = 0; n < x->n; n++) {
             cur += ev[n];
-            if (cur > peak_live) { peak_live = cur; peak_at = (int)n; }
+            const struct vi *ni = &x->v[n];
+            const int dst_w = (ni->op == TTR_OP_TEX) ? 4 : ((ni->dst >= 0 && !is_out(ni->dst)) ? 1 : 0);
+            const int dem = cur + dst_w;
+            if (dem > peak_demand) { peak_demand = dem; peak_at = (int)n; }
          }
          FREE(ev);
       }
-      if (peak_live <= 55)
+      if (peak_demand <= 56)
          break;
-      /* Pick the longest-spanning cheap ALU vreg crossing peak_at (1-op or 2-op chain) whose leaf sources
-       * are already live past peak_at, so rematerializing it after peak_at strictly reduces peak_live by 1! */
-      int best_v = -1, best_span = -1, best_post = -1, best_p1 = -1;
+      /* Pick the longest-spanning cheap ALU vreg crossing peak_at (1-op, 2-op chain, or 2-parent 3-op tree)
+       * whose leaf sources are already live past peak_at, strictly reducing peak_demand by 1! */
+      int best_v = -1, best_score = -1, best_post = -1, best_p1 = -1, best_p2 = -1;
       for (unsigned v = MAX_VREGS; v < next_ssa; v++) {
          const int m = first_def[v];
          if (m < 0 || m >= peak_at || last_use[v] <= peak_at)
@@ -1997,7 +2000,7 @@ finish(struct xl *x, const char **why)
          }
          if (first_post < 0) continue;
          bool srcs_ok = true;
-         int need_p1 = -1;   /* optional 1-level parent SSA vreg to also clone (2-op chain!) */
+         int need_p1 = -1, need_p2 = -1;
          const struct opnd mops[4] = {mi->s[0], mi->s[1], mi->s[2], mi->s3};
          for (int k = 0; k < 4; k++) {
             if (mops[k].kind != K_REG) continue;
@@ -2007,12 +2010,15 @@ finish(struct xl *x, const char **why)
             }
             if (last_use[sr] > peak_at)
                continue;   /* already live across peak_at! */
-            /* Allow cloning one cheap parent ALU op whose own sources are live across peak_at. */
-            if (need_p1 >= 0 && need_p1 != sr) { srcs_ok = false; break; }
-            const int pm = first_def[sr];
-            if (pm < 0 || sr < MAX_VREGS || x->n + 2u > TTR_MAX_INSTRUCTIONS || next_ssa + 2u > ssa_cap) {
+            if (sr == need_p1 || sr == need_p2)
+               continue;
+            const int extra_ops = (need_p1 < 0) ? 2 : 3;
+            if (need_p2 >= 0 || sr < MAX_VREGS || x->n + (unsigned)extra_ops > TTR_MAX_INSTRUCTIONS ||
+                next_ssa + (unsigned)extra_ops > ssa_cap) {
                srcs_ok = false; break;
             }
+            const int pm = first_def[sr];
+            if (pm < 0) { srcs_ok = false; break; }
             const struct vi *pmi = &x->v[pm];
             if (pmi->op == TTR_OP_TEX || pmi->op == TTR_OP_KILL || pmi->op == TTR_OP_DDX || pmi->op == TTR_OP_DDY ||
                 pmi->dst != sr || is_out(pmi->dst)) {
@@ -2027,16 +2033,19 @@ finish(struct xl *x, const char **why)
                }
             }
             if (!srcs_ok) break;
-            need_p1 = sr;
+            if (need_p1 < 0) need_p1 = sr;
+            else need_p2 = sr;
          }
          if (!srcs_ok) continue;
-         /* Prefer 1-op remat over 2-op chain; break ties by longest span. */
-         const int span = (first_post - m) + (need_p1 < 0 ? 10000 : 0);
-         if (span > best_span) {
-            best_span = span;
+         /* Prefer 1-op > 2-op > 3-op remat; break ties by longest span. */
+         const int tier = (need_p1 < 0) ? 20000 : ((need_p2 < 0) ? 10000 : 0);
+         const int score = (first_post - m) + tier;
+         if (score > best_score) {
+            best_score = score;
             best_v = (int)v;
             best_post = first_post;
             best_p1 = need_p1;
+            best_p2 = need_p2;
          }
       }
       if (best_v < 0)
@@ -2071,7 +2080,7 @@ finish(struct xl *x, const char **why)
                if (ni->s[s].kind == K_REG && ni->s[s].id == best_v) ni->s[s].id = nid;
             if (ni->s3.kind == K_REG && ni->s3.id == best_v) ni->s3.id = nid;
          }
-      } else {
+      } else if (best_p2 < 0) {
          /* 2-op chain clone: clone parent p1 -> pid, then clone best_v(pid) -> nid right before best_post! */
          struct vi p1_op = x->v[first_def[best_p1]];
          const int pid = (int)(next_ssa++);
@@ -2086,6 +2095,33 @@ finish(struct xl *x, const char **why)
          x->v[best_post + 1] = clone_op;
          x->n += 2u;
          for (unsigned n = (unsigned)best_post + 2u; n < x->n; n++) {
+            struct vi *ni = &x->v[n];
+            for (int s = 0; s < 3; s++)
+               if (ni->s[s].kind == K_REG && ni->s[s].id == best_v) ni->s[s].id = nid;
+            if (ni->s3.kind == K_REG && ni->s3.id == best_v) ni->s3.id = nid;
+         }
+      } else {
+         /* 2-parent 3-op tree clone: clone p1 -> pid1, p2 -> pid2, then best_v(pid1, pid2) -> nid! */
+         struct vi p1_op = x->v[first_def[best_p1]];
+         struct vi p2_op = x->v[first_def[best_p2]];
+         const int pid1 = (int)(next_ssa++);
+         const int pid2 = (int)(next_ssa++);
+         const int nid = (int)(next_ssa++);
+         p1_op.dst = pid1;
+         p2_op.dst = pid2;
+         clone_op.dst = nid;
+         for (int s = 0; s < 3; s++) {
+            if (clone_op.s[s].kind == K_REG && clone_op.s[s].id == best_p1) clone_op.s[s].id = pid1;
+            else if (clone_op.s[s].kind == K_REG && clone_op.s[s].id == best_p2) clone_op.s[s].id = pid2;
+         }
+         if (clone_op.s3.kind == K_REG && clone_op.s3.id == best_p1) clone_op.s3.id = pid1;
+         else if (clone_op.s3.kind == K_REG && clone_op.s3.id == best_p2) clone_op.s3.id = pid2;
+         memmove(&x->v[best_post + 3], &x->v[best_post], (size_t)(x->n - (unsigned)best_post) * sizeof(struct vi));
+         x->v[best_post] = p1_op;
+         x->v[best_post + 1] = p2_op;
+         x->v[best_post + 2] = clone_op;
+         x->n += 3u;
+         for (unsigned n = (unsigned)best_post + 3u; n < x->n; n++) {
             struct vi *ni = &x->v[n];
             for (int s = 0; s < 3; s++)
                if (ni->s[s].kind == K_REG && ni->s[s].id == best_v) ni->s[s].id = nid;
@@ -2140,25 +2176,39 @@ finish(struct xl *x, const char **why)
       }
    }
 
-   /* Linear scan over all TTR_MAX_REGS (61) physical registers.
-    * Attempt 0 allocates V_OUT lazily at first_out_n (freeing 4 regs across the shader body when
-    * outputs are only written at the end); attempt 1 reserves the top 4 regs for V_OUT upfront
-    * in case fragmentation prevents finding 4 contiguous free registers at first_out_n. */
+   /* Linear scan over all TTR_MAX_REGS (61) physical registers with on-demand MOV compaction.
+    * Encodes instructions directly during the scan so whenever a 4-contiguous block for TTR_OP_TEX
+    * or V_OUT is blocked by fragmentation (free_cnt >= 4, non-contiguous), up to 3 busy regs in the
+    * least-occupied 4-reg window are cleanly relocated via TTR_OP_MOV without clobbering any source
+    * read by the current instruction!
+    * Attempts: 0 = quad-packing + lazy V_OUT + MOV compaction,
+    *           1 = dead-input-hole-fill + top-down scalars + bottom-up TEX/V_OUT + MOV compaction,
+    *           2 = upfront V_OUT at top + MOV compaction. */
    int top = 0;
    int out_reg = -1;
    bool alloc_ok = false;
+   unsigned out_n = 0;
+   uint32_t *out_code = MALLOC(TTR_MAX_INSTRUCTIONS * 4u * sizeof(uint32_t));
+   if (!out_code) {
+      *why = "out of memory";
+      goto bad;
+   }
    if (x->n_in + (x->fc_used ? 4 : 0) > MAX_PHYS) {
       *why = "too many varying components";
+      FREE(out_code);
       goto bad;
    }
    for (int attempt = 0; attempt < 3 && !alloc_ok; attempt++) {
       int holder_end[MAX_PHYS];
+      int holder_ssa[MAX_PHYS];
       bool busy[MAX_PHYS];
       memset(busy, 0, sizeof busy);
+      for (int q = 0; q < MAX_PHYS; q++) { holder_end[q] = -1; holder_ssa[q] = -1; }
       for (unsigned i = 0; i < next_ssa; i++) phys[i] = -1;
       for (unsigned k = 0; k < x->n_in; k++) {
          phys[V_IN + k] = k;
          busy[k] = true;
+         holder_ssa[k] = (int)(V_IN + k);
          holder_end[k] = last_use[V_IN + k];
       }
       if (x->fc_used) {
@@ -2166,11 +2216,13 @@ finish(struct xl *x, const char **why)
             const int p = x->n_in + c;
             phys[V_FC + c] = p;
             busy[p] = true;
+            holder_ssa[p] = V_FC + c;
             holder_end[p] = last_use[V_FC + c];
          }
       }
       top = x->n_in + (x->fc_used ? 4 : 0);
       out_reg = -1;
+      out_n = 0;
       if (attempt == 2) {
          if (top + 4 > MAX_PHYS)
             break;
@@ -2178,6 +2230,7 @@ finish(struct xl *x, const char **why)
          for (int c = 0; c < 4; c++) {
             phys[V_OUT + c] = out_reg + c;
             busy[out_reg + c] = true;
+            holder_ssa[out_reg + c] = V_OUT + c;
             holder_end[out_reg + c] = INT_MAX;
          }
          if (out_reg + 4 > top) top = out_reg + 4;
@@ -2185,21 +2238,73 @@ finish(struct xl *x, const char **why)
       bool ok = true;
       for (unsigned n = 0; n < x->n; n++) {
          const struct vi *i = &x->v[n];
-         for (int p = 0; p < MAX_PHYS; p++)
-            if (busy[p] && holder_end[p] <= (int)n)
+         /* Record physical slots read by instruction n BEFORE freeing dead regs so pre-n MOVs never clobber them. */
+         bool read_by_n[MAX_PHYS];
+         memset(read_by_n, 0, sizeof read_by_n);
+         for (int s = 0; s < 3; s++)
+            if (i->s[s].kind == K_REG && phys[i->s[s].id] >= 0)
+               read_by_n[phys[i->s[s].id]] = true;
+         if (i->s3.kind == K_REG && phys[i->s3.id] >= 0)
+            read_by_n[phys[i->s3.id]] = true;
+
+         for (int p = 0; p < MAX_PHYS; p++) {
+            if (busy[p] && holder_end[p] <= (int)n) {
                busy[p] = false;
+               holder_ssa[p] = -1;
+            }
+         }
          if ((int)n == first_out_n && out_reg < 0) {
             int p = 0;
             while (p + 4 <= MAX_PHYS && (busy[p] || busy[p + 1] || busy[p + 2] || busy[p + 3]))
                p++;
             if (p + 4 > MAX_PHYS) {
-               ok = false;
-               break;
+               /* On-demand MOV compaction to vacate the least-busy 4-reg window for V_OUT. */
+               int best_w = -1, best_k = 5;
+               for (int w = 0; w + 4 <= MAX_PHYS; w++) {
+                  int k = 0;
+                  for (int c = 0; c < 4; c++) if (busy[w + c]) k++;
+                  if (k >= best_k) continue;
+                  int avail = 0;
+                  for (int q = 0; q < MAX_PHYS; q++)
+                     if ((q < w || q >= w + 4) && !busy[q] && !read_by_n[q]) avail++;
+                  if (avail >= k) { best_w = w; best_k = k; }
+               }
+               if (best_w < 0 || out_n + (unsigned)best_k + 1u > TTR_MAX_INSTRUCTIONS) {
+                  ok = false;
+                  break;
+               }
+               for (int c = 0; c < 4; c++) {
+                  if (!busy[best_w + c]) continue;
+                  int q = -1;
+                  for (int cand = MAX_PHYS - 1; cand >= 0; cand--) {
+                     if ((cand < best_w || cand >= best_w + 4) && !busy[cand] && !read_by_n[cand]) {
+                        q = cand;
+                        break;
+                     }
+                  }
+                  if (q < 0) { ok = false; break; }
+                  uint32_t *mw = &out_code[4u * (out_n++)];
+                  mw[0] = TTR_OP_MOV | ((uint32_t)q << 16);
+                  mw[1] = (uint32_t)(best_w + c);
+                  mw[2] = 0u;
+                  mw[3] = 0u;
+                  const int ssa = holder_ssa[best_w + c];
+                  phys[ssa] = q;
+                  busy[q] = true;
+                  holder_ssa[q] = ssa;
+                  holder_end[q] = holder_end[best_w + c];
+                  busy[best_w + c] = false;
+                  holder_ssa[best_w + c] = -1;
+                  if (q + 1 > top) top = q + 1;
+               }
+               if (!ok) break;
+               p = best_w;
             }
             out_reg = p;
             for (int c = 0; c < 4; c++) {
                phys[V_OUT + c] = p + c;
                busy[p + c] = true;
+               holder_ssa[p + c] = V_OUT + c;
                holder_end[p + c] = INT_MAX;
             }
             if (p + 4 > top) top = p + 4;
@@ -2209,12 +2314,58 @@ finish(struct xl *x, const char **why)
             while (p + 4 <= MAX_PHYS && (busy[p] || busy[p + 1] || busy[p + 2] || busy[p + 3]))
                p++;
             if (p + 4 > MAX_PHYS) {
-               ok = false;
-               break;
+               /* On-demand MOV compaction: vacate the least-busy 4-reg window (never evicting V_OUT). */
+               int best_w = -1, best_k = 5;
+               for (int w = 0; w + 4 <= MAX_PHYS; w++) {
+                  int k = 0;
+                  bool has_out = false;
+                  for (int c = 0; c < 4; c++) {
+                     if (busy[w + c]) {
+                        if (holder_ssa[w + c] < 0 || is_out(holder_ssa[w + c])) { has_out = true; break; }
+                        k++;
+                     }
+                  }
+                  if (has_out || k >= best_k) continue;
+                  int avail = 0;
+                  for (int q = 0; q < MAX_PHYS; q++)
+                     if ((q < w || q >= w + 4) && !busy[q] && !read_by_n[q]) avail++;
+                  if (avail >= k) { best_w = w; best_k = k; }
+               }
+               if (best_w < 0 || out_n + (unsigned)best_k + 1u > TTR_MAX_INSTRUCTIONS) {
+                  ok = false;
+                  break;
+               }
+               for (int c = 0; c < 4; c++) {
+                  if (!busy[best_w + c]) continue;
+                  int q = -1;
+                  for (int cand = MAX_PHYS - 1; cand >= 0; cand--) {
+                     if ((cand < best_w || cand >= best_w + 4) && !busy[cand] && !read_by_n[cand]) {
+                        q = cand;
+                        break;
+                     }
+                  }
+                  if (q < 0) { ok = false; break; }
+                  uint32_t *mw = &out_code[4u * (out_n++)];
+                  mw[0] = TTR_OP_MOV | ((uint32_t)q << 16);
+                  mw[1] = (uint32_t)(best_w + c);
+                  mw[2] = 0u;
+                  mw[3] = 0u;
+                  const int ssa = holder_ssa[best_w + c];
+                  phys[ssa] = q;
+                  busy[q] = true;
+                  holder_ssa[q] = ssa;
+                  holder_end[q] = holder_end[best_w + c];
+                  busy[best_w + c] = false;
+                  holder_ssa[best_w + c] = -1;
+                  if (q + 1 > top) top = q + 1;
+               }
+               if (!ok) break;
+               p = best_w;
             }
             for (int c = 0; c < 4; c++) {
                phys[i->dst + c] = p + c;
                busy[p + c] = true;
+               holder_ssa[p + c] = i->dst + c;
                holder_end[p + c] = last_use[i->dst + c];
             }
             if (p + 4 > top) top = p + 4;
@@ -2255,14 +2406,57 @@ finish(struct xl *x, const char **why)
             }
             phys[i->dst] = p;
             busy[p] = true;
+            holder_ssa[p] = i->dst;
             holder_end[p] = last_use[i->dst];
             if (p + 1 > top) top = p + 1;
+         }
+         /* Emit instruction n immediately with current phys[] (after any pre-n relocation MOVs). */
+         if (out_n >= TTR_MAX_INSTRUCTIONS) {
+            ok = false;
+            break;
+         }
+         uint32_t *w = &out_code[4u * (out_n++)];
+         w[0] = i->op | ((uint32_t)i->flags << 8) | ((i->dst >= 0 ? (uint32_t)phys[i->dst] : 0u) << 16);
+         for (int s = 0; s < 3; s++) {
+            const struct opnd *o = &i->s[s];
+            uint32_t v = 0;
+            if (o->kind == K_RAW) {
+               w[1 + s] = (uint32_t)o->id;
+               continue;
+            }
+            if (o->kind == K_REG)
+               v = (uint32_t)phys[o->id];
+            else if (o->kind == K_IMM)
+               v = TTR_SRC_CONST | (uint32_t)o->id;
+            else if (o->kind == K_UNI)
+               v = TTR_SRC_CONST | (uint32_t)(x->n_imm + o->id);
+            if (o->kind != K_NONE) {
+               if (o->abs) v |= TTR_SRC_ABS;
+               if (o->neg) v |= TTR_SRC_NEG;
+            }
+            w[1 + s] = v;
+         }
+         if (i->op == TTR_OP_TEX) {
+            uint32_t v = 0;
+            if (i->s3.kind != K_NONE) {
+               const struct opnd *o = &i->s3;
+               if (o->kind == K_REG)
+                  v = (uint32_t)phys[o->id];
+               else if (o->kind == K_IMM)
+                  v = TTR_SRC_CONST | (uint32_t)o->id;
+               else if (o->kind == K_UNI)
+                  v = TTR_SRC_CONST | (uint32_t)(x->n_imm + o->id);
+               if (o->abs) v |= TTR_SRC_ABS;
+               if (o->neg) v |= TTR_SRC_NEG;
+            }
+            w[3] = TTR_TEX_PACK_W3(w[3], v);
          }
       }
       if (ok && out_reg >= 0)
          alloc_ok = true;
    }
    if (!alloc_ok) {
+      FREE(out_code);
       int peak_live = 0, peak_at = 0;
       for (unsigned n = 0; n < x->n; n++) {
          int cur_live = 0;
@@ -2282,11 +2476,12 @@ finish(struct xl *x, const char **why)
    /* Emit. */
    struct ttr_prog *p = CALLOC_STRUCT(ttr_prog);
    if (!p) {
+      FREE(out_code);
       *why = "out of memory";
       goto bad;
    }
-   p->code = MALLOC(x->n * 4 * sizeof(uint32_t));
-   p->n_instr = x->n;
+   p->code = MALLOC(out_n * 4u * sizeof(uint32_t));
+   p->n_instr = out_n;
    p->n_imm = x->n_imm;
    p->n_consts = x->n_imm + x->n_uni;
    p->consts = MALLOC(MAX2(p->n_consts, 1u) * sizeof(float));
@@ -2294,10 +2489,13 @@ finish(struct xl *x, const char **why)
    p->uniform_mask = MALLOC(MAX2(x->n_uni, 1u) * sizeof(uint32_t));
    p->uniform_shift = MALLOC(MAX2(x->n_uni, 1u) * sizeof(uint8_t));
    if (!p->code || !p->consts || !p->uniform_index || !p->uniform_mask || !p->uniform_shift) {
+      FREE(out_code);
       ttr_prog_free(p);
       *why = "out of memory";
       goto bad;
    }
+   memcpy(p->code, out_code, out_n * 4u * sizeof(uint32_t));
+   FREE(out_code);
    for (unsigned k = 0; k < x->n_imm; k++)
       memcpy(&p->consts[k], &x->imm[k], 4);
    for (unsigned k = 0; k < x->n_uni; k++) {
@@ -2318,47 +2516,6 @@ finish(struct xl *x, const char **why)
    for (unsigned k = 0; k < x->n_samplers; k++) {
       p->sview_unit[k] = x->sview_unit[k];
       p->sampler_unit[k] = x->sampler_unit[k];
-   }
-   for (unsigned n = 0; n < x->n; n++) {
-      const struct vi *i = &x->v[n];
-      uint32_t *w = &p->code[4 * n];
-      w[0] = i->op | ((uint32_t)i->flags << 8) | ((i->dst >= 0 ? (uint32_t)phys[i->dst] : 0u) << 16);
-      for (int s = 0; s < 3; s++) {
-         const struct opnd *o = &i->s[s];
-         uint32_t v = 0;
-         if (o->kind == K_RAW) {
-            w[1 + s] = (uint32_t)o->id;
-            continue;
-         }
-         if (o->kind == K_REG)
-            v = (uint32_t)phys[o->id];
-         else if (o->kind == K_IMM)
-            v = TTR_SRC_CONST | (uint32_t)o->id;
-         else if (o->kind == K_UNI)
-            v = TTR_SRC_CONST | (uint32_t)(x->n_imm + o->id);
-         if (o->kind != K_NONE) {
-            if (o->abs)
-               v |= TTR_SRC_ABS;
-            if (o->neg)
-               v |= TTR_SRC_NEG;
-         }
-         w[1 + s] = v;
-      }
-      if (i->op == TTR_OP_TEX && i->s3.kind != K_NONE) {
-         const struct opnd *o = &i->s3;
-         uint32_t v = 0;
-         if (o->kind == K_REG)
-            v = (uint32_t)phys[o->id];
-         else if (o->kind == K_IMM)
-            v = TTR_SRC_CONST | (uint32_t)o->id;
-         else if (o->kind == K_UNI)
-            v = TTR_SRC_CONST | (uint32_t)(x->n_imm + o->id);
-         if (o->abs)
-            v |= TTR_SRC_ABS;
-         if (o->neg)
-            v |= TTR_SRC_NEG;
-         w[3] = (w[3] & 0xFu) | (v << 4);
-      }
    }
    FREE(last_use);
    FREE(first_def);

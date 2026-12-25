@@ -5578,9 +5578,9 @@ register_shader(struct lp_tensix *t)
       memcpy(patched_code, p->code, p->n_instr * 4 * sizeof(uint32_t));
       for (uint32_t n = 0; n < p->n_instr; n++) {
          if ((patched_code[4 * n] & 0xFFu) == TTR_OP_TEX) {
-            const uint32_t s = patched_code[4 * n + 3] & 0xFu;
+            const uint32_t s = TTR_TEX_SAMPLER(patched_code[4 * n + 3]);
             if (s < t->draw_n_tex)
-               patched_code[4 * n + 3] = (patched_code[4 * n + 3] & ~0xFu) | map_slot[s];
+               patched_code[4 * n + 3] = TTR_TEX_PACK_W3(map_slot[s], TTR_TEX_LOD_OP(patched_code[4 * n + 3]));
          }
       }
       code_ptr = patched_code;

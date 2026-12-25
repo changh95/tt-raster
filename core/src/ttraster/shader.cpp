@@ -59,8 +59,9 @@ std::string validate_shader(const ShaderProgram& p) {
         for (uint32_t s = 0; s < 3; s++) {
             const uint32_t w = in.w[1 + s];
             if (op == kOpTex && s == 2) {
-                const uint32_t samp = w & 0xFu;
-                const uint32_t lod_op = w >> 4;
+                if (w & 0xFFC00000u) return where + "reserved sampler bits";
+                const uint32_t samp = tex_sampler_id(w);
+                const uint32_t lod_op = tex_lod_operand(w);
                 if (samp >= kMaxTextures) return where + "sampler index out of range";
                 if (fl & (kFlagTexLod | kFlagTexBias | kFlagTexShadow)) {
                     if (lod_op & ~(kSrcIndexMask | kSrcConst | kSrcNeg | kSrcAbs)) return where + "reserved lod operand bits";
@@ -305,11 +306,11 @@ ShaderResult run_shader(const ShaderProgram& p, const float* inputs, const float
         const float a = v[0], b = v[1], c = v[2];
         if (op == kOpTex) {
             const uint32_t fl = instr_flags(in.w[0]);
-            const uint32_t samp = in.w[3] & 0xFu;
+            const uint32_t samp = tex_sampler_id(in.w[3]);
             const bool is_txl = (fl & kFlagTexLod) != 0u;
             const bool is_txb = (fl & kFlagTexBias) != 0u;
             const bool is_shd = (fl & kFlagTexShadow) != 0u;
-            const float arg3 = (is_txl || is_txb || is_shd) ? eval_src_val(in.w[3] >> 4, p, r) : 0.0f;
+            const float arg3 = (is_txl || is_txb || is_shd) ? eval_src_val(tex_lod_operand(in.w[3]), p, r) : 0.0f;
             float rgba[4];
             if (is_shd) sample_tex2d_shadow(textures, n_textures, samp, a, b, arg3, rgba);
             else sample_tex2d_lod(textures, n_textures, samp, a, b, arg3, is_txl, rgba);
@@ -388,7 +389,7 @@ void run_shader_quad(
             continue;
         }
         if (op == kOpTex) {
-            const uint32_t samp = in.w[3] & 0xFu;
+            const uint32_t samp = tex_sampler_id(in.w[3]);
             const bool is_txl = (fl & kFlagTexLod) != 0u;
             const bool is_txb = (fl & kFlagTexBias) != 0u;
             const bool is_shd = (fl & kFlagTexShadow) != 0u;
@@ -398,7 +399,7 @@ void run_shader_quad(
             for (int q = 0; q < 4; q++) {
                 uq[q] = eval_src_val(in.w[1], p, rq[q]);
                 vq[q] = eval_src_val(in.w[2], p, rq[q]);
-                lod_arg[q] = (is_txl || is_txb || is_shd) ? eval_src_val(in.w[3] >> 4, p, rq[q]) : 0.0f;
+                lod_arg[q] = (is_txl || is_txb || is_shd) ? eval_src_val(tex_lod_operand(in.w[3]), p, rq[q]) : 0.0f;
             }
             if (is_shd) {
                 for (int q = 0; q < 4; q++) {
@@ -495,7 +496,7 @@ uint32_t ShaderBuilder::tex2d(uint32_t dst4, Src u, Src v, uint32_t sampler, boo
     in.w[0] = make_word0(kOpTex, sat ? kFlagSat : 0u, dst4);
     in.w[1] = u.bits;
     in.w[2] = v.bits;
-    in.w[3] = sampler;
+    in.w[3] = tex_pack_w3(sampler);
     p_.code.push_back(in);
     return dst4;
 }

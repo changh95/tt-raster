@@ -352,7 +352,7 @@ std::vector<uint32_t> compile_x1(const ShaderProgram& p) {
         if (op == kOpTex) {
             const uint32_t fl = instr_flags(in[0]);
             if (fl & (kFlagTexLod | kFlagTexBias | kFlagTexShadow)) {
-                const uint32_t lw = in[3] >> 4;
+                const uint32_t lw = tex_lod_operand(in[3]);
                 if (lw & kSrcConst) {
                     const uint32_t ci = lw & kSrcIndexMask;
                     if (ci < n_consts) {
@@ -535,7 +535,7 @@ std::vector<uint32_t> compile_x1(const ShaderProgram& p) {
                 const uint32_t v = load_src(1);
                 em.sfpstore(v, kTmpB);
                 if (tex_mode != 0u) {
-                    const uint32_t lw = in[3] >> 4;
+                    const uint32_t lw = tex_lod_operand(in[3]);
                     const uint32_t t = req_lreg();
                     const bool has_abs = (lw & kSrcAbs) != 0;
                     const bool has_neg = (lw & kSrcNeg) != 0;
@@ -561,8 +561,8 @@ std::vector<uint32_t> compile_x1(const ShaderProgram& p) {
                     }
                     em.sfpstore(t, kTmpC);
                 }
-                const uint32_t samp = in[3] & 0xFu;
-                const uint32_t op_arg = 7u | (samp << 8) | (tex_mode << 12) | (sat ? (1u << 16) : 0u);
+                const uint32_t samp = tex_sampler_id(in[3]);
+                const uint32_t op_arg = 7u | (samp << 8) | (tex_mode << 16) | (sat ? (1u << 20) : 0u);
                 em.emit_raw(rv_addi(10, 8, 0));                                   // mv a0, s0 (const ShTri*)
                 rv_emit_u32(em.code, 11, op_arg);                                 // li a1, op_arg
                 em.emit_raw(rv_addi(12, 0, static_cast<int32_t>(dst_reg)));       // li a2, dst_reg

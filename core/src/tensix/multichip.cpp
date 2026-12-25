@@ -283,34 +283,171 @@ MultiChipFrame MultiChipRenderer::render(
         const char* fs = std::getenv("TTR_MC_FORCE_SPLIT");
         s_force_split = (fs != nullptr && fs[0] != '\0' && fs[0] != '0') ? 1 : 0;
     }
+    static int s_subtile_split = -1;
+    if (s_subtile_split < 0) {
+        const char* ss = std::getenv("TTR_SUBTILE_SPLIT");
+        s_subtile_split = (ss != nullptr && ss[0] == '0') ? 0 : 1;
+    }
     size_t total_recs = 0;
     for (const auto& [tx, ty] : active) {
         total_recs += bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty)).size();
     }
     const bool shaded = !frame.shaders.empty();
     const size_t cores_per_chip = renderers_[0]->worker_cores().size();
+    const bool do_subtile = shaded && s_subtile_split != 0 && !active.empty();
+
+    struct SubTileItem {
+        int tx, ty;
+        uint8_t fmask;
+        uint32_t fc[4];
+        double w;
+    };
+    auto face_subset_weight = [&](uint8_t fm, const uint32_t fc[4]) -> double {
+        double w = 0.0;
+        for (int f = 0; f < 4; f++) {
+            if (!(fm & (1u << f))) continue;
+            w += (fc[f] > 0u) ? (62.5 + static_cast<double>(fc[f])) : 1.0;
+        }
+        return w;
+    };
+    auto build_items = [&](size_t core_budget) -> std::vector<SubTileItem> {
+        std::vector<SubTileItem> items;
+        items.reserve(std::max(active.size(), core_budget));
+        for (const auto& [tx, ty] : active) {
+            SubTileItem it{tx, ty, 0xFu, {0, 0, 0, 0}, 0.0};
+            if (do_subtile && active.size() < core_budget) {
+                const auto& entries = bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
+                const int32_t mx = (tx * 32 + 16) * 16;
+                const int32_t my = (ty * 32 + 16) * 16;
+                for (const BinEntry& e : entries) {
+                    if (e.coverage == TileCoverage::Full) {
+                        it.fc[0]++; it.fc[1]++; it.fc[2]++; it.fc[3]++;
+                        continue;
+                    }
+                    const SetupTriangle& tri = setup.tris[e.tri];
+                    const int32_t xmin = std::min({tri.x[0], tri.x[1], tri.x[2]});
+                    const int32_t xmax = std::max({tri.x[0], tri.x[1], tri.x[2]});
+                    const int32_t ymin = std::min({tri.y[0], tri.y[1], tri.y[2]});
+                    const int32_t ymax = std::max({tri.y[0], tri.y[1], tri.y[2]});
+                    const bool hl = xmin < mx, hr = xmax >= mx, ht = ymin < my, hb = ymax >= my;
+                    if (ht && hl) it.fc[0]++;
+                    if (ht && hr) it.fc[1]++;
+                    if (hb && hl) it.fc[2]++;
+                    if (hb && hr) it.fc[3]++;
+                }
+                it.w = face_subset_weight(0xFu, it.fc);
+            } else {
+                it.w = tile_weight(bins, tx, ty, shaded);
+            }
+            items.push_back(it);
+        }
+        if (!do_subtile || items.size() >= core_budget) return items;
+        // Greedily split heaviest tiles 2-way along the best axis (H {0x3,0xC} vs V {0x5,0xA}, then
+        // individual 16x16 faces) using exact per-face record counts until idle Blackhole cores are full!
+        while (items.size() < core_budget) {
+            size_t best = items.size();
+            double best_w = 0.0;
+            for (size_t i = 0; i < items.size(); i++) {
+                const uint8_t fm = items[i].fmask;
+                if (__builtin_popcount(fm) < 2) continue;
+                // Only split if at least 2 active faces in this item have records!
+                int non_empty = 0;
+                for (int f = 0; f < 4; f++) if ((fm & (1u << f)) && items[i].fc[f] > 0u) non_empty++;
+                if (non_empty < 2) continue;
+                if (items[i].w > best_w) {
+                    best_w = items[i].w;
+                    best = i;
+                }
+            }
+            if (best >= items.size() || best_w < 80.0) break;
+            const SubTileItem cur = items[best];
+            uint8_t m_a = 0, m_b = 0;
+            if (cur.fmask == 0xFu) {
+                const double h_max = std::max(face_subset_weight(0x3u, cur.fc), face_subset_weight(0xCu, cur.fc));
+                const double v_max = std::max(face_subset_weight(0x5u, cur.fc), face_subset_weight(0xAu, cur.fc));
+                if (v_max < h_max) { m_a = 0x5u; m_b = 0xAu; }
+                else { m_a = 0x3u; m_b = 0xCu; }
+            } else {
+                // Split any 2-face mask (0x3, 0xC, 0x5, 0xA) into its two individual 16x16 faces.
+                const uint8_t lo = static_cast<uint8_t>(cur.fmask & static_cast<uint8_t>(-static_cast<int>(cur.fmask)));
+                m_a = lo;
+                m_b = static_cast<uint8_t>(cur.fmask ^ lo);
+            }
+            SubTileItem a = cur, b = cur;
+            a.fmask = m_a; a.w = face_subset_weight(m_a, cur.fc);
+            b.fmask = m_b; b.w = face_subset_weight(m_b, cur.fc);
+            items[best] = a;
+            items.push_back(b);
+        }
+        return items;
+    };
+    auto plan_items = [&](const std::vector<CoreCoord>& cores, const std::vector<SubTileItem>& items) -> std::vector<CorePlan> {
+        if (items.empty() || cores.empty()) return {};
+        const size_t parts = std::min(cores.size(), items.size());
+        std::vector<CorePlan> plan(parts);
+        for (size_t i = 0; i < parts; i++) plan[i].core = cores[i];
+        if (items.size() <= parts) {
+            for (size_t i = 0; i < items.size(); i++) {
+                plan[i].tiles.emplace_back(items[i].tx, items[i].ty);
+                plan[i].face_masks.push_back(items[i].fmask);
+            }
+            return plan;
+        }
+        std::vector<SubTileItem> sorted = items;
+        std::stable_sort(sorted.begin(), sorted.end(), [](const SubTileItem& a, const SubTileItem& b) { return a.w > b.w; });
+        std::vector<double> load(parts, 0.0);
+        for (const SubTileItem& it : sorted) {
+            size_t best = 0;
+            for (size_t p = 1; p < parts; p++) if (load[p] < load[best]) best = p;
+            plan[best].tiles.emplace_back(it.tx, it.ty);
+            plan[best].face_masks.push_back(it.fmask);
+            load[best] += it.w;
+        }
+        return plan;
+    };
+
     const bool use_single_chip =
         !s_force_split && chips() > 1 && !active.empty() &&
-        active.size() <= cores_per_chip && total_recs <= 2400;
+        (do_subtile ? (active.size() * 4u <= cores_per_chip) : (active.size() <= cores_per_chip)) &&
+        total_recs <= 2400;
 
     if (use_single_chip) {
         const size_t chosen = rr_chip_.fetch_add(1, std::memory_order_relaxed) % chips();
+        const auto items = build_items(cores_per_chip);
         out.times.partition_ms = ms_since(t0);
         DeviceOptions chip_opt = opt;
         if (chip_opt.host_threads == 0) {
             chip_opt.host_threads = std::max<size_t>(1, std::thread::hardware_concurrency());
         }
-        const auto plan = plan_balanced(renderers_[chosen]->worker_cores(), active, bins, shaded);
+        const auto plan = plan_items(renderers_[chosen]->worker_cores(), items);
         DeviceFrame part = renderers_[chosen]->render(frame, setup, bins, plan, chip_opt, &fb_);
         out.times.chip[chosen] = part.times;
-        out.times.chip_tiles[chosen] = active.size();
-        out.times.chip_records[chosen] = total_recs;
+        out.times.chip_tiles[chosen] = items.size();
+        out.times.chip_records[chosen] = part.times.records;
         out.fb = &fb_;
         out.times.wall_ms = ms_since(t_start);
         return out;
     }
 
-    const auto bands = split_balanced(active, bins, chips(), shaded);
+    const size_t total_cores = chips() * cores_per_chip;
+    std::vector<SubTileItem> items = build_items(total_cores);
+    std::stable_sort(items.begin(), items.end(), [](const SubTileItem& a, const SubTileItem& b) { return a.w > b.w; });
+    std::vector<std::vector<SubTileItem>> bands(chips());
+    std::vector<double> chip_load(chips(), 0.0);
+    const bool cap_by_cores = items.size() <= total_cores;
+    for (const SubTileItem& it : items) {
+        size_t best = 0;
+        double best_l = 1e300;
+        for (size_t c = 0; c < chips(); c++) {
+            if (cap_by_cores && bands[c].size() >= cores_per_chip) continue;
+            if (chip_load[c] < best_l) {
+                best_l = chip_load[c];
+                best = c;
+            }
+        }
+        bands[best].push_back(it);
+        chip_load[best] += it.w;
+    }
     out.times.partition_ms = ms_since(t0);
 
     DeviceOptions chip_opt = opt;
@@ -326,7 +463,7 @@ MultiChipFrame MultiChipRenderer::render(
             std::lock_guard<std::mutex> lk(wp->mu);
             wp->fn = [&, c]() {
                 try {
-                    const auto plan = plan_balanced(renderers_[c]->worker_cores(), bands[c], bins, shaded);
+                    const auto plan = plan_items(renderers_[c]->worker_cores(), bands[c]);
                     parts[c] = renderers_[c]->render(frame, setup, bins, plan, chip_opt, &fb_);
                 } catch (...) {
                     errors[c] = std::current_exception();
@@ -338,7 +475,7 @@ MultiChipFrame MultiChipRenderer::render(
     }
     if (chips() > 0) {
         try {
-            const auto plan0 = plan_balanced(renderers_[0]->worker_cores(), bands[0], bins, shaded);
+            const auto plan0 = plan_items(renderers_[0]->worker_cores(), bands[0]);
             parts[0] = renderers_[0]->render(frame, setup, bins, plan0, chip_opt, &fb_);
         } catch (...) {
             errors[0] = std::current_exception();
@@ -357,9 +494,7 @@ MultiChipFrame MultiChipRenderer::render(
     for (size_t c = 0; c < chips(); c++) {
         out.times.chip[c] = parts[c].times;
         out.times.chip_tiles[c] = bands[c].size();
-        for (const auto& [tx, ty] : bands[c]) {
-            out.times.chip_records[c] += bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty)).size();
-        }
+        out.times.chip_records[c] = parts[c].times.records;
     }
     out.fb = &fb_;
     out.times.wall_ms = ms_since(t_start);

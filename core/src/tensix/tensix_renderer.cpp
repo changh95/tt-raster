@@ -141,11 +141,17 @@ std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
     return t;
 }
 
+inline void face_vec_mask(uint8_t fmask, uint32_t& m0, uint32_t& m1) {
+    m0 = ((fmask & 1u) ? 0x0000FFFFu : 0u) | ((fmask & 2u) ? 0xFFFF0000u : 0u);
+    m1 = ((fmask & 4u) ? 0x0000FFFFu : 0u) | ((fmask & 8u) ? 0xFFFF0000u : 0u);
+}
+
 // Encode one (tile, triangle) record at word offset `at` of `w`. `shaded`: the frame has shader triangles, so every record
 // carries its depth and blend state in the flags and the kernel's shader path draws it.
 void encode_record(
     std::vector<uint32_t>& w, size_t at, const Frame& frame, const SetupResult& setup, const SetupTriangle& tri,
-    TileCoverage cov, int tx, int ty, DepthFunc frame_depth, bool shaded, uint32_t plane_mask, uint64_t* vec_counts = nullptr) {
+    TileCoverage cov, int tx, int ty, DepthFunc frame_depth, bool shaded, uint32_t plane_mask, uint64_t* vec_counts = nullptr,
+    const VectorClasses* pre_vc = nullptr) {
     using namespace layout;
     for (int e = 0; e < 3; e++) {
         const TileEdge te = make_tile_edge(tri.edge[e], tx, ty);
@@ -214,7 +220,7 @@ void encode_record(
                  (!tri.color_write ? kFlagNoColorWrite : 0u);
     }
     w[at + kFlags] = flags;
-    const VectorClasses vc = classify_vectors(tri, tx, ty, cov);
+    const VectorClasses vc = pre_vc != nullptr ? *pre_vc : classify_vectors(tri, tx, ty, cov);
     w[at + kVecClass + 0] = vc.word[0];
     w[at + kVecClass + 1] = vc.word[1];
     if (vec_counts != nullptr) {
@@ -736,6 +742,71 @@ DeviceFrame TensixRenderer::render_impl(
         }
     };
 
+    auto plan_face_mask = [&](size_t c, size_t ti) -> uint8_t {
+        if (ti < plan[c].face_masks.size()) {
+            const uint8_t fm = plan[c].face_masks[ti] & 0xFu;
+            if (fm != 0u) return fm;
+        }
+        return 0xFu;
+    };
+
+    // For sub-tile face-split jobs (face_mask != 0xF), filter triangles to those actually intersecting
+    // the assigned 16x16 face(s) in parallel across host threads before sizing DRAM pages.
+    struct FilteredTile {
+        std::vector<BinEntry> entries;
+        std::vector<VectorClasses> vcs;
+    };
+    struct SubJobRef {
+        int tx, ty;
+        uint8_t fmask;
+    };
+    std::vector<std::vector<int>> sub_map(plan.size());
+    std::vector<SubJobRef> sub_refs;
+    for (size_t c = 0; c < plan.size(); c++) {
+        sub_map[c].assign(plan[c].tiles.size(), -1);
+        for (size_t ti = 0; ti < plan[c].tiles.size(); ti++) {
+            const uint8_t fm = plan_face_mask(c, ti);
+            if (fm != 0xFu) {
+                sub_map[c][ti] = static_cast<int>(sub_refs.size());
+                sub_refs.push_back({plan[c].tiles[ti].first, plan[c].tiles[ti].second, fm});
+            }
+        }
+    }
+    std::vector<FilteredTile> filtered_tiles(sub_refs.size());
+    if (!sub_refs.empty()) {
+        parallel_for(sub_refs.size(), opt.host_threads, [&](size_t si) {
+            const SubJobRef& sr = sub_refs[si];
+            const auto& raw_entries = bins.tile(static_cast<uint32_t>(sr.tx), static_cast<uint32_t>(sr.ty));
+            uint32_t m0 = 0u, m1 = 0u;
+            face_vec_mask(sr.fmask, m0, m1);
+            FilteredTile& ft = filtered_tiles[si];
+            ft.entries.reserve(raw_entries.size());
+            ft.vcs.reserve(raw_entries.size());
+            const int32_t mx = (sr.tx * 32 + 16) * 16;
+            const int32_t my = (sr.ty * 32 + 16) * 16;
+            const bool want_l = (sr.fmask & 0x5u) != 0u, want_r = (sr.fmask & 0xAu) != 0u;
+            const bool want_t = (sr.fmask & 0x3u) != 0u, want_b = (sr.fmask & 0xCu) != 0u;
+            for (const BinEntry& e : raw_entries) {
+                const SetupTriangle& tri = setup.tris[e.tri];
+                if (e.coverage != TileCoverage::Full) {
+                    const int32_t xmin = std::min({tri.x[0], tri.x[1], tri.x[2]});
+                    const int32_t xmax = std::max({tri.x[0], tri.x[1], tri.x[2]});
+                    const int32_t ymin = std::min({tri.y[0], tri.y[1], tri.y[2]});
+                    const int32_t ymax = std::max({tri.y[0], tri.y[1], tri.y[2]});
+                    if ((!want_l && xmax < mx) || (!want_r && xmin >= mx) ||
+                        (!want_t && ymax < my) || (!want_b && ymin >= my))
+                        continue;
+                }
+                VectorClasses vc = classify_vectors(tri, sr.tx, sr.ty, e.coverage);
+                vc.word[0] &= m0;
+                vc.word[1] &= m1;
+                if (vc.word[0] == 0u && vc.word[1] == 0u) continue;
+                ft.entries.push_back(e);
+                ft.vcs.push_back(vc);
+            }
+        });
+    }
+
     std::vector<uint32_t>& first_page = first_page_scratch_[opt.slot];
     std::vector<uint32_t>& n_pages = n_pages_scratch_[opt.slot];
     std::vector<uint32_t>& first_block = first_block_scratch_[opt.slot];
@@ -747,8 +818,11 @@ DeviceFrame TensixRenderer::render_impl(
     for (size_t c = 0; c < plan.size(); c++) {
         first_page[c] = pages_total;
         first_block[c] = blocks_total;
-        for (const auto& [tx, ty] : plan[c].tiles) {
-            const auto& entries = bins.tile(tx, ty);
+        for (size_t ti = 0; ti < plan[c].tiles.size(); ti++) {
+            const auto [tx, ty] = plan[c].tiles[ti];
+            const int si = sub_map[c][ti];
+            const auto& entries = si >= 0 ? filtered_tiles[static_cast<size_t>(si)].entries
+                                          : bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
             pages_total += preload_pg + (shaded ? layout_shader_block(frame, setup, entries, nullptr)
                                                 : pages_for_records(static_cast<uint32_t>(entries.size())));
             out.tile_rendered[static_cast<size_t>(ty) * frame.tiles_x() + tx] = 1;
@@ -773,12 +847,17 @@ DeviceFrame TensixRenderer::render_impl(
         CoreCounts& cc = counts[c];
         size_t base = static_cast<size_t>(first_page[c]) * (kPageBytes / 4);
         std::vector<uint32_t> position;
-        for (const auto& [tx, ty] : plan[c].tiles) {
+        for (size_t ti = 0; ti < plan[c].tiles.size(); ti++) {
+            const auto [tx, ty] = plan[c].tiles[ti];
+            const uint8_t fm = plan_face_mask(c, ti);
+            const int si = sub_map[c][ti];
             if (preload_depth) {
                 pack_preload_depth_tile(&words[base], static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
                 base += kTileWords;
             }
-            const auto& entries = bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
+            const auto& entries = si >= 0 ? filtered_tiles[static_cast<size_t>(si)].entries
+                                          : bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
+            const auto* pre_vcs = si >= 0 ? &filtered_tiles[static_cast<size_t>(si)].vcs : nullptr;
             const uint32_t block_pages = shaded ? layout_shader_block(frame, setup, entries, &position)
                                                 : pages_for_records(static_cast<uint32_t>(entries.size()));
             words[base + kHdrRecords] = static_cast<uint32_t>(entries.size());
@@ -787,6 +866,7 @@ DeviceFrame TensixRenderer::render_impl(
             words[base + kHdrPages] = block_pages;
             put_float(words, base + kHdrCx, static_cast<float>(tx * kTileSize + kTileSize / 2));
             put_float(words, base + kHdrCy, static_cast<float>(ty * kTileSize + kTileSize / 2));
+            words[base + kHdrFaceMask] = static_cast<uint32_t>(fm);
             if (shaded) {
                 uint32_t vis_count = 0, vis_pages = 0;
                 const bool vis_nonneg_alpha = is_f16 && opt.direct != nullptr && (opt.direct->color_flags & (2u | 4u | 8u | 16u)) != 0u;
@@ -817,7 +897,8 @@ DeviceFrame TensixRenderer::render_impl(
                 const SetupTriangle& tri = setup.tris[entries[i].tri];
                 uint64_t vc[2] = {0, 0};
                 const size_t at = shaded ? base + static_cast<size_t>(position[i]) * kRecordWords : base + (i + 1) * kRecordWords;
-                encode_record(words, at, frame, setup, tri, entries[i].coverage, tx, ty, kernel_depth, shaded, mask, vc);
+                encode_record(words, at, frame, setup, tri, entries[i].coverage, tx, ty, kernel_depth, shaded, mask, vc,
+                              pre_vcs != nullptr ? &(*pre_vcs)[i] : nullptr);
                 if (shaded) {
                     // The next record starts on the next page: mark the unused tail of this one.
                     const uint32_t slot_end = position[i] % kRecordsPerPage + record_slots(frame, tri);
@@ -1250,7 +1331,7 @@ DeviceFrame TensixRenderer::render_impl(
             make_cb(tt::CBIndex::c_3, 3);  // kVisMaxRecords * 6 bytes = 12 KiB (vis_mask + rec_slot)
             if (textured) {
                 make_cb(tt::CBIndex::c_4, kTexCacheSlots);
-                make_cb(tt::CBIndex::c_5, 1);
+                make_cb(tt::CBIndex::c_5, 2);
             }
         }
         for (uint32_t bit = 0; bit < 5; bit++) {
@@ -1379,20 +1460,23 @@ DeviceFrame TensixRenderer::render_impl(
     struct Job {
         uint32_t block;
         int tx, ty;
+        uint8_t face_mask;
     };
     std::vector<Job> jobs;
     jobs.reserve(blocks_total);
     {
         uint32_t block = 0;
         for (size_t c = 0; c < plan.size(); c++) {
-            for (const auto& [tx, ty] : plan[c].tiles) {
-                jobs.push_back({block++, tx, ty});
+            for (size_t ti = 0; ti < plan[c].tiles.size(); ti++) {
+                const auto [tx, ty] = plan[c].tiles[ti];
+                jobs.push_back({block++, tx, ty, plan_face_mask(c, ti)});
             }
         }
     }
     auto decode = [&](const Job& job) {
         const uint32_t block = job.block;
         const int tx = job.tx, ty = job.ty;
+        const uint8_t fmask = job.face_mask;
         uint32_t rank = 0;
         if (opt.direct != nullptr) {
             const DirectOutput& dout = *opt.direct;
@@ -1416,6 +1500,7 @@ DeviceFrame TensixRenderer::render_impl(
                             return static_cast<uint32_t>(std::floor(v * mx + 0.5f));
                         };
                         for (uint32_t face = 0; face < 4; face++) {
+                            if ((fmask & (1u << face)) == 0u) continue;
                             const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
                             if (px >= fw) continue;
                             const uint32_t count = std::min(16u, fw - px);
@@ -1470,6 +1555,7 @@ DeviceFrame TensixRenderer::render_impl(
                         }
                     } else {
                         for (uint32_t face = 0; face < 4; face++) {
+                            if ((fmask & (1u << face)) == 0u) continue;
                             const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
                             if (px >= fw) continue;
                             const uint32_t count = std::min(16u, fw - px);
@@ -1497,6 +1583,7 @@ DeviceFrame TensixRenderer::render_impl(
                     }
                 } else if (bit == 1 && dout.depth != nullptr) {
                     for (uint32_t face = 0; face < 4; face++) {
+                        if ((fmask & (1u << face)) == 0u) continue;
                         const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
                         if (px >= fw) continue;
                         const uint32_t count = std::min(16u, fw - px);
@@ -1544,6 +1631,7 @@ DeviceFrame TensixRenderer::render_impl(
             }
             const uint32_t* tile = &raw[(static_cast<size_t>(block) * planes + rank++) * kTileWords];
             for (uint32_t face = 0; face < 4; face++) {
+                if ((fmask & (1u << face)) == 0u) continue;
                 for (uint32_t r = 0; r < 16; r++) {
                     const uint32_t* src = tile + face * 256 + r * 16;
                     const size_t idx = fb.index(tx * 32 + (face & 1) * 16, ty * 32 + (face >> 1) * 16 + r);

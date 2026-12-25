@@ -151,7 +151,7 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level) 
         if (op == kOpTex) {
             const uint32_t fl = instr_flags(in[0]);
             if (fl & (kFlagTexLod | kFlagTexBias | kFlagTexShadow)) {
-                const uint32_t lw = in[3] >> 4;
+                const uint32_t lw = tex_lod_operand(in[3]);
                 if (lw & kSrcConst) {
                     const uint32_t ci = lw & kSrcIndexMask;
                     if (ci < n_consts) {
@@ -256,14 +256,14 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level) 
                 operand(w, names[k], in[1 + k], from >= 0 && local[static_cast<size_t>(from)] ? "d" + std::to_string(from) : std::string(), cloc);
             }
             if (tex_mode != 0u) {
-                const uint32_t lw = in[3] >> 4;
+                const uint32_t lw = tex_lod_operand(in[3]);
                 const int32_t from = reaching[n][2];
                 const uint32_t ci = lw & kSrcIndexMask;
                 const std::string cloc = (lw & kSrcConst) && ci < n_consts && const_local[ci] ? "kc" + std::to_string(ci) : std::string();
                 operand(w, "l", lw, from >= 0 && local[static_cast<size_t>(from)] ? "d" + std::to_string(from) : std::string(), cloc);
                 w.line("        sfpi::dst_reg[kRegBase + kTmpC] = l;");
             }
-            w.line("        sh_tex2d(s, %uu, a, b, %uu, %s, %uu);", instr_dst(in[0]), in[3] & 0xFu,
+            w.line("        sh_tex2d(s, %uu, a, b, %uu, %s, %uu);", instr_dst(in[0]), tex_sampler_id(in[3]),
                    (fl & kFlagSat) ? "true" : "false", tex_mode);
             w.line("    }");
             continue;
